@@ -6,9 +6,36 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace battlemage {
+
+// Optional GPU (or other) acceleration backend for Qwen4 linear projections.
+// Weights are identified either by GGUF tensor name (non-expert matrices) or by
+// (layer, expert, kind) for routed experts (kind: 0=gate, 1=up, 2=down).
+struct Qwen4LinearJob {
+    std::string name;      // non-expert tensor name (empty for expert job)
+    int layer = -1;        // layer index for expert jobs
+    int expert = -1;       // expert index for expert jobs
+    int kind = 0;          // 0=gate 1=up 2=down for expert jobs
+    const float* x = nullptr;
+    std::size_t in_dim = 0;
+    std::size_t out_dim = 0;
+    float* y = nullptr;
+};
+
+class Qwen4LinearBackend {
+public:
+    virtual ~Qwen4LinearBackend() = default;
+    // Returns true if this tensor is held on the backend (so CPU need not dequantize it).
+    virtual bool has_weight(const std::string& name) const = 0;
+    virtual bool has_experts() const = 0;
+    // Hint: prefetch/load expert slices (may convert in parallel before a batched run).
+    virtual void prefetch_experts(const std::vector<std::tuple<int,int,int>>& /*layer_expert_kind*/) {}
+    // Execute a batch of independent linear projections (one synchronization per batch).
+    virtual bool run_batch(const std::vector<Qwen4LinearJob>& jobs) = 0;
+};
 
 // Complete CPU reference implementation for Qwen4 (qwen4exp) inference:
 //   - Hyper-Connections (4-stream residuals, grouped RMSNorm, low-rank mix + inject)
@@ -38,6 +65,8 @@ public:
                  bool verbose = false);
 
     const Qwen4Config& config() const { return cfg_; }
+    void set_linear_backend(Qwen4LinearBackend* backend) { backend_ = backend; }
+    bool has_backend() const { return backend_ != nullptr; }
 
 private:
     struct LayerWeights;
@@ -60,6 +89,7 @@ private:
                 const std::vector<float>& w_norm,
                 const std::vector<float>& w_down,
                 const std::vector<float>& w_up,
+                const std::string& prefix,
                 std::vector<float>& mixed,
                 std::vector<float>& inject,
                 bool has_inject,
@@ -86,6 +116,7 @@ private:
 
     const Model* model_ = nullptr;
     Qwen4Config cfg_;
+    Qwen4LinearBackend* backend_ = nullptr;
     mutable std::vector<std::unique_ptr<LayerWeights>> layers_;
     std::map<int, SeqState> seqs_;
 };

@@ -144,6 +144,9 @@ private:
     std::unique_ptr<Model> model_;
     std::unique_ptr<Tokenizer> tokenizer_;
     std::unique_ptr<Qwen4CpuEngine> qwen4_engine_;
+#ifdef BATTLEMAGE_USE_SYCL
+    std::unique_ptr<Qwen4LinearBackend> qwen4_backend_;
+#endif
     std::unique_ptr<GPUModelWeights> gpu_weights_;
     std::unique_ptr<GPUWorkspace> gpu_workspace_;
     std::unique_ptr<KVCache> kv_cache_;

@@ -5,6 +5,7 @@
 #ifdef BATTLEMAGE_USE_SYCL
 #include <battlemage/sycl_context.h>
 #include <sycl/ext/oneapi/experimental/graph.hpp>
+#include "qwen4_gpu.h"
 #endif
 
 #include <algorithm>
@@ -672,6 +673,9 @@ bool Runtime::load_model(const std::string& path) {
     model_loaded_ = true;
     std::cout << "Runtime: model loaded from " << path << "\n";
     qwen4_engine_.reset();
+#ifdef BATTLEMAGE_USE_SYCL
+    qwen4_backend_.reset();
+#endif
     if (model_->is_qwen4()) {
         qwen4_engine_ = std::make_unique<Qwen4CpuEngine>();
         if (!qwen4_engine_->init(model_.get())) {
@@ -679,6 +683,18 @@ bool Runtime::load_model(const std::string& path) {
             return false;
         }
         std::cout << "Runtime: Qwen4 (qwen4exp) architecture detected — using Qwen4 reference engine (CPU)\n";
+#ifdef BATTLEMAGE_USE_SYCL
+        if (using_gpu()) {
+            auto be = std::make_unique<Qwen4GpuBackend>();
+            if (be->init(model_.get(), 8192, true)) {
+                qwen4_engine_->set_linear_backend(be.get());
+                std::cout << "Runtime: Qwen4 GPU linear backend active (BMG-Q4 resident + expert LRU)\n";
+                qwen4_backend_ = std::move(be);
+            } else {
+                std::cout << "Runtime: Qwen4 GPU backend unavailable; staying on CPU\n";
+            }
+        }
+#endif
     }
     if (const auto* meta = model_->gguf_meta()) {
         TokenizerGGUFConfig cfg;
