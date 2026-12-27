@@ -197,35 +197,60 @@ int main() {
               << ", decode argmax=" << argmax_last(cpu_decode, vocab_size) << "\n";
 
 #ifdef BATTLEMAGE_USE_SYCL
-    rt.set_use_gpu(true);
-    BM_CHECK(rt.using_gpu());
+    struct ModeCase {
+        QuantMode mode;
+        float max_tol;
+    };
+    const ModeCase cases[] = {
+        {QuantMode::FP16, 2e-2f},
+        {QuantMode::FP8,  1.5e-1f},
+        {QuantMode::Q4,   3.5e-1f},
+        {QuantMode::Q3,   7.5e-1f},
+    };
 
-    std::vector<float> gpu_prefill, gpu_decode;
-    BM_CHECK(rt.forward_tokens(prefill_tokens, gpu_prefill));
-    BM_CHECK(rt.forward_tokens(decode_tokens, gpu_decode));
-
-    float prefill_err = 0.0f;
-    for (std::size_t i = 0; i < cpu_prefill.size(); ++i) {
-        BM_CHECK(std::isfinite(gpu_prefill[i]));
-        prefill_err = std::max(prefill_err, std::fabs(cpu_prefill[i] - gpu_prefill[i]));
-    }
-    float decode_err = 0.0f;
-    for (std::size_t i = 0; i < cpu_decode.size(); ++i) {
-        BM_CHECK(std::isfinite(gpu_decode[i]));
-        decode_err = std::max(decode_err, std::fabs(cpu_decode[i] - gpu_decode[i]));
-    }
-
+    std::size_t prev_bytes = static_cast<std::size_t>(-1);
     int cpu_pa = argmax_last(cpu_prefill, vocab_size);
-    int gpu_pa = argmax_last(gpu_prefill, vocab_size);
     int cpu_da = argmax_last(cpu_decode, vocab_size);
-    int gpu_da = argmax_last(gpu_decode, vocab_size);
 
-    std::cout << "GPU prefill max_err=" << prefill_err << " argmax=" << gpu_pa << "\n";
-    std::cout << "GPU decode  max_err=" << decode_err << " argmax=" << gpu_da << "\n";
-    BM_CHECK(prefill_err < 2e-2f);
-    BM_CHECK(decode_err < 2e-2f);
-    BM_CHECK(cpu_pa == gpu_pa);
-    BM_CHECK(cpu_da == gpu_da);
+    for (const auto& mc : cases) {
+        rt.set_use_gpu(true);
+        rt.set_quant_mode(mc.mode);
+        BM_CHECK(rt.using_gpu());
+
+        std::vector<float> gpu_prefill, gpu_decode;
+        BM_CHECK(rt.forward_tokens(prefill_tokens, gpu_prefill));
+        BM_CHECK(rt.forward_tokens(decode_tokens, gpu_decode));
+
+        float prefill_err = 0.0f;
+        for (std::size_t i = 0; i < cpu_prefill.size(); ++i) {
+            BM_CHECK(std::isfinite(gpu_prefill[i]));
+            prefill_err = std::max(prefill_err, std::fabs(cpu_prefill[i] - gpu_prefill[i]));
+        }
+        float decode_err = 0.0f;
+        for (std::size_t i = 0; i < cpu_decode.size(); ++i) {
+            BM_CHECK(std::isfinite(gpu_decode[i]));
+            decode_err = std::max(decode_err, std::fabs(cpu_decode[i] - gpu_decode[i]));
+        }
+
+        int gpu_pa = argmax_last(gpu_prefill, vocab_size);
+        int gpu_da = argmax_last(gpu_decode, vocab_size);
+        std::size_t vram_bytes = rt.gpu_weight_bytes();
+
+        std::cout << "GPU [" << quant_mode_name(mc.mode) << "] "
+                  << "vram=" << vram_bytes << " B | "
+                  << "prefill max_err=" << prefill_err << " (argmax " << gpu_pa << "/" << cpu_pa << ") | "
+                  << "decode max_err=" << decode_err << " (argmax " << gpu_da << "/" << cpu_da << ")\n";
+
+        BM_CHECK(prefill_err < mc.max_tol);
+        BM_CHECK(decode_err < mc.max_tol);
+        BM_CHECK(vram_bytes > 0 && vram_bytes < prev_bytes);
+        prev_bytes = vram_bytes;
+
+        if (mc.mode == QuantMode::FP16) {
+            BM_CHECK(cpu_pa == gpu_pa);
+            BM_CHECK(cpu_da == gpu_da);
+        }
+    }
 #endif
 
     std::error_code ec;

@@ -258,10 +258,41 @@ See `F:\ProgrammingToolsLocal\README.MD` for the full reference and `F:\Programm
 |-----------|------|--------|
 | M1 | Repo scaffolding, CMake, clean build, `.gitignore` | ✅ Complete |
 | M2 | GGUF loader + CPU reference inference (baseline correctness) | ✅ Complete |
-| M3 | Battlemage kernel port (Xe2-HPG XMX) + GPU inference | ✅ Complete (7/7 SYCL tests, 6/6 CPU tests) |
-| M4 | Quantization (INT4/INT3/FP8) on Battlemage | ⏸️ Next |
-| M5 | Paged KV cache + continuous batching | ⏸️ Not started |
+| M3 | Battlemage kernel port (Xe2-HPG XMX) + GPU inference | ✅ Complete (committed `17f62dc`) |
+| M4 | Quantization (INT4/INT3/FP8/INT8 XMX) on Battlemage | ✅ Complete (8/8 SYCL tests, 6/6 CPU tests) |
+| M5 | Paged KV cache + continuous batching | ⏸️ Next |
 | M6 | Benchmark vs llama.cpp on Battlemage hardware | ⏸️ Not started |
+
+---
+
+## M4 — Quantization & INT8 XMX DPAS on Battlemage (COMPLETE)
+
+**What was built:**
+- Fixed `battlemage-gguf/src/gguf_reader.cpp` quantized block sizes/bytes (`Q4_0=18`, `Q4_1=20`, `Q8_0=34`, `Q8_1=36`, `Q2_K..Q8_K` 256-element blocks) and safe byte-sized `I8` allocation in `load_tensor_data()`.
+- Added Battlemage-native GPU-aligned SOA quantization formats in `battlemage-quant/`:
+  - **OCP FP8 E4M3FN** (`f32_to_fp8_e4m3`, `fp8_e4m3_to_f32`, per-row FP32 scales).
+  - **BMG-Q4** (group-32 symmetric INT4, 16B `uint4`-aligned packed words + FP16 scales).
+  - **BMG-Q3** (group-32 symmetric INT3, 12B packed `3 × uint32_t` words + FP16 scales).
+- Added singleton reusable device USM scratch buffer `get_sycl_scratch()` in `SYCLContext` (freed safely before queue teardown).
+- Implemented GPU kernels in `battlemage-kernels/src/kernels_sycl.cpp` (with CPU fallbacks in `kernels.cpp`):
+  - **INT8 XMX DPAS** (`kernel_matmul_xmx_i8_i32`): `8×16×32` hardware DPAS tiles, `32×64` work-group fast path, exact edge tail.
+  - **BMG-Q4 / BMG-Q3 / BMG-FP8**: GPU dequant kernels, fused zero-materialization **SIMD16 decode GEMVs** (`M == 1`), and chunked dequant → XMX DPAS prefill (`M > 1`) with `ldc` output stride.
+- Integrated `QuantMode` (`FP16`, `FP8`, `Q4`, `Q3`) and `gpu_weight_bytes()` into `battlemage-runtime/` and `--quant fp16|fp8|q4|q3` into `tools/main.cpp`.
+- Added `tests/test_quant_sycl.cpp` and extended `tests/test_gpu_inference.cpp` across all 4 quant modes.
+
+**Verified Arc B580 M4 Benchmarks (`build-sycl/`, Release, `icx 2026.3.0`):**
+- **INT8 XMX DPAS (`1024×1024×1024`)**: **`0.0524 ms/iter — 40.95 TOPS`** (`max_diff = 0` exact across `64×64×64`, `128×256×128`, `13×29×45`).
+- **LLM Decode GEMV (`M=1, K=4096, N=4096`)**:
+  - `FP16`: `0.0827 ms | 405.8 GB/s | 1.00× | 32.00 MiB`
+  - `FP8 (E4M3FN)`: `0.0473 ms | 354.9 GB/s | 1.75× | 16.02 MiB`
+  - `BMG-Q4`: **`0.0190 ms | 496.3 GB/s | 4.35× | 9.00 MiB`**
+  - `BMG-Q3`: `0.0424 ms | 173.2 GB/s | 1.95× | 7.00 MiB`
+- **End-to-end 2-layer Llama GGUF Parity (`battlemage-test-gpu-inference`)**:
+  - `FP16`: `173,312 B (1.90× vs FP32)` | `max_err = 0.00` | argmax `63/63`, `39/39`
+  - `FP8`: `99,840 B (3.29× vs FP32)` | `max_err = 0.07` | argmax `63/63`, `39/39`
+  - `BMG-Q4`: `61,440 B (5.35× vs FP32)` | `max_err = 0.19 / 0.14` | decode argmax `39/39`
+  - `BMG-Q3`: `51,712 B (6.36× vs FP32)` | `max_err = 0.28 / 0.22` | decode argmax `39/39`
+- **All tests**: `8/8` passed (`build-sycl/`, `1.64s`); `6/6` passed (`build/` CPU LLVM-MinGW `-Werror`, `0.19s`).
 
 ---
 
@@ -314,10 +345,9 @@ See `F:\ProgrammingToolsLocal\README.MD` for the full reference and `F:\Programm
 
 ## Immediate Next Steps (in order)
 
-1. **M4 — Quantization on Battlemage XMX**: GPU-native W4A16 (`Q4_0` / `Q4_K` / groupwise INT4) & Q8_0 dequant-fused matmul/GEMV kernels + FP8 on XMX, keeping weights packed in VRAM.
-2. **M5 — Paged KV cache + continuous batching**: Move `KVCache` onto device USM pages, add incremental decode with `pos_offset` so decode is O(seq_len) instead of recomputing the full prefix.
-3. **M6 — Real model test & benchmark vs llama.cpp**: Load a real quantized GGUF model (e.g., Llama/Qwen) and benchmark prefill & decode tok/s against llama.cpp on the Arc B580.
-4. **Optional XMX tuning**: Explore the B580's native `M=32, N=64, K=32` and `M=1, N=64, K=32` `matrix_combinations`, plus `-DBATTLEMAGE_SYCL_AOT_BMG=ON` AOT compilation.
+1. **M5 — Paged KV cache + continuous batching**: Move `KVCache` onto device USM pages, add incremental decode with `pos_offset` so decode is O(seq_len) instead of recomputing the full prefix, and support continuous batching across sequences.
+2. **M6 — Real model test & benchmark vs llama.cpp**: Load a real quantized GGUF model (e.g., Llama/Qwen) and benchmark prefill & decode tok/s against llama.cpp on the Arc B580.
+3. **Optional kernel optimizations**: Switch BMG-Q3 to SOA bit-planes (16-byte coalesced loads to approach ~500 GB/s), explore native B580 `M=32, N=64, K=32` / `M=1, N=64, K=32` `matrix_combinations`, and test `-DBATTLEMAGE_SYCL_AOT_BMG=ON`.
 
 ---
 

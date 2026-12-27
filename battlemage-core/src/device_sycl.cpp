@@ -171,6 +171,8 @@ std::vector<sycl::device> collect_preferred_gpus() {
 struct SYCLContext {
     bool available = false;
     std::unique_ptr<sycl::queue> queue;
+    void* scratch_ptr = nullptr;
+    std::size_t scratch_bytes = 0;
 
     SYCLContext() {
         auto gpus = collect_preferred_gpus();
@@ -200,6 +202,18 @@ struct SYCLContext {
             available = false;
         }
     }
+
+    ~SYCLContext() {
+        if (scratch_ptr && queue) {
+            try {
+                queue->wait();
+                sycl::free(scratch_ptr, *queue);
+            } catch (...) {
+            }
+            scratch_ptr = nullptr;
+            scratch_bytes = 0;
+        }
+    }
 };
 
 SYCLContext& get_context() {
@@ -226,6 +240,30 @@ void sycl_sync() {
     if (ctx.available && ctx.queue) {
         ctx.queue->wait_and_throw();
     }
+}
+
+void* get_sycl_scratch(std::size_t bytes) {
+    auto& ctx = get_context();
+    if (!ctx.available || !ctx.queue) {
+        throw std::runtime_error("get_sycl_scratch: no usable SYCL GPU");
+    }
+    if (bytes == 0) {
+        return ctx.scratch_ptr;
+    }
+    if (bytes > ctx.scratch_bytes) {
+        ctx.queue->wait_and_throw();
+        if (ctx.scratch_ptr) {
+            sycl::free(ctx.scratch_ptr, *ctx.queue);
+            ctx.scratch_ptr = nullptr;
+            ctx.scratch_bytes = 0;
+        }
+        ctx.scratch_ptr = sycl::malloc_device(bytes, *ctx.queue);
+        if (!ctx.scratch_ptr) {
+            throw std::runtime_error("get_sycl_scratch: sycl::malloc_device failed");
+        }
+        ctx.scratch_bytes = bytes;
+    }
+    return ctx.scratch_ptr;
 }
 
 std::vector<std::unique_ptr<Device>> enumerate_sycl_devices() {

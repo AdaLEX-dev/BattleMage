@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 
 namespace battlemage {
 
@@ -159,6 +160,265 @@ bool load_and_dequantize_tensor(const GGUFReader& reader, std::size_t tensor_idx
     (void)reader; (void)ti; (void)out;
     std::cerr << "load_and_dequantize_tensor: use load_tensor_data + dequantize_tensor directly\n";
     return false;
+}
+
+// ----- FP16 bit conversion helpers -----
+
+float fp16_bits_to_f32(std::uint16_t bits) {
+    std::uint8_t b[2] = {
+        static_cast<std::uint8_t>(bits & 0xFFu),
+        static_cast<std::uint8_t>((bits >> 8) & 0xFFu),
+    };
+    return fp16_to_f32(b);
+}
+
+std::uint16_t f32_to_fp16_bits(float v) {
+    std::uint32_t f;
+    std::memcpy(&f, &v, sizeof(f));
+    std::uint32_t sign = (f >> 16) & 0x8000u;
+    std::int32_t exp = static_cast<std::int32_t>((f >> 23) & 0xFFu) - 127 + 15;
+    std::uint32_t mant = f & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<std::uint16_t>(sign);
+        mant |= 0x00800000u;
+        std::uint32_t shift = static_cast<std::uint32_t>(14 - exp);
+        std::uint32_t half_m = (mant + (1u << (shift - 1))) >> shift;
+        return static_cast<std::uint16_t>(sign | half_m);
+    }
+    if (exp >= 31) {
+        return static_cast<std::uint16_t>(sign | 0x7C00u);
+    }
+    return static_cast<std::uint16_t>(
+        sign | (static_cast<std::uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+}
+
+// ----- OCP FP8 E4M3FN -----
+// 1 sign bit, 4 exponent bits (bias 7), 3 mantissa bits.
+// No infinities; 0x7F and 0xFF encode NaN. Max normal value = 448.0f.
+
+std::uint8_t f32_to_fp8_e4m3(float v) {
+    if (std::isnan(v)) return 0x7Fu;
+    std::uint8_t sign = std::signbit(v) ? 0x80u : 0x00u;
+    float av = std::fabs(v);
+    if (av == 0.0f) return sign;
+    if (av >= 448.0f) return static_cast<std::uint8_t>(sign | 0x7Eu);
+
+    std::uint32_t f;
+    std::memcpy(&f, &av, sizeof(f));
+    std::int32_t exp = static_cast<std::int32_t>((f >> 23) & 0xFFu) - 127 + 7;
+    std::uint32_t mant = f & 0x007FFFFFu;
+
+    if (exp <= 0) {
+        // Subnormal: value = mant3 * 2^-9
+        std::int32_t shift = 1 - exp;
+        if (shift > 4) return sign;
+        std::uint32_t m = mant | 0x00800000u;
+        std::uint32_t rshift = static_cast<std::uint32_t>(20 + shift);
+        std::uint32_t round_bit = 1u << (rshift - 1);
+        std::uint32_t qm = (m + round_bit) >> rshift;
+        if (qm >= 8u) {
+            return static_cast<std::uint8_t>(sign | 0x08u); // smallest normal (1, 0)
+        }
+        return static_cast<std::uint8_t>(sign | qm);
+    }
+
+    // Normal: round mantissa to 3 bits
+    std::uint32_t round_bit = 1u << 19;
+    std::uint32_t qm = (mant + round_bit) >> 20;
+    if (qm >= 8u) {
+        qm = 0;
+        ++exp;
+    }
+    if (exp > 15 || (exp == 15 && qm >= 7u)) {
+        return static_cast<std::uint8_t>(sign | 0x7Eu); // clamp to 448.0f
+    }
+    return static_cast<std::uint8_t>(sign | (static_cast<std::uint32_t>(exp) << 3) | qm);
+}
+
+float fp8_e4m3_to_f32(std::uint8_t b) {
+    float sign = (b & 0x80u) ? -1.0f : 1.0f;
+    std::uint32_t exp = (b >> 3) & 0x0Fu;
+    std::uint32_t mant = b & 0x07u;
+    if (exp == 15u && mant == 7u) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    if (exp == 0u) {
+        return sign * std::ldexp(static_cast<float>(mant), -9);
+    }
+    return sign * std::ldexp(1.0f + static_cast<float>(mant) * 0.125f, static_cast<int>(exp) - 7);
+}
+
+QuantizedFP8 quantize_matrix_fp8_e4m3(const float* w, std::size_t rows, std::size_t cols) {
+    QuantizedFP8 q;
+    q.rows = rows;
+    q.cols = cols;
+    q.data.resize(rows * cols);
+    q.row_scales.resize(rows);
+
+    for (std::size_t r = 0; r < rows; ++r) {
+        const float* row = w + r * cols;
+        float max_abs = 0.0f;
+        for (std::size_t c = 0; c < cols; ++c) {
+            float av = std::fabs(row[c]);
+            if (av > max_abs) max_abs = av;
+        }
+        float scale = std::max(max_abs, 1e-8f) / 448.0f;
+        float inv_scale = 1.0f / scale;
+        q.row_scales[r] = scale;
+        std::uint8_t* dst = q.data.data() + r * cols;
+        for (std::size_t c = 0; c < cols; ++c) {
+            dst[c] = f32_to_fp8_e4m3(row[c] * inv_scale);
+        }
+    }
+    return q;
+}
+
+void dequantize_matrix_fp8_e4m3(const QuantizedFP8& q, float* out) {
+    for (std::size_t r = 0; r < q.rows; ++r) {
+        float s = q.row_scales[r];
+        const std::uint8_t* src = q.data.data() + r * q.cols;
+        float* dst = out + r * q.cols;
+        for (std::size_t c = 0; c < q.cols; ++c) {
+            dst[c] = fp8_e4m3_to_f32(src[c]) * s;
+        }
+    }
+}
+
+// ----- BMG-Q4: Group-32 symmetric INT4 (SOA, 4 uint32_t = 16B per group) -----
+
+QuantizedQ4 quantize_matrix_bmg_q4(const float* w, std::size_t rows, std::size_t cols) {
+    if (cols % BMG_QUANT_GROUP != 0) {
+        throw std::invalid_argument("quantize_matrix_bmg_q4: cols must be a multiple of 32");
+    }
+    const std::size_t num_groups = cols / BMG_QUANT_GROUP;
+    QuantizedQ4 q;
+    q.rows = rows;
+    q.cols = cols;
+    q.packed.resize(rows * num_groups * 4, 0u);
+    q.scales.resize(rows * num_groups, 0u);
+
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t g = 0; g < num_groups; ++g) {
+            const float* src = w + r * cols + g * BMG_QUANT_GROUP;
+            float max_abs = 0.0f;
+            for (std::size_t i = 0; i < BMG_QUANT_GROUP; ++i) {
+                float av = std::fabs(src[i]);
+                if (av > max_abs) max_abs = av;
+            }
+            const std::uint16_t s_f16 = f32_to_fp16_bits(std::max(max_abs, 1e-8f) / 7.0f);
+            const float scale = fp16_bits_to_f32(s_f16);
+            const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+            q.scales[r * num_groups + g] = s_f16;
+
+            std::uint32_t* dst = q.packed.data() + (r * num_groups + g) * 4;
+            for (std::size_t word = 0; word < 4; ++word) {
+                std::uint32_t p = 0;
+                for (std::size_t k = 0; k < 8; ++k) {
+                    float val = src[word * 8 + k] * inv_scale;
+                    int qi = static_cast<int>(std::lround(val)) + 8;
+                    qi = std::clamp(qi, 0, 15);
+                    p |= (static_cast<std::uint32_t>(qi) << (k * 4));
+                }
+                dst[word] = p;
+            }
+        }
+    }
+    return q;
+}
+
+void dequantize_matrix_bmg_q4(const QuantizedQ4& q, float* out) {
+    const std::size_t num_groups = q.cols / BMG_QUANT_GROUP;
+    for (std::size_t r = 0; r < q.rows; ++r) {
+        for (std::size_t g = 0; g < num_groups; ++g) {
+            const float scale = fp16_bits_to_f32(q.scales[r * num_groups + g]);
+            const std::uint32_t* src = q.packed.data() + (r * num_groups + g) * 4;
+            float* dst = out + r * q.cols + g * BMG_QUANT_GROUP;
+            for (std::size_t word = 0; word < 4; ++word) {
+                std::uint32_t p = src[word];
+                for (std::size_t k = 0; k < 8; ++k) {
+                    int qi = static_cast<int>((p >> (k * 4)) & 0x0Fu);
+                    dst[word * 8 + k] = static_cast<float>(qi - 8) * scale;
+                }
+            }
+        }
+    }
+}
+
+// ----- BMG-Q3: Group-32 symmetric INT3 (SOA, 3 uint32_t = 12B per group) -----
+
+QuantizedQ3 quantize_matrix_bmg_q3(const float* w, std::size_t rows, std::size_t cols) {
+    if (cols % BMG_QUANT_GROUP != 0) {
+        throw std::invalid_argument("quantize_matrix_bmg_q3: cols must be a multiple of 32");
+    }
+    const std::size_t num_groups = cols / BMG_QUANT_GROUP;
+    QuantizedQ3 q;
+    q.rows = rows;
+    q.cols = cols;
+    q.packed.resize(rows * num_groups * 3, 0u);
+    q.scales.resize(rows * num_groups, 0u);
+
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t g = 0; g < num_groups; ++g) {
+            const float* src = w + r * cols + g * BMG_QUANT_GROUP;
+            float max_abs = 0.0f;
+            for (std::size_t i = 0; i < BMG_QUANT_GROUP; ++i) {
+                float av = std::fabs(src[i]);
+                if (av > max_abs) max_abs = av;
+            }
+            const std::uint16_t s_f16 = f32_to_fp16_bits(std::max(max_abs, 1e-8f) / 3.0f);
+            const float scale = fp16_bits_to_f32(s_f16);
+            const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+            q.scales[r * num_groups + g] = s_f16;
+
+            std::uint32_t vals[32];
+            for (std::size_t i = 0; i < 32; ++i) {
+                int qi = static_cast<int>(std::lround(src[i] * inv_scale)) + 4;
+                vals[i] = static_cast<std::uint32_t>(std::clamp(qi, 1, 7));
+            }
+
+            std::uint32_t w0 = 0, w1 = 0, w2 = 0;
+            for (std::size_t i = 0; i < 10; ++i) {
+                w0 |= (vals[i] << (i * 3));
+                w1 |= (vals[i + 10] << (i * 3));
+                w2 |= (vals[i + 20] << (i * 3));
+            }
+            // Elem 30: low 2 bits in w0[30..31], high 1 bit in w1[30]
+            w0 |= ((vals[30] & 0x3u) << 30);
+            w1 |= (((vals[30] >> 2) & 0x1u) << 30);
+            // Elem 31: low 1 bit in w1[31], high 2 bits in w2[30..31]
+            w1 |= ((vals[31] & 0x1u) << 31);
+            w2 |= (((vals[31] >> 1) & 0x3u) << 30);
+
+            std::uint32_t* dst = q.packed.data() + (r * num_groups + g) * 3;
+            dst[0] = w0;
+            dst[1] = w1;
+            dst[2] = w2;
+        }
+    }
+    return q;
+}
+
+void dequantize_matrix_bmg_q3(const QuantizedQ3& q, float* out) {
+    const std::size_t num_groups = q.cols / BMG_QUANT_GROUP;
+    for (std::size_t r = 0; r < q.rows; ++r) {
+        for (std::size_t g = 0; g < num_groups; ++g) {
+            const float scale = fp16_bits_to_f32(q.scales[r * num_groups + g]);
+            const std::uint32_t* src = q.packed.data() + (r * num_groups + g) * 3;
+            const std::uint32_t w0 = src[0];
+            const std::uint32_t w1 = src[1];
+            const std::uint32_t w2 = src[2];
+            float* dst = out + r * q.cols + g * BMG_QUANT_GROUP;
+            for (std::size_t i = 0; i < 10; ++i) {
+                dst[i] = static_cast<float>(static_cast<int>((w0 >> (i * 3)) & 0x7u) - 4) * scale;
+                dst[i + 10] = static_cast<float>(static_cast<int>((w1 >> (i * 3)) & 0x7u) - 4) * scale;
+                dst[i + 20] = static_cast<float>(static_cast<int>((w2 >> (i * 3)) & 0x7u) - 4) * scale;
+            }
+            std::uint32_t v30 = ((w0 >> 30) & 0x3u) | (((w1 >> 30) & 0x1u) << 2);
+            std::uint32_t v31 = ((w1 >> 31) & 0x1u) | (((w2 >> 30) & 0x3u) << 1);
+            dst[30] = static_cast<float>(static_cast<int>(v30) - 4) * scale;
+            dst[31] = static_cast<float>(static_cast<int>(v31) - 4) * scale;
+        }
+    }
 }
 
 } // namespace battlemage

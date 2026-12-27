@@ -241,6 +241,109 @@ void kernel_rms_norm_f16(const void* input, void* output, const void* weight,
     kernel_f32_to_f16(yf.data(), static_cast<std::uint16_t*>(output), n);
 }
 
+namespace {
+
+float fp8_e4m3_to_f32_cpu(std::uint8_t b) {
+    float sign = (b & 0x80u) ? -1.0f : 1.0f;
+    std::uint32_t exp = (b >> 3) & 0x0Fu;
+    std::uint32_t mant = b & 0x07u;
+    if (exp == 15u && mant == 7u) return std::numeric_limits<float>::quiet_NaN();
+    if (exp == 0u) return sign * std::ldexp(static_cast<float>(mant), -9);
+    return sign * std::ldexp(1.0f + static_cast<float>(mant) * 0.125f, static_cast<int>(exp) - 7);
+}
+
+void unpack_q3_group_cpu(const std::uint32_t* src, std::uint32_t (&vals)[32]) {
+    std::uint32_t w0 = src[0], w1 = src[1], w2 = src[2];
+    for (std::size_t i = 0; i < 10; ++i) {
+        vals[i] = (w0 >> (i * 3)) & 0x7u;
+        vals[i + 10] = (w1 >> (i * 3)) & 0x7u;
+        vals[i + 20] = (w2 >> (i * 3)) & 0x7u;
+    }
+    vals[30] = ((w0 >> 30) & 0x3u) | (((w1 >> 30) & 0x1u) << 2);
+    vals[31] = ((w1 >> 31) & 0x1u) | (((w2 >> 30) & 0x3u) << 1);
+}
+
+} // namespace
+
+void kernel_matmul_xmx_i8_i32(const std::int8_t* a, const std::int8_t* b, std::int32_t* c,
+                              std::size_t m, std::size_t n, std::size_t k) {
+    for (std::size_t i = 0; i < m; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+            std::int32_t sum = 0;
+            for (std::size_t p = 0; p < k; ++p) {
+                sum += static_cast<std::int32_t>(a[i * k + p]) *
+                       static_cast<std::int32_t>(b[p * n + j]);
+            }
+            c[i * n + j] = sum;
+        }
+    }
+}
+
+void kernel_dequant_q4_to_f16(const std::uint32_t* packed, const std::uint16_t* scales,
+                              std::uint16_t* out_f16, std::size_t rows, std::size_t cols) {
+    std::size_t num_groups = cols / 32;
+    for (std::size_t g = 0; g < rows * num_groups; ++g) {
+        float scale = f16_bits_to_f32(scales[g]);
+        const std::uint32_t* src = packed + g * 4;
+        std::uint16_t* dst = out_f16 + g * 32;
+        for (int w = 0; w < 4; ++w) {
+            std::uint32_t p = src[w];
+            for (int k = 0; k < 8; ++k) {
+                int qi = static_cast<int>((p >> (k * 4)) & 0xFu) - 8;
+                dst[w * 8 + k] = f32_to_f16_bits(static_cast<float>(qi) * scale);
+            }
+        }
+    }
+}
+
+void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_packed,
+                              const std::uint16_t* w_scales, const float* bias, float* y,
+                              std::size_t m, std::size_t in_features, std::size_t out_features) {
+    std::vector<std::uint16_t> wf16(out_features * in_features);
+    kernel_dequant_q4_to_f16(w_packed, w_scales, wf16.data(), out_features, in_features);
+    kernel_linear_xmx_f16_f32(x, wf16.data(), bias, y, m, in_features, out_features);
+}
+
+void kernel_dequant_q3_to_f16(const std::uint32_t* packed, const std::uint16_t* scales,
+                              std::uint16_t* out_f16, std::size_t rows, std::size_t cols) {
+    std::size_t num_groups = cols / 32;
+    for (std::size_t g = 0; g < rows * num_groups; ++g) {
+        float scale = f16_bits_to_f32(scales[g]);
+        std::uint32_t vals[32];
+        unpack_q3_group_cpu(packed + g * 3, vals);
+        std::uint16_t* dst = out_f16 + g * 32;
+        for (int i = 0; i < 32; ++i) {
+            dst[i] = f32_to_f16_bits(static_cast<float>(static_cast<int>(vals[i]) - 4) * scale);
+        }
+    }
+}
+
+void kernel_linear_q3_f16_f32(const std::uint16_t* x, const std::uint32_t* w_packed,
+                              const std::uint16_t* w_scales, const float* bias, float* y,
+                              std::size_t m, std::size_t in_features, std::size_t out_features) {
+    std::vector<std::uint16_t> wf16(out_features * in_features);
+    kernel_dequant_q3_to_f16(w_packed, w_scales, wf16.data(), out_features, in_features);
+    kernel_linear_xmx_f16_f32(x, wf16.data(), bias, y, m, in_features, out_features);
+}
+
+void kernel_dequant_fp8_to_f16(const std::uint8_t* weights_fp8, const float* row_scales,
+                               std::uint16_t* out_f16, std::size_t rows, std::size_t cols) {
+    for (std::size_t r = 0; r < rows; ++r) {
+        float s = row_scales[r];
+        for (std::size_t c = 0; c < cols; ++c) {
+            out_f16[r * cols + c] = f32_to_f16_bits(fp8_e4m3_to_f32_cpu(weights_fp8[r * cols + c]) * s);
+        }
+    }
+}
+
+void kernel_linear_fp8_f16_f32(const std::uint16_t* x, const std::uint8_t* w_fp8,
+                               const float* w_row_scales, const float* bias, float* y,
+                               std::size_t m, std::size_t in_features, std::size_t out_features) {
+    std::vector<std::uint16_t> wf16(out_features * in_features);
+    kernel_dequant_fp8_to_f16(w_fp8, w_row_scales, wf16.data(), out_features, in_features);
+    kernel_linear_xmx_f16_f32(x, wf16.data(), bias, y, m, in_features, out_features);
+}
+
 } // namespace battlemage
 
 #endif // BATTLEMAGE_USE_SYCL

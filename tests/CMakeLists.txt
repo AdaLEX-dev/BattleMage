@@ -47,6 +47,22 @@ if(BATTLEMAGE_USE_SYCL)
         ${CMAKE_SOURCE_DIR}/battlemage-cpu/include
     )
     add_test(NAME battlemage-test-sycl-kernels COMMAND battlemage-test-sycl-kernels)
+
+    add_executable(battlemage-test-quant-sycl
+        test_quant_sycl.cpp
+    )
+    target_link_libraries(battlemage-test-quant-sycl PRIVATE
+        battlemage-core
+        battlemage-kernels
+        battlemage-quant
+        battlemage-cpu
+    )
+    target_include_directories(battlemage-test-quant-sycl PRIVATE
+        ${CMAKE_SOURCE_DIR}/battlemage-kernels/include
+        ${CMAKE_SOURCE_DIR}/battlemage-quant/include
+        ${CMAKE_SOURCE_DIR}/battlemage-cpu/include
+    )
+    add_test(NAME battlemage-test-quant-sycl COMMAND battlemage-test-quant-sycl)
 endif()
 
 add_executable(battlemage-test-gpu-inference

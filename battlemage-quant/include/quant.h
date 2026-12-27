@@ -1,14 +1,15 @@
 #pragma once
 
 #include <battlemage/tensor.h>
+#include <cstddef>
 #include <cstdint>
-#include <vector>
 #include <string>
+#include <vector>
 #include "gguf_reader.h"
 
 namespace battlemage {
 
-// ----- Quantization/dequantization utilities (CPU reference; GPU kernels later) -----
+// ----- Quantization/dequantization utilities (CPU reference; GPU kernels in battlemage-kernels) -----
 
 template <typename T>
 void quantize_f32_to_int4(const float* src, T* dst, std::size_t n);
@@ -17,10 +18,14 @@ void dequantize_int4_to_f32(const std::uint8_t* src, float* dst, std::size_t n);
 
 std::vector<std::uint8_t> quantize_block_int4(const float* block, std::size_t n);
 
-// ----- GGUF quantized type dequantization -----
+// ----- FP16 conversion helpers -----
 
 // Read a little-endian fp16 from bytes
 float fp16_to_f32(const std::uint8_t* ptr);
+float fp16_bits_to_f32(std::uint16_t bits);
+std::uint16_t f32_to_fp16_bits(float v);
+
+// ----- GGUF quantized type dequantization -----
 
 // Dequantize Q4_0 block: 32 elements packed as 4-bit (16 bytes) + scale fp16 (2 bytes) = 18 bytes
 void dequantize_q4_0(const std::uint8_t* block_data, float* out);
@@ -39,5 +44,51 @@ bool dequantize_tensor(const TensorInfo& info, const std::uint8_t* raw, Tensor& 
 
 // Convenience: load + dequantize a tensor from GGUF reader
 bool load_and_dequantize_tensor(const GGUFReader& reader, std::size_t tensor_idx, Tensor& out);
+
+// ----- Battlemage-native GPU-aligned SOA quantization formats (M4) -----
+
+inline constexpr std::size_t BMG_QUANT_GROUP = 32;
+
+// OCP FP8 E4M3FN (1 sign, 4 exponent bias=7, 3 mantissa; max normal 448.0f, no Inf)
+std::uint8_t f32_to_fp8_e4m3(float v);
+float fp8_e4m3_to_f32(std::uint8_t b);
+
+struct QuantizedFP8 {
+    std::size_t rows = 0;
+    std::size_t cols = 0;
+    std::vector<std::uint8_t> data;   // [rows * cols] FP8 E4M3FN
+    std::vector<float> row_scales;    // [rows] FP32 scale per row
+};
+
+QuantizedFP8 quantize_matrix_fp8_e4m3(const float* w, std::size_t rows, std::size_t cols);
+void dequantize_matrix_fp8_e4m3(const QuantizedFP8& q, float* out);
+
+// BMG-Q4: Group-32 symmetric INT4 in SOA layout (16-byte aligned: 4 uint32_t words per group)
+// Each weight is quantized to q in [0..15] with zero-point 8: w ~= (q - 8) * scale.
+struct QuantizedQ4 {
+    std::size_t rows = 0;
+    std::size_t cols = 0;
+    std::vector<std::uint32_t> packed; // [rows * (cols/32) * 4]
+    std::vector<std::uint16_t> scales; // [rows * (cols/32)] FP16 scales
+};
+
+QuantizedQ4 quantize_matrix_bmg_q4(const float* w, std::size_t rows, std::size_t cols);
+void dequantize_matrix_bmg_q4(const QuantizedQ4& q, float* out);
+
+// BMG-Q3: Group-32 symmetric INT3 in SOA layout (3 uint32_t words = 12 bytes per group)
+// Each weight is quantized to q in [1..7] with zero-point 4: w ~= (q - 4) * scale (range [-3..+3]).
+// Packing:
+//   w0: bits [0..29] = elem 0..9 (3b each), bits [30..31] = low 2b of elem 30
+//   w1: bits [0..29] = elem 10..19 (3b each), bit 30 = high 1b of elem 30, bit 31 = low 1b of elem 31
+//   w2: bits [0..29] = elem 20..29 (3b each), bits [30..31] = high 2b of elem 31
+struct QuantizedQ3 {
+    std::size_t rows = 0;
+    std::size_t cols = 0;
+    std::vector<std::uint32_t> packed; // [rows * (cols/32) * 3]
+    std::vector<std::uint16_t> scales; // [rows * (cols/32)] FP16 scales
+};
+
+QuantizedQ3 quantize_matrix_bmg_q3(const float* w, std::size_t rows, std::size_t cols);
+void dequantize_matrix_bmg_q3(const QuantizedQ3& q, float* out);
 
 } // namespace battlemage

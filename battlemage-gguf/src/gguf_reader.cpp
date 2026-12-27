@@ -13,49 +13,42 @@ std::size_t GGUFReader::ggml_type_block_size(GGMLType type) {
         case GGMLType::Q4_0: case GGMLType::Q4_1: return 32;
         case GGMLType::Q5_0: case GGMLType::Q5_1: return 32;
         case GGMLType::Q8_0: case GGMLType::Q8_1: return 32;
-        case GGMLType::Q2_K: return 32;
-        case GGMLType::Q3_K_S: case GGMLType::Q3_K_M: case GGMLType::Q3_K_L: return 32;
-        case GGMLType::Q4_K_S: case GGMLType::Q4_K_M: return 32;
-        case GGMLType::Q5_K_S: case GGMLType::Q5_K_M: return 32;
-        case GGMLType::Q6_K: return 32;
-        case GGMLType::Q8_K: return 32;
-        case GGMLType::IQ2_XXS: case GGMLType::IQ2_XS: return 32;
-        case GGMLType::IQ3_XXS: return 32;
-        case GGMLType::IQ1_S: case GGMLType::IQ1_M: return 32;
-        case GGMLType::Q4_K: case GGMLType::Q5_K: return 32;
-        case GGMLType::IQ2_S: case GGMLType::IQ3_S: return 32;
-        default: return 32;
+        case GGMLType::Q2_K:
+        case GGMLType::Q3_K_S: case GGMLType::Q3_K_M: case GGMLType::Q3_K_L:
+        case GGMLType::Q4_K_S: case GGMLType::Q4_K_M:
+        case GGMLType::Q5_K_S: case GGMLType::Q5_K_M:
+        case GGMLType::Q6_K: case GGMLType::Q8_K:
+        case GGMLType::Q4_K: case GGMLType::Q5_K:
+        case GGMLType::IQ2_XXS: case GGMLType::IQ2_XS: case GGMLType::IQ2_S:
+        case GGMLType::IQ3_XXS: case GGMLType::IQ3_S:
+        case GGMLType::IQ1_S: case GGMLType::IQ1_M:
+            return 256;
+        default: return 1;
     }
 }
 
 std::size_t GGUFReader::ggml_type_block_bytes(GGMLType type) {
     switch (type) {
-        case GGMLType::Q4_0: return 2;
-        case GGMLType::Q4_1: return 2;
-        case GGMLType::Q5_0: return 2;
-        case GGMLType::Q5_1: return 2;
-        case GGMLType::Q8_0: return 1;
-        case GGMLType::Q8_1: return 1;
-        case GGMLType::Q2_K: return 2;
-        case GGMLType::Q3_K_S: return 2;
-        case GGMLType::Q3_K_M: return 2;
-        case GGMLType::Q3_K_L: return 2;
-        case GGMLType::Q4_K_S: return 2;
-        case GGMLType::Q4_K_M: return 2;
-        case GGMLType::Q5_K_S: return 2;
-        case GGMLType::Q5_K_M: return 2;
-        case GGMLType::Q6_K: return 1;
-        case GGMLType::Q8_K: return 1;
-        case GGMLType::IQ2_XXS: return 2;
-        case GGMLType::IQ2_XS: return 2;
-        case GGMLType::IQ3_XXS: return 2;
-        case GGMLType::IQ1_S: return 2;
-        case GGMLType::IQ1_M: return 2;
+        case GGMLType::Q4_0: return 18;
+        case GGMLType::Q4_1: return 20;
+        case GGMLType::Q5_0: return 22;
+        case GGMLType::Q5_1: return 24;
+        case GGMLType::Q8_0: return 34;
+        case GGMLType::Q8_1: return 36;
+        case GGMLType::Q2_K: return 84;
+        case GGMLType::Q3_K_S: case GGMLType::Q3_K_M: case GGMLType::Q3_K_L: return 110;
+        case GGMLType::Q4_K_S: case GGMLType::Q4_K_M: case GGMLType::Q4_K: return 144;
+        case GGMLType::Q5_K_S: case GGMLType::Q5_K_M: case GGMLType::Q5_K: return 176;
+        case GGMLType::Q6_K: return 210;
+        case GGMLType::Q8_K: return 292;
+        case GGMLType::IQ2_XXS: return 66;
+        case GGMLType::IQ2_XS: return 74;
+        case GGMLType::IQ2_S: return 82;
+        case GGMLType::IQ3_XXS: return 98;
+        case GGMLType::IQ3_S: return 110;
+        case GGMLType::IQ1_S: return 50;
+        case GGMLType::IQ1_M: return 56;
         case GGMLType::BF16: return 2;
-        case GGMLType::Q4_K: return 2;
-        case GGMLType::Q5_K: return 2;
-        case GGMLType::IQ2_S: return 2;
-        case GGMLType::IQ3_S: return 2;
         case GGMLType::F32: return 4;
         case GGMLType::F16: return 2;
         case GGMLType::I32: return 4;
@@ -263,9 +256,8 @@ bool GGUFReader::load_tensor_data(std::size_t tensor_idx, Tensor& out) const {
         out = Tensor(Tensor::DType::BF16, ti.dims);
         std::memcpy(out.data(), raw.data(), raw.size());
     } else {
-        // Quantized: store as raw bytes in I8 tensor
-        std::vector<std::int64_t> shape = ti.dims;
-        out = Tensor(Tensor::DType::I8, shape);
+        // Quantized: store raw bytes in a 1D byte-sized I8 tensor (prevents overflow when size_bytes > numel)
+        out = Tensor(Tensor::DType::I8, {static_cast<std::int64_t>(ti.size_bytes)});
         std::memcpy(out.data(), raw.data(), raw.size());
     }
 

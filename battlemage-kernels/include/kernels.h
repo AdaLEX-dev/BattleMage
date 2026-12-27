@@ -58,4 +58,31 @@ void kernel_attention_gqa_f32(const float* q, const float* k, const float* v, fl
                               std::size_t seq_len, std::size_t n_heads, std::size_t n_kv_heads,
                               std::size_t head_dim);
 
+// ----- M4 Quantization & INT8 XMX DPAS kernels -----
+
+// Hardware Xe2-HPG INT8 XMX DPAS GEMM: C[M, N] = A[M, K] * B[K, N] (int8 -> int32)
+void kernel_matmul_xmx_i8_i32(const std::int8_t* a, const std::int8_t* b, std::int32_t* c,
+                              std::size_t m, std::size_t n, std::size_t k);
+
+// BMG-Q4 (group-32 SOA INT4, 4 uint32_t words + 1 FP16 scale per group)
+void kernel_dequant_q4_to_f16(const std::uint32_t* packed, const std::uint16_t* scales,
+                              std::uint16_t* out_f16, std::size_t rows, std::size_t cols);
+void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_packed,
+                              const std::uint16_t* w_scales, const float* bias, float* y,
+                              std::size_t m, std::size_t in_features, std::size_t out_features);
+
+// BMG-Q3 (group-32 SOA INT3, 3 uint32_t words + 1 FP16 scale per group)
+void kernel_dequant_q3_to_f16(const std::uint32_t* packed, const std::uint16_t* scales,
+                              std::uint16_t* out_f16, std::size_t rows, std::size_t cols);
+void kernel_linear_q3_f16_f32(const std::uint16_t* x, const std::uint32_t* w_packed,
+                              const std::uint16_t* w_scales, const float* bias, float* y,
+                              std::size_t m, std::size_t in_features, std::size_t out_features);
+
+// BMG-FP8 (OCP E4M3FN + per-row FP32 scale)
+void kernel_dequant_fp8_to_f16(const std::uint8_t* weights_fp8, const float* row_scales,
+                               std::uint16_t* out_f16, std::size_t rows, std::size_t cols);
+void kernel_linear_fp8_f16_f32(const std::uint16_t* x, const std::uint8_t* w_fp8,
+                               const float* w_row_scales, const float* bias, float* y,
+                               std::size_t m, std::size_t in_features, std::size_t out_features);
+
 } // namespace battlemage

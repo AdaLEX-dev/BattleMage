@@ -14,6 +14,7 @@ int main(int argc, char** argv) {
     int max_new_tokens = 32;
     bool info_only = false;
     bool force_cpu = false;
+    battlemage::QuantMode qmode = battlemage::QuantMode::FP16;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -23,6 +24,17 @@ int main(int argc, char** argv) {
         else if (arg == "--tokens" && i + 1 < argc) max_new_tokens = std::stoi(argv[++i]);
         else if (arg == "--info") info_only = true;
         else if (arg == "--cpu") force_cpu = true;
+        else if (arg == "--quant" && i + 1 < argc) {
+            std::string q = argv[++i];
+            if (q == "fp16") qmode = battlemage::QuantMode::FP16;
+            else if (q == "fp8") qmode = battlemage::QuantMode::FP8;
+            else if (q == "q4") qmode = battlemage::QuantMode::Q4;
+            else if (q == "q3") qmode = battlemage::QuantMode::Q3;
+            else {
+                std::cerr << "Unknown --quant mode: " << q << " (expected fp16|fp8|q4|q3)\n";
+                return 1;
+            }
+        }
     }
 
     auto dev = battlemage::select_best_device();
@@ -39,9 +51,10 @@ int main(int argc, char** argv) {
 
     battlemage::Runtime rt;
     rt.set_use_gpu(!force_cpu);
+    rt.set_quant_mode(qmode);
     std::cout << "Backend: "
               << (rt.using_gpu() ? "Intel Battlemage GPU (SYCL/XMX)" : "CPU Reference")
-              << "\n";
+              << " | Quant: " << battlemage::quant_mode_name(qmode) << "\n";
 
     if (!rt.load_model(model_path)) {
         std::cerr << "Failed to load model: " << model_path << "\n";
