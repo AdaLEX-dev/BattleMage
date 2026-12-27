@@ -21,32 +21,6 @@ namespace battlemage {
 
 namespace {
 
-const float* tensor_as_f32(const Tensor* t) {
-    if (!t || !t->data()) return nullptr;
-    if (t->dtype() == Tensor::DType::F32) return static_cast<const float*>(t->data());
-    return nullptr;
-}
-
-const Tensor* find_layer_tensor(const Model& model,
-                                std::int64_t layer,
-                                const char* std_suffix,
-                                const char* legacy_suffix) {
-    std::string std_name = "blk." + std::to_string(layer) + "." + std_suffix;
-    if (const auto* t = model.get_tensor(std_name)) return t;
-    std::string legacy_name = "layers." + std::to_string(layer) + "." + legacy_suffix;
-    return model.get_tensor(legacy_name);
-}
-
-const Tensor* find_norm_tensor(const Model& model) {
-    if (const auto* t = model.get_tensor("output_norm.weight")) return t;
-    return model.get_tensor("norm.weight");
-}
-
-const Tensor* find_lm_head_tensor(const Model& model) {
-    if (const auto* t = model.get_tensor("output.weight")) return t;
-    return model.get_tensor("token_embd.weight");
-}
-
 #ifdef BATTLEMAGE_USE_SYCL
 std::string resolve_layer_tensor_name(const Model& model,
                                       std::int64_t layer,
@@ -324,6 +298,8 @@ struct Runtime::GPUModelWeights {
     std::size_t max_ffn_dim = 0;
     float rope_theta = 10000.0f;
     float rms_norm_eps = 1e-5f;
+    bool rope_neox = false;
+    Buffer rope_freqs_buf;
     std::size_t total_bytes = 0;
     std::size_t fp32_equiv_bytes = 0;
 #endif
@@ -469,8 +445,94 @@ std::size_t Runtime::gpu_weight_bytes() const {
 }
 
 void Runtime::reset_kv_cache() {
+    clear_prefix_cache();
     sequences_.clear();
     kv_cache_.reset();
+}
+
+void Runtime::clear_prefix_cache() {
+    if (kv_cache_) {
+        for (const auto& entry : prefix_cache_) {
+            for (int p : entry.page_table) {
+                kv_cache_->free_page(p);
+            }
+        }
+    }
+    prefix_cache_.clear();
+}
+
+std::size_t Runtime::reuse_prefix_cache(int seq_id, const std::vector<std::int32_t>& prompt_tokens) {
+    auto it_seq = sequences_.find(seq_id);
+    if (it_seq == sequences_.end() || !kv_cache_ || prompt_tokens.size() <= 1) return 0;
+    auto& seq = it_seq->second;
+    if (seq.num_cached_tokens != 0 || !seq.page_table.empty()) return 0;
+
+    const std::size_t page_tokens = kv_page_tokens_;
+    if (page_tokens == 0) return 0;
+    const std::size_t max_share_tokens = prompt_tokens.size() - 1;
+    const std::size_t max_share_pages = max_share_tokens / page_tokens;
+    if (max_share_pages == 0) return 0;
+
+    std::size_t best_pages = 0;
+    const PrefixEntry* best_entry = nullptr;
+    for (const auto& e : prefix_cache_) {
+        if (e.page_table.empty() || e.tokens.size() != e.page_table.size() * page_tokens) continue;
+        const std::size_t share_pages = std::min(e.page_table.size(), max_share_pages);
+        if (share_pages <= best_pages) continue;
+        const std::size_t share_tokens = share_pages * page_tokens;
+        if (std::equal(e.tokens.begin(),
+                       e.tokens.begin() + static_cast<std::ptrdiff_t>(share_tokens),
+                       prompt_tokens.begin())) {
+            best_pages = share_pages;
+            best_entry = &e;
+        }
+    }
+    if (!best_entry || best_pages == 0) return 0;
+
+    const std::size_t share_tokens = best_pages * page_tokens;
+    seq.page_table.reserve(best_pages + 4);
+    for (std::size_t i = 0; i < best_pages; ++i) {
+        const int p = best_entry->page_table[i];
+        kv_cache_->retain_page(p);
+        seq.page_table.push_back(p);
+    }
+    seq.num_cached_tokens = share_tokens;
+    ++prefix_cache_hits_;
+    prefix_cache_saved_tokens_ += share_tokens;
+    return share_tokens;
+}
+
+void Runtime::commit_prefix_cache(int seq_id, const std::vector<std::int32_t>& prompt_tokens) {
+    auto it = sequences_.find(seq_id);
+    if (it == sequences_.end() || !kv_cache_) return;
+    const auto& seq = it->second;
+    const std::size_t page_tokens = kv_page_tokens_;
+    if (page_tokens == 0) return;
+    const std::size_t full_pages = std::min(prompt_tokens.size(), seq.num_cached_tokens) / page_tokens;
+    const std::size_t commit_tokens = full_pages * page_tokens;
+    if (commit_tokens == 0 || full_pages > seq.page_table.size()) return;
+
+    for (const auto& e : prefix_cache_) {
+        if (e.tokens.size() == commit_tokens &&
+            std::equal(e.tokens.begin(), e.tokens.end(), prompt_tokens.begin())) {
+            return; // already cached
+        }
+    }
+    if (prefix_cache_.size() >= MAX_PREFIX_CACHE_ENTRIES) {
+        auto& old = prefix_cache_.front();
+        for (int p : old.page_table) kv_cache_->free_page(p);
+        prefix_cache_.erase(prefix_cache_.begin());
+    }
+    PrefixEntry entry;
+    entry.tokens.assign(prompt_tokens.begin(),
+                        prompt_tokens.begin() + static_cast<std::ptrdiff_t>(commit_tokens));
+    entry.page_table.reserve(full_pages);
+    for (std::size_t i = 0; i < full_pages; ++i) {
+        const int p = seq.page_table[i];
+        kv_cache_->retain_page(p);
+        entry.page_table.push_back(p);
+    }
+    prefix_cache_.push_back(std::move(entry));
 }
 
 bool Runtime::init_kv_cache(std::size_t max_pages, std::size_t page_tokens) {
@@ -490,7 +552,9 @@ bool Runtime::init_kv_cache(std::size_t max_pages, std::size_t page_tokens) {
     const std::size_t total_bytes = max_pages * page_bytes;
 
     sequences_.clear();
+    clear_prefix_cache();
     kv_page_tokens_ = page_tokens;
+    prefix_cache_.clear();
     kv_cache_ = std::make_unique<KVCache>(total_bytes, page_bytes);
     return true;
 }
@@ -539,6 +603,7 @@ std::size_t Runtime::kv_page_tokens() const {
 bool Runtime::load_model(const std::string& path) {
     gpu_weights_.reset();
     gpu_workspace_.reset();
+    cpu_weight_cache_.clear();
     reset_kv_cache();
     model_ = std::make_unique<Model>();
     if (!model_->load_from_gguf(path)) {
@@ -548,6 +613,40 @@ bool Runtime::load_model(const std::string& path) {
     }
     model_loaded_ = true;
     std::cout << "Runtime: model loaded from " << path << "\n";
+    if (const auto* meta = model_->gguf_meta()) {
+        TokenizerGGUFConfig cfg;
+        bool has_tokens = false;
+        for (const auto& kv : meta->kv) {
+            if (kv.key == "tokenizer.ggml.tokens") {
+                cfg.tokens = kv.array_values;
+                has_tokens = !cfg.tokens.empty();
+            } else if (kv.key == "tokenizer.ggml.merges") {
+                cfg.merges = kv.array_values;
+            } else if (kv.key == "tokenizer.ggml.token_type") {
+                cfg.token_types = kv.int_array_values;
+            } else if (kv.key == "tokenizer.ggml.model") {
+                cfg.model = kv.string_value;
+            } else if (kv.key == "tokenizer.ggml.pre") {
+                cfg.pre = kv.string_value;
+            } else if (kv.key == "tokenizer.ggml.bos_token_id") {
+                cfg.bos_id = static_cast<std::int32_t>(kv.int_value);
+                if (cfg.bos_id == 0 && cfg.unk_id == 0) cfg.unk_id = 128255;
+            } else if (kv.key == "tokenizer.ggml.eos_token_id") {
+                cfg.eos_id = static_cast<std::int32_t>(kv.int_value);
+            } else if (kv.key == "tokenizer.ggml.unknown_token_id") {
+                cfg.unk_id = static_cast<std::int32_t>(kv.int_value);
+            } else if (kv.key == "tokenizer.chat_template") {
+                cfg.chat_template = kv.string_value;
+            }
+        }
+        if (has_tokens) {
+            tokenizer_ = std::make_unique<Tokenizer>();
+            if (tokenizer_->load_gguf_bpe(cfg)) {
+                std::cout << "Runtime: auto-loaded GGUF byte-level BPE tokenizer ("
+                          << cfg.pre << ", " << cfg.tokens.size() << " tokens)\n";
+            }
+        }
+    }
     return true;
 }
 
@@ -580,8 +679,16 @@ bool Runtime::ensure_gpu_weights() {
     gw->head_dim = gw->embd_dim / gw->n_heads;
     gw->rope_theta = model_->rope_theta();
     gw->rms_norm_eps = model_->rms_norm_eps();
+    gw->rope_neox = model_->rope_neox();
 
     std::size_t fp32_bytes = 0;
+    if (model_->has_tensor("rope_freqs.weight")) {
+        Tensor rf;
+        if (model_->load_tensor_f32("rope_freqs.weight", rf) && rf.dtype() == Tensor::DType::F32) {
+            gw->rope_freqs_buf = upload_f32_to_device(rf);
+            fp32_bytes += static_cast<std::size_t>(rf.numel()) * sizeof(float);
+        }
+    }
 
     // Deduplicate tied token_embd / lm_head (saves ~500 MiB VRAM on Llama-3.2-1B/3B!)
     gw->tied_embeddings = !model_->has_tensor("output.weight");
@@ -758,7 +865,10 @@ bool Runtime::forward_gpu(const std::vector<std::int32_t>& tokens, std::vector<f
         dispatch_linear_gpu(normed_f16_p, lw.wqkv, qkv_p, seq_len);
         kernel_split_qkv_f32(qkv_p, q_p, k_p, v_p, seq_len, embd_dim, kv_dim);
 
-        kernel_rope_f32(q_p, k_p, seq_len, n_heads, n_kv_heads, head_dim, 0, gw.rope_theta);
+        const float* rope_freqs_p = gw.rope_freqs_buf.data()
+            ? static_cast<const float*>(gw.rope_freqs_buf.data()) : nullptr;
+        kernel_rope_f32(q_p, k_p, seq_len, n_heads, n_kv_heads, head_dim, 0,
+                        gw.rope_theta, rope_freqs_p, gw.rope_neox);
         kernel_attention_gqa_f32(q_p, k_p, v_p, attn_out_p, seq_len, n_heads, n_kv_heads, head_dim);
 
         kernel_f32_to_f16(attn_out_p, attn_out_f16_p, seq_len * embd_dim);
@@ -810,6 +920,21 @@ bool Runtime::forward_gpu(const std::vector<std::int32_t>& tokens, std::vector<f
 #endif
 }
 
+const float* Runtime::cpu_f32_tensor(const std::string& name) {
+    if (const auto* t = model_->get_tensor(name)) {
+        if (t->dtype() == Tensor::DType::F32) return static_cast<const float*>(t->data());
+    }
+    auto it = cpu_weight_cache_.find(name);
+    if (it != cpu_weight_cache_.end()) {
+        return static_cast<const float*>(it->second.data());
+    }
+    Tensor t;
+    if (!model_->load_tensor_f32(name, t)) return nullptr;
+    if (t.dtype() != Tensor::DType::F32) return nullptr;
+    auto res = cpu_weight_cache_.emplace(name, std::move(t));
+    return static_cast<const float*>(res.first->second.data());
+}
+
 bool Runtime::forward_cpu(const std::vector<std::int32_t>& tokens, std::vector<float>& logits) {
     if (!model_ || !model_loaded_ || tokens.empty()) return false;
 
@@ -821,15 +946,18 @@ bool Runtime::forward_cpu(const std::vector<std::int32_t>& tokens, std::vector<f
     const int64_t kv_dim = n_kv_heads * head_dim;
     const int64_t gqa_group = n_heads / n_kv_heads;
     const int seq_len = static_cast<int>(tokens.size());
+    const float rms_eps = model_->rms_norm_eps();
 
     const auto* embd_t = model_->get_tensor("token_embd.weight");
-    const float* embd = tensor_as_f32(embd_t);
+    const auto* embd_info = model_->get_tensor_info("token_embd.weight");
+    const float* embd = cpu_f32_tensor("token_embd.weight");
     if (!embd) {
-        std::cerr << "Runtime: token_embd.weight not found or not F32\n";
+        std::cerr << "Runtime: token_embd.weight not found\n";
         return false;
     }
 
-    const int vocab_size = static_cast<int>(embd_t->shape()[0]);
+    const int vocab_size = static_cast<int>(
+        embd_t ? embd_t->shape()[0] : (embd_info ? embd_info->dims[0] : 0));
     std::vector<float> hidden(seq_len * embd_dim, 0.0f);
     for (int i = 0; i < seq_len; ++i) {
         int tok = tokens[i];
@@ -840,21 +968,21 @@ bool Runtime::forward_cpu(const std::vector<std::int32_t>& tokens, std::vector<f
 
     for (int64_t layer = 0; layer < n_layers; ++layer) {
         std::vector<float> normed(seq_len * embd_dim, 0.0f);
-        const float* attn_norm_w = tensor_as_f32(
-            find_layer_tensor(*model_, layer, "attn_norm.weight", "attention_norm.weight"));
+        const std::string an_name = model_->has_tensor("blk." + std::to_string(layer) + ".attn_norm.weight")
+            ? ("blk." + std::to_string(layer) + ".attn_norm.weight")
+            : ("layers." + std::to_string(layer) + ".attention_norm.weight");
+        const float* attn_norm_w = cpu_f32_tensor(an_name);
         for (int i = 0; i < seq_len; ++i) {
             CPUKernels::rms_norm_f32(&hidden[i * embd_dim], &normed[i * embd_dim],
-                                     attn_norm_w, embd_dim, 1e-5f);
+                                     attn_norm_w, embd_dim, rms_eps);
         }
 
-        const float* wq = tensor_as_f32(
-            find_layer_tensor(*model_, layer, "attn_q.weight", "attention_wq.weight"));
-        const float* wk = tensor_as_f32(
-            find_layer_tensor(*model_, layer, "attn_k.weight", "attention_wk.weight"));
-        const float* wv = tensor_as_f32(
-            find_layer_tensor(*model_, layer, "attn_v.weight", "attention_wv.weight"));
-        const float* wo = tensor_as_f32(
-            find_layer_tensor(*model_, layer, "attn_output.weight", "attention_wo.weight"));
+        const std::string pfx = model_->has_tensor("blk." + std::to_string(layer) + ".attn_q.weight")
+            ? ("blk." + std::to_string(layer) + ".") : ("layers." + std::to_string(layer) + ".");
+        const float* wq = cpu_f32_tensor(pfx + (pfx[0] == 'b' ? "attn_q.weight" : "attention_wq.weight"));
+        const float* wk = cpu_f32_tensor(pfx + (pfx[0] == 'b' ? "attn_k.weight" : "attention_wk.weight"));
+        const float* wv = cpu_f32_tensor(pfx + (pfx[0] == 'b' ? "attn_v.weight" : "attention_wv.weight"));
+        const float* wo = cpu_f32_tensor(pfx + (pfx[0] == 'b' ? "attn_output.weight" : "attention_wo.weight"));
 
         if (!wq || !wk || !wv || !wo) {
             std::cerr << "Runtime: attention weights missing for layer " << layer << "\n";
@@ -875,7 +1003,8 @@ bool Runtime::forward_cpu(const std::vector<std::int32_t>& tokens, std::vector<f
         }
 
         CPUKernels::rope_strided_f32(q.data(), k.data(), seq_len, n_heads, n_kv_heads,
-                                     head_dim, 0, model_->rope_theta());
+                                     head_dim, 0, model_->rope_theta(),
+                                     model_->rope_freqs_data(), model_->rope_neox());
 
         std::vector<float> attn_out(seq_len * embd_dim, 0.0f);
         for (int64_t h = 0; h < n_heads; ++h) {
@@ -911,25 +1040,24 @@ bool Runtime::forward_cpu(const std::vector<std::int32_t>& tokens, std::vector<f
         for (int i = 0; i < seq_len * embd_dim; ++i) hidden[i] += attn_proj[i];
 
         std::fill(normed.begin(), normed.end(), 0.0f);
-        const float* ffn_norm_w = tensor_as_f32(
-            find_layer_tensor(*model_, layer, "ffn_norm.weight", "ffn_norm.weight"));
+        const std::string fn_name = model_->has_tensor("blk." + std::to_string(layer) + ".ffn_norm.weight")
+            ? ("blk." + std::to_string(layer) + ".ffn_norm.weight")
+            : ("layers." + std::to_string(layer) + ".ffn_norm.weight");
+        const float* ffn_norm_w = cpu_f32_tensor(fn_name);
         for (int i = 0; i < seq_len; ++i) {
             CPUKernels::rms_norm_f32(&hidden[i * embd_dim], &normed[i * embd_dim],
-                                     ffn_norm_w, embd_dim, 1e-5f);
+                                     ffn_norm_w, embd_dim, rms_eps);
         }
 
-        const auto* w_up_t = find_layer_tensor(*model_, layer, "ffn_up.weight", "feed_forward_w1.weight");
-        const auto* w_gate_t = find_layer_tensor(*model_, layer, "ffn_gate.weight", "feed_forward_w2.weight");
-        const auto* w_down_t = find_layer_tensor(*model_, layer, "ffn_down.weight", "feed_forward_w3.weight");
-        const float* w_up = tensor_as_f32(w_up_t);
-        const float* w_gate = tensor_as_f32(w_gate_t);
-        const float* w_down = tensor_as_f32(w_down_t);
+        const float* w_up = cpu_f32_tensor(pfx + (pfx[0] == 'b' ? "ffn_up.weight" : "feed_forward_w1.weight"));
+        const float* w_gate = cpu_f32_tensor(pfx + (pfx[0] == 'b' ? "ffn_gate.weight" : "feed_forward_w2.weight"));
+        const float* w_down = cpu_f32_tensor(pfx + (pfx[0] == 'b' ? "ffn_down.weight" : "feed_forward_w3.weight"));
 
         if (!w_up || !w_gate || !w_down) {
             continue;
         }
 
-        const int64_t ffn_dim = w_up_t->shape()[0];
+        const int64_t ffn_dim = model_->ffn_dim() > 0 ? model_->ffn_dim() : embd_dim * 4;
         std::vector<float> ffn_up(seq_len * ffn_dim, 0.0f);
         std::vector<float> ffn_gate(seq_len * ffn_dim, 0.0f);
         std::vector<float> ffn_act(seq_len * ffn_dim, 0.0f);
@@ -953,13 +1081,15 @@ bool Runtime::forward_cpu(const std::vector<std::int32_t>& tokens, std::vector<f
     }
 
     std::vector<float> final_normed(seq_len * embd_dim, 0.0f);
-    const float* final_norm_w = tensor_as_f32(find_norm_tensor(*model_));
+    const float* final_norm_w = cpu_f32_tensor(
+        model_->has_tensor("output_norm.weight") ? "output_norm.weight" : "norm.weight");
     for (int i = 0; i < seq_len; ++i) {
         CPUKernels::rms_norm_f32(&hidden[i * embd_dim], &final_normed[i * embd_dim],
-                                 final_norm_w, embd_dim, 1e-5f);
+                                 final_norm_w, embd_dim, rms_eps);
     }
 
-    const float* lm_head = tensor_as_f32(find_lm_head_tensor(*model_));
+    const float* lm_head = cpu_f32_tensor(
+        model_->has_tensor("output.weight") ? "output.weight" : "token_embd.weight");
     logits.resize(seq_len * vocab_size, 0.0f);
     for (int i = 0; i < seq_len; ++i) {
         CPUKernels::linear_f32(&final_normed[i * embd_dim], lm_head, nullptr,
@@ -1151,10 +1281,13 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
                 dispatch_linear_gpu(normed_f16_p, lw.wqkv, qkv_p, num_rows);
 
                 // 1 fused RoPE + direct FP16 KV cache write (also emits q_f16 for XMX prefill)
+                const float* rope_freqs_p = gw.rope_freqs_buf.data()
+                    ? static_cast<const float*>(gw.rope_freqs_buf.data()) : nullptr;
                 kernel_rope_qkv_and_kv_write_f16(
                     qkv_p, q_p, kv_pool_p, pos_p, spage_p, soff_p,
                     num_rows, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim,
-                    gw.rope_theta, is_decode_step ? nullptr : q_f16_p);
+                    gw.rope_theta, is_decode_step ? nullptr : q_f16_p,
+                    rope_freqs_p, gw.rope_neox);
 
                 // FlashAttention-2 XMX (prefill) / FlashDecoding Split-K (decode), direct FP16 output
                 kernel_paged_attention_f16_out(
@@ -1303,9 +1436,12 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
     const std::size_t gqa_group = n_heads / n_kv_heads;
 
     const auto* embd_t = model_->get_tensor("token_embd.weight");
-    const float* embd = tensor_as_f32(embd_t);
+    const auto* embd_info = model_->get_tensor_info("token_embd.weight");
+    const float* embd = cpu_f32_tensor("token_embd.weight");
     if (!embd) return false;
-    const std::size_t vocab_size = static_cast<std::size_t>(embd_t->shape()[0]);
+    const std::size_t vocab_size = static_cast<std::size_t>(
+        embd_t ? embd_t->shape()[0] : (embd_info ? embd_info->dims[0] : 0));
+    const float rms_eps = model_->rms_norm_eps();
 
     auto* kv_pool_u16 = static_cast<std::uint16_t*>(kv_cache_->pool_base());
 
@@ -1319,17 +1455,21 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
     }
 
     for (std::size_t layer = 0; layer < n_layers; ++layer) {
+        const std::string lprefix = model_->has_tensor("blk." + std::to_string(layer) + ".attn_q.weight")
+            ? ("blk." + std::to_string(layer) + ".") : ("layers." + std::to_string(layer) + ".");
+        const bool std_blk = (lprefix[0] == 'b');
+
         std::vector<float> normed(num_rows * embd_dim, 0.0f);
-        const float* attn_norm_w = tensor_as_f32(
-            find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "attn_norm.weight", "attention_norm.weight"));
+        const float* attn_norm_w = cpu_f32_tensor(
+            lprefix + (std_blk ? "attn_norm.weight" : "attention_norm.weight"));
         for (std::size_t r = 0; r < num_rows; ++r) {
-            CPUKernels::rms_norm_f32(&hidden[r * embd_dim], &normed[r * embd_dim], attn_norm_w, embd_dim, 1e-5f);
+            CPUKernels::rms_norm_f32(&hidden[r * embd_dim], &normed[r * embd_dim], attn_norm_w, embd_dim, rms_eps);
         }
 
-        const float* wq = tensor_as_f32(find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "attn_q.weight", "attention_wq.weight"));
-        const float* wk = tensor_as_f32(find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "attn_k.weight", "attention_wk.weight"));
-        const float* wv = tensor_as_f32(find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "attn_v.weight", "attention_wv.weight"));
-        const float* wo = tensor_as_f32(find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "attn_output.weight", "attention_wo.weight"));
+        const float* wq = cpu_f32_tensor(lprefix + (std_blk ? "attn_q.weight" : "attention_wq.weight"));
+        const float* wk = cpu_f32_tensor(lprefix + (std_blk ? "attn_k.weight" : "attention_wk.weight"));
+        const float* wv = cpu_f32_tensor(lprefix + (std_blk ? "attn_v.weight" : "attention_wv.weight"));
+        const float* wo = cpu_f32_tensor(lprefix + (std_blk ? "attn_output.weight" : "attention_wo.weight"));
         if (!wq || !wk || !wv || !wo) return false;
 
         std::vector<float> q(num_rows * embd_dim, 0.0f);
@@ -1341,25 +1481,32 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
             CPUKernels::linear_f32(&normed[r * embd_dim], wv, nullptr, &v[r * kv_dim], embd_dim, kv_dim);
         }
 
-        // Batched RoPE
+        // Batched RoPE matching model architecture + optional rope_freqs
         const std::size_t half = head_dim / 2;
+        const bool neox = model_->rope_neox();
+        const float* rf = model_->rope_freqs_data();
+        const float theta_base = model_->rope_theta();
         for (std::size_t r = 0; r < num_rows; ++r) {
             const float pos = static_cast<float>(flat_positions[r]);
             for (std::size_t i = 0; i < half; ++i) {
-                const float theta = pos / std::pow(model_->rope_theta(), (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+                float inv_freq = 1.0f / std::pow(theta_base, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+                if (rf && rf[i] != 0.0f) inv_freq /= rf[i];
+                const float theta = pos * inv_freq;
                 const float cos_t = std::cos(theta);
                 const float sin_t = std::sin(theta);
+                const std::size_t i0 = neox ? i : (2u * i);
+                const std::size_t i1 = neox ? (i + half) : (2u * i + 1u);
                 for (std::size_t h = 0; h < n_heads; ++h) {
                     float* qr = &q[r * embd_dim + h * head_dim];
-                    float q0 = qr[i], q1 = qr[i + half];
-                    qr[i] = q0 * cos_t - q1 * sin_t;
-                    qr[i + half] = q0 * sin_t + q1 * cos_t;
+                    float q0 = qr[i0], q1 = qr[i1];
+                    qr[i0] = q0 * cos_t - q1 * sin_t;
+                    qr[i1] = q0 * sin_t + q1 * cos_t;
                 }
                 for (std::size_t h = 0; h < n_kv_heads; ++h) {
                     float* kr = &k[r * kv_dim + h * head_dim];
-                    float k0 = kr[i], k1 = kr[i + half];
-                    kr[i] = k0 * cos_t - k1 * sin_t;
-                    kr[i + half] = k0 * sin_t + k1 * cos_t;
+                    float k0 = kr[i0], k1 = kr[i1];
+                    kr[i0] = k0 * cos_t - k1 * sin_t;
+                    kr[i1] = k0 * sin_t + k1 * cos_t;
                 }
             }
         }
@@ -1426,21 +1573,18 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
         for (std::size_t i = 0; i < num_rows * embd_dim; ++i) hidden[i] += attn_proj[i];
 
         std::fill(normed.begin(), normed.end(), 0.0f);
-        const float* ffn_norm_w = tensor_as_f32(
-            find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "ffn_norm.weight", "ffn_norm.weight"));
+        const float* ffn_norm_w = cpu_f32_tensor(lprefix + "ffn_norm.weight");
         for (std::size_t r = 0; r < num_rows; ++r) {
-            CPUKernels::rms_norm_f32(&hidden[r * embd_dim], &normed[r * embd_dim], ffn_norm_w, embd_dim, 1e-5f);
+            CPUKernels::rms_norm_f32(&hidden[r * embd_dim], &normed[r * embd_dim], ffn_norm_w, embd_dim, rms_eps);
         }
 
-        const auto* w_up_t = find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "ffn_up.weight", "feed_forward_w1.weight");
-        const auto* w_gate_t = find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "ffn_gate.weight", "feed_forward_w2.weight");
-        const auto* w_down_t = find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "ffn_down.weight", "feed_forward_w3.weight");
-        const float* w_up = tensor_as_f32(w_up_t);
-        const float* w_gate = tensor_as_f32(w_gate_t);
-        const float* w_down = tensor_as_f32(w_down_t);
+        const float* w_up = cpu_f32_tensor(lprefix + (std_blk ? "ffn_up.weight" : "feed_forward_w1.weight"));
+        const float* w_gate = cpu_f32_tensor(lprefix + (std_blk ? "ffn_gate.weight" : "feed_forward_w2.weight"));
+        const float* w_down = cpu_f32_tensor(lprefix + (std_blk ? "ffn_down.weight" : "feed_forward_w3.weight"));
         if (!w_up || !w_gate || !w_down) continue;
 
-        const std::size_t ffn_dim = static_cast<std::size_t>(w_up_t->shape()[0]);
+        const std::size_t ffn_dim = static_cast<std::size_t>(
+            model_->ffn_dim() > 0 ? model_->ffn_dim() : embd_dim * 4);
         std::vector<float> ffn_up(ffn_dim), ffn_gate(ffn_dim), ffn_act(ffn_dim), ffn_down(embd_dim);
         for (std::size_t r = 0; r < num_rows; ++r) {
             CPUKernels::linear_f32(&normed[r * embd_dim], w_up, nullptr, ffn_up.data(), embd_dim, ffn_dim);
@@ -1454,15 +1598,17 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
         }
     }
 
-    const float* final_norm_w = tensor_as_f32(find_norm_tensor(*model_));
-    const float* lm_head = tensor_as_f32(find_lm_head_tensor(*model_));
+    const float* final_norm_w = cpu_f32_tensor(
+        model_->has_tensor("output_norm.weight") ? "output_norm.weight" : "norm.weight");
+    const float* lm_head = cpu_f32_tensor(
+        model_->has_tensor("output.weight") ? "output.weight" : "token_embd.weight");
     if (last_logits_per_seq) last_logits_per_seq->resize(B);
     if (next_tokens_per_seq) next_tokens_per_seq->resize(B);
     std::vector<float> fn(embd_dim);
     std::vector<float> row_logits(vocab_size);
     for (std::size_t s = 0; s < B; ++s) {
         const std::size_t r = last_row_index[s];
-        CPUKernels::rms_norm_f32(&hidden[r * embd_dim], fn.data(), final_norm_w, embd_dim, 1e-5f);
+        CPUKernels::rms_norm_f32(&hidden[r * embd_dim], fn.data(), final_norm_w, embd_dim, rms_eps);
         row_logits.assign(vocab_size, 0.0f);
         CPUKernels::linear_f32(fn.data(), lm_head, nullptr, row_logits.data(), embd_dim, vocab_size);
         if (last_logits_per_seq) {
@@ -1520,48 +1666,136 @@ InferenceResponse Runtime::infer(const InferenceRequest& req) {
     return resp;
 }
 
-std::string Runtime::generate(const std::string& prompt, int max_new_tokens,
-                              const SamplingParams& params) {
+std::vector<std::int32_t> Runtime::tokenize(const std::string& text) const {
+    if (!tokenizer_) return {};
+    return tokenizer_->encode(text, true, false, true);
+}
+
+std::string Runtime::format_chat_prompt(const std::string& system_prompt,
+                                        const std::string& user_prompt) const {
+    if (!tokenizer_) return user_prompt;
+    return tokenizer_->format_chat_prompt(system_prompt, user_prompt);
+}
+
+bool Runtime::prepare() {
+    if (!model_loaded_ || !model_) return false;
+    if (!ensure_kv_cache()) return false;
+    if (using_gpu()) {
+        return ensure_gpu_weights();
+    }
+    return true;
+}
+
+bool Runtime::prefill_prompt(int seq_id, const std::vector<std::int32_t>& prompt_tokens,
+                             std::int32_t& last_token,
+                             std::vector<float>* last_logits) {
+    if (!model_loaded_ || !model_ || prompt_tokens.empty()) return false;
+    const std::size_t shared = reuse_prefix_cache(seq_id, prompt_tokens);
+    std::vector<std::int32_t> chunk(prompt_tokens.begin() + static_cast<std::ptrdiff_t>(shared),
+                                    prompt_tokens.end());
+    if (chunk.empty()) return false;
+    BatchStepInput batch;
+    batch.seq_ids.push_back(seq_id);
+    batch.token_chunks.push_back(std::move(chunk));
+    if (last_logits) {
+        std::vector<std::vector<float>> outs;
+        if (!forward_batch_paged(batch, outs) || outs.empty()) return false;
+        auto it = std::max_element(outs[0].begin(), outs[0].end());
+        last_token = static_cast<std::int32_t>(std::distance(outs[0].begin(), it));
+        *last_logits = std::move(outs[0]);
+    } else {
+        std::vector<std::int32_t> next_ids;
+        if (!forward_batch_paged_argmax(batch, next_ids) || next_ids.empty()) return false;
+        last_token = next_ids[0];
+    }
+    if (shared < prompt_tokens.size()) {
+        commit_prefix_cache(seq_id, prompt_tokens);
+    }
+    return true;
+}
+
+std::string Runtime::generate_stream(const std::string& prompt, int max_new_tokens,
+                                     const SamplingParams& params,
+                                     const std::function<void(const std::string&)>& on_text) {
     if (!tokenizer_) {
         std::cerr << "Runtime: no tokenizer loaded\n";
         return "";
     }
 
-    auto tokens = tokenizer_->encode(prompt);
+    auto tokens = tokenizer_->encode(prompt, true, false, true);
     if (tokens.empty() || max_new_tokens <= 0) {
-        return prompt;
+        return "";
     }
 
     int seq_id = create_sequence();
     if (seq_id < 0) {
         std::cerr << "Runtime: failed to allocate KV sequence\n";
-        return prompt;
+        return "";
     }
 
-    std::string result = prompt;
-    std::vector<std::int32_t> step_tokens = tokens;
+    const std::size_t shared = reuse_prefix_cache(seq_id, tokens);
+    std::string full_output;
+    std::vector<std::int32_t> step_tokens(
+        tokens.begin() + static_cast<std::ptrdiff_t>(shared), tokens.end());
+    SamplingParams cur_params = params;
 
     for (int i = 0; i < max_new_tokens; ++i) {
-        BatchStepInput batch;
-        batch.seq_ids.push_back(seq_id);
-        batch.token_chunks.push_back(step_tokens);
-
-        std::vector<std::vector<float>> logits_per_seq;
-        if (!forward_batch_paged(batch, logits_per_seq) || logits_per_seq.empty()) {
-            std::cerr << "Runtime: paged forward failed at step " << i << "\n";
-            break;
+        std::vector<std::int32_t> next_ids;
+        if (cur_params.temperature <= 0.0f) {
+            BatchStepInput batch;
+            batch.seq_ids.push_back(seq_id);
+            batch.token_chunks.push_back(step_tokens);
+            if (!forward_batch_paged_argmax(batch, next_ids) || next_ids.empty()) {
+                std::cerr << "Runtime: paged argmax failed at step " << i << "\n";
+                break;
+            }
+        } else {
+            BatchStepInput batch;
+            batch.seq_ids.push_back(seq_id);
+            batch.token_chunks.push_back(step_tokens);
+            std::vector<std::vector<float>> logits_per_seq;
+            if (!forward_batch_paged(batch, logits_per_seq) || logits_per_seq.empty()) {
+                std::cerr << "Runtime: paged forward failed at step " << i << "\n";
+                break;
+            }
+            cur_params.seed = params.seed + i;
+            next_ids.push_back(sample_token(logits_per_seq[0].data(),
+                                            static_cast<int>(logits_per_seq[0].size()),
+                                            cur_params));
         }
 
-        const auto& last_logits = logits_per_seq[0];
-        int next_token = sample_token(last_logits.data(), static_cast<int>(last_logits.size()), params);
+        if (i == 0 && shared < tokens.size()) {
+            commit_prefix_cache(seq_id, tokens);
+        }
+
+        int next_token = next_ids[0];
         if (next_token == tokenizer_->eos_id()) break;
 
-        result += tokenizer_->id_to_token_str(next_token);
+        std::string piece = tokenizer_->decode({next_token}, true);
+        full_output += piece;
+        if (on_text && !piece.empty()) {
+            on_text(piece);
+        }
         step_tokens = {next_token};
     }
 
     free_sequence(seq_id);
-    return result;
+    return full_output;
+}
+
+std::string Runtime::generate(const std::string& prompt, int max_new_tokens,
+                              const SamplingParams& params) {
+    return generate_stream(prompt, max_new_tokens, params, nullptr);
+}
+
+std::string Runtime::chat(const std::string& user_prompt, const std::string& system_prompt,
+                          int max_new_tokens, const SamplingParams& params) {
+    if (!tokenizer_) {
+        std::cerr << "Runtime: no tokenizer loaded\n";
+        return "";
+    }
+    std::string formatted = tokenizer_->format_chat_prompt(system_prompt, user_prompt);
+    return generate_stream(formatted, max_new_tokens, params, nullptr);
 }
 
 } // namespace battlemage

@@ -40,7 +40,9 @@ void kernel_rms_norm_f32(const float* x, float* y, const float* weight,
 void kernel_rope_f32(float* q, float* k, std::size_t seq_len,
                      std::size_t n_heads, std::size_t n_kv_heads,
                      std::size_t head_dim, std::size_t pos_offset = 0,
-                     float rope_theta = 10000.0f);
+                     float rope_theta = 10000.0f,
+                     const float* rope_freqs = nullptr,
+                     bool neox = false);
 
 // Fused SwiGLU: out[i] = silu(gate[i]) * up[i]
 void kernel_swiglu_f32(const float* gate, const float* up, float* out, std::size_t n);
@@ -133,7 +135,9 @@ void kernel_linear_fp8_f16_f32(const std::uint16_t* x, const std::uint8_t* w_fp8
 void kernel_rope_batched_f32(float* q, float* k, const std::int32_t* positions,
                              std::size_t num_rows, std::size_t n_heads,
                              std::size_t n_kv_heads, std::size_t head_dim,
-                             float rope_theta = 10000.0f);
+                             float rope_theta = 10000.0f,
+                             const float* rope_freqs = nullptr,
+                             bool neox = false);
 
 // Append K/V rows into paged FP16 KV pool:
 // Pool layout: [num_pages, n_layers, 2 (K=0, V=1), page_tokens, n_kv_heads, head_dim]
@@ -155,7 +159,9 @@ void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
                                       std::size_t n_layers, std::size_t page_tokens,
                                       std::size_t n_heads, std::size_t n_kv_heads,
                                       std::size_t head_dim, float rope_theta = 10000.0f,
-                                      std::uint16_t* q_out_f16 = nullptr);
+                                      std::uint16_t* q_out_f16 = nullptr,
+                                      const float* rope_freqs = nullptr,
+                                      bool neox = false);
 
 // Unified Causal GQA PagedAttention (solo decode, multi-token prefill, mixed continuous batches)
 void kernel_paged_attention_f32(const float* q, const std::uint16_t* kv_pool_f16,

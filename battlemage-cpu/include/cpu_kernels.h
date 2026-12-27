@@ -10,6 +10,7 @@
 namespace battlemage {
 
 class GGUFReader;
+struct GGUFMeta;
 struct TensorInfo;
 
 // CPU reference inference kernels (baseline correctness for M2)
@@ -40,7 +41,9 @@ public:
     static void rope_strided_f32(float* q, float* k, std::size_t seq_len,
                                  std::size_t n_heads, std::size_t n_kv_heads,
                                  std::size_t head_dim, std::size_t pos_offset = 0,
-                                 float rope_theta = 10000.0f);
+                                 float rope_theta = 10000.0f,
+                                 const float* rope_freqs = nullptr,
+                                 bool neox = false);
 
     // Softmax (in-place, row-major: rows of length n)
     static void softmax_f32(float* y, std::size_t rows, std::size_t n);
@@ -82,6 +85,14 @@ public:
     std::int64_t ffn_dim() const { return ffn_dim_; }
     float rope_theta() const { return rope_theta_; }
     float rms_norm_eps() const { return rms_norm_eps_; }
+    bool rope_neox() const { return rope_neox_; }
+    const float* rope_freqs_data() const {
+        return rope_freqs_.empty() ? nullptr : rope_freqs_.data();
+    }
+    std::size_t rope_freqs_size() const { return rope_freqs_.size(); }
+
+    // Raw GGUF metadata access (for tokenizer / chat template extraction)
+    const GGUFMeta* gguf_meta() const;
 
 private:
     std::map<std::string, Tensor> tensors_;
@@ -95,6 +106,8 @@ private:
     std::int64_t ffn_dim_ = 0;
     float rope_theta_ = 10000.0f;
     float rms_norm_eps_ = 1e-5f;
+    bool rope_neox_ = false;
+    std::vector<float> rope_freqs_;
 };
 
 } // namespace battlemage

@@ -75,7 +75,10 @@ struct GGUFMetaKV {
     std::int64_t int_value = 0;
     double float_value = 0.0;
     bool bool_value = false;
+    std::uint32_t array_type = 0;
+    std::uint64_t array_count = 0;
     std::vector<std::string> array_values;
+    std::vector<std::int64_t> int_array_values;
 };
 
 struct TensorInfo {

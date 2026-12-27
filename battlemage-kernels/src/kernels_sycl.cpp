@@ -583,7 +583,7 @@ void kernel_rms_norm_f32(const float* x, float* y, const float* weight,
 void kernel_rope_f32(float* q_ptr, float* k_ptr, std::size_t seq_len,
                      std::size_t n_heads, std::size_t n_kv_heads,
                      std::size_t head_dim, std::size_t pos_offset,
-                     float rope_theta) {
+                     float rope_theta, const float* rope_freqs, bool neox) {
     const std::size_t half = head_dim / 2;
     const std::size_t max_h = std::max(n_heads, n_kv_heads);
     const std::size_t total = seq_len * max_h * half;
@@ -601,24 +601,30 @@ void kernel_rope_f32(float* q_ptr, float* k_ptr, std::size_t seq_len,
         const std::size_t t = tmp / max_h;
 
         const float pos = static_cast<float>(pos_offset + t);
-        const float freq = sycl::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
-        const float theta = pos / freq;
+        float inv_freq = sycl::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+        if (rope_freqs) {
+            const float ff = rope_freqs[i];
+            if (ff != 0.0f) inv_freq *= ff;
+        }
+        const float theta = pos / inv_freq;
         const float cos_t = sycl::cos(theta);
         const float sin_t = sycl::sin(theta);
+        const std::size_t i0 = neox ? i : (2u * i);
+        const std::size_t i1 = neox ? (i + half) : (2u * i + 1u);
 
         if (h < n_heads) {
             float* qr = q_ptr + t * q_stride + h * head_dim;
-            const float q0 = qr[i];
-            const float q1 = qr[i + half];
-            qr[i] = q0 * cos_t - q1 * sin_t;
-            qr[i + half] = q0 * sin_t + q1 * cos_t;
+            const float q0 = qr[i0];
+            const float q1 = qr[i1];
+            qr[i0] = q0 * cos_t - q1 * sin_t;
+            qr[i1] = q0 * sin_t + q1 * cos_t;
         }
         if (h < n_kv_heads) {
             float* kr = k_ptr + t * k_stride + h * head_dim;
-            const float k0 = kr[i];
-            const float k1 = kr[i + half];
-            kr[i] = k0 * cos_t - k1 * sin_t;
-            kr[i + half] = k0 * sin_t + k1 * cos_t;
+            const float k0 = kr[i0];
+            const float k1 = kr[i1];
+            kr[i0] = k0 * cos_t - k1 * sin_t;
+            kr[i1] = k0 * sin_t + k1 * cos_t;
         }
     });
 }
@@ -2499,7 +2505,7 @@ void kernel_linear_fp8_f16_f32(const std::uint16_t* x, const std::uint8_t* w_fp8
 void kernel_rope_batched_f32(float* q_ptr, float* k_ptr, const std::int32_t* positions,
                              std::size_t num_rows, std::size_t n_heads,
                              std::size_t n_kv_heads, std::size_t head_dim,
-                             float rope_theta) {
+                             float rope_theta, const float* rope_freqs, bool neox) {
     const std::size_t half = head_dim / 2;
     const std::size_t max_h = std::max(n_heads, n_kv_heads);
     const std::size_t total = num_rows * max_h * half;
@@ -2517,24 +2523,30 @@ void kernel_rope_batched_f32(float* q_ptr, float* k_ptr, const std::int32_t* pos
         const std::size_t row = tmp / max_h;
 
         const float pos = static_cast<float>(positions[row]);
-        const float freq = sycl::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
-        const float theta = pos / freq;
+        float inv_freq = sycl::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+        if (rope_freqs) {
+            const float ff = rope_freqs[i];
+            if (ff != 0.0f) inv_freq *= ff;
+        }
+        const float theta = pos / inv_freq;
         const float cos_t = sycl::cos(theta);
         const float sin_t = sycl::sin(theta);
+        const std::size_t i0 = neox ? i : (2u * i);
+        const std::size_t i1 = neox ? (i + half) : (2u * i + 1u);
 
         if (h < n_heads) {
             float* qr = q_ptr + row * q_stride + h * head_dim;
-            const float q0 = qr[i];
-            const float q1 = qr[i + half];
-            qr[i] = q0 * cos_t - q1 * sin_t;
-            qr[i + half] = q0 * sin_t + q1 * cos_t;
+            const float q0 = qr[i0];
+            const float q1 = qr[i1];
+            qr[i0] = q0 * cos_t - q1 * sin_t;
+            qr[i1] = q0 * sin_t + q1 * cos_t;
         }
         if (h < n_kv_heads) {
             float* kr = k_ptr + row * k_stride + h * head_dim;
-            const float k0 = kr[i];
-            const float k1 = kr[i + half];
-            kr[i] = k0 * cos_t - k1 * sin_t;
-            kr[i + half] = k0 * sin_t + k1 * cos_t;
+            const float k0 = kr[i0];
+            const float k1 = kr[i1];
+            kr[i0] = k0 * cos_t - k1 * sin_t;
+            kr[i1] = k0 * sin_t + k1 * cos_t;
         }
     });
 }
@@ -2577,7 +2589,8 @@ void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
                                       std::size_t n_layers, std::size_t page_tokens,
                                       std::size_t n_heads, std::size_t n_kv_heads,
                                       std::size_t head_dim, float rope_theta,
-                                      std::uint16_t* q_out_f16) {
+                                      std::uint16_t* q_out_f16,
+                                      const float* rope_freqs, bool neox) {
     const std::size_t half = head_dim / 2;
     const std::size_t max_h = std::max(n_heads, n_kv_heads);
     const std::size_t total = num_rows * max_h * half;
@@ -2602,42 +2615,48 @@ void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
         const std::size_t h = tmp % max_h;
         const std::size_t row = tmp / max_h;
 
-        const float inv_freq = sycl::native::exp2(static_cast<float>(i) * inv_freq_scale);
+        float inv_freq = sycl::native::exp2(static_cast<float>(i) * inv_freq_scale);
+        if (rope_freqs) {
+            const float ff = rope_freqs[i];
+            if (ff != 0.0f) inv_freq /= ff;
+        }
         const float theta = static_cast<float>(positions[row]) * inv_freq;
         const float cos_t = sycl::native::cos(theta);
         const float sin_t = sycl::native::sin(theta);
+        const std::size_t i0 = neox ? i : (2u * i);
+        const std::size_t i1 = neox ? (i + half) : (2u * i + 1u);
 
         const float* qkv_row = qkv + row * qkv_dim;
 
         if (h < n_heads) {
             const float* qr = qkv_row + h * head_dim;
             const std::size_t q_off = row * embd_dim + h * head_dim;
-            const float q0 = qr[i];
-            const float q1 = qr[i + half];
+            const float q0 = qr[i0];
+            const float q1 = qr[i1];
             const float ro0 = q0 * cos_t - q1 * sin_t;
             const float ro1 = q0 * sin_t + q1 * cos_t;
             if (q_out) {
-                q_out[q_off + i] = ro0;
-                q_out[q_off + i + half] = ro1;
+                q_out[q_off + i0] = ro0;
+                q_out[q_off + i1] = ro1;
             }
             if (q_h) {
-                q_h[q_off + i] = static_cast<sycl::half>(ro0);
-                q_h[q_off + i + half] = static_cast<sycl::half>(ro1);
+                q_h[q_off + i0] = static_cast<sycl::half>(ro0);
+                q_h[q_off + i1] = static_cast<sycl::half>(ro1);
             }
         }
         if (h < n_kv_heads) {
             const float* kr = qkv_row + embd_dim + h * head_dim;
             const float* vr = qkv_row + embd_dim + kv_dim + h * head_dim;
-            const float k0 = kr[i];
-            const float k1 = kr[i + half];
+            const float k0 = kr[i0];
+            const float k1 = kr[i1];
             const std::size_t phys_page = static_cast<std::size_t>(slot_pages[row]);
             const std::size_t offset = static_cast<std::size_t>(slot_offsets[row]);
             const std::size_t base = phys_page * page_stride + layer * layer_stride +
                                      offset * kv_dim + h * head_dim;
-            pool_h[base + i] = static_cast<sycl::half>(k0 * cos_t - k1 * sin_t);
-            pool_h[base + i + half] = static_cast<sycl::half>(k0 * sin_t + k1 * cos_t);
-            pool_h[base + kv_half_stride + i] = static_cast<sycl::half>(vr[i]);
-            pool_h[base + kv_half_stride + i + half] = static_cast<sycl::half>(vr[i + half]);
+            pool_h[base + i0] = static_cast<sycl::half>(k0 * cos_t - k1 * sin_t);
+            pool_h[base + i1] = static_cast<sycl::half>(k0 * sin_t + k1 * cos_t);
+            pool_h[base + kv_half_stride + i0] = static_cast<sycl::half>(vr[i0]);
+            pool_h[base + kv_half_stride + i1] = static_cast<sycl::half>(vr[i1]);
         }
     });
 }

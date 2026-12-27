@@ -1,6 +1,7 @@
 # Build
 /build/
 /build-sycl/
+/build-sycl-aot/
 /build-llamacpp-sycl/
 /out/
 bin/

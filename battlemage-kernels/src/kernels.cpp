@@ -120,27 +120,34 @@ void kernel_rms_norm_f32(const float* x, float* y, const float* weight,
 void kernel_rope_f32(float* q, float* k, std::size_t seq_len,
                      std::size_t n_heads, std::size_t n_kv_heads,
                      std::size_t head_dim, std::size_t pos_offset,
-                     float rope_theta) {
+                     float rope_theta, const float* rope_freqs, bool neox) {
     const std::size_t half = head_dim / 2;
     const std::size_t q_stride = n_heads * head_dim;
     const std::size_t k_stride = n_kv_heads * head_dim;
     for (std::size_t t = 0; t < seq_len; ++t) {
-        float pos = static_cast<float>(pos_offset + t);
+        const float pos = static_cast<float>(pos_offset + t);
         for (std::size_t i = 0; i < half; ++i) {
-            float theta = pos / std::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
-            float cos_t = std::cos(theta);
-            float sin_t = std::sin(theta);
+            float inv_freq = 1.0f / std::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+            if (rope_freqs) {
+                const float ff = rope_freqs[i];
+                if (ff != 0.0f) inv_freq /= ff;
+            }
+            const float theta = pos * inv_freq;
+            const float cos_t = std::cos(theta);
+            const float sin_t = std::sin(theta);
+            const std::size_t i0 = neox ? i : (2u * i);
+            const std::size_t i1 = neox ? (i + half) : (2u * i + 1u);
             for (std::size_t h = 0; h < n_heads; ++h) {
                 float* qr = q + t * q_stride + h * head_dim;
-                float q0 = qr[i], q1 = qr[i + half];
-                qr[i] = q0 * cos_t - q1 * sin_t;
-                qr[i + half] = q0 * sin_t + q1 * cos_t;
+                const float q0 = qr[i0], q1 = qr[i1];
+                qr[i0] = q0 * cos_t - q1 * sin_t;
+                qr[i1] = q0 * sin_t + q1 * cos_t;
             }
             for (std::size_t h = 0; h < n_kv_heads; ++h) {
                 float* kr = k + t * k_stride + h * head_dim;
-                float k0 = kr[i], k1 = kr[i + half];
-                kr[i] = k0 * cos_t - k1 * sin_t;
-                kr[i + half] = k0 * sin_t + k1 * cos_t;
+                const float k0 = kr[i0], k1 = kr[i1];
+                kr[i0] = k0 * cos_t - k1 * sin_t;
+                kr[i1] = k0 * sin_t + k1 * cos_t;
             }
         }
     }
@@ -510,27 +517,34 @@ void kernel_linear_fp8_f16_f32(const std::uint16_t* x, const std::uint8_t* w_fp8
 void kernel_rope_batched_f32(float* q, float* k, const std::int32_t* positions,
                              std::size_t num_rows, std::size_t n_heads,
                              std::size_t n_kv_heads, std::size_t head_dim,
-                             float rope_theta) {
+                             float rope_theta, const float* rope_freqs, bool neox) {
     const std::size_t half = head_dim / 2;
     const std::size_t q_stride = n_heads * head_dim;
     const std::size_t k_stride = n_kv_heads * head_dim;
     for (std::size_t row = 0; row < num_rows; ++row) {
         const float pos = static_cast<float>(positions[row]);
         for (std::size_t i = 0; i < half; ++i) {
-            const float theta = pos / std::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+            float inv_freq = 1.0f / std::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+            if (rope_freqs) {
+                const float ff = rope_freqs[i];
+                if (ff != 0.0f) inv_freq /= ff;
+            }
+            const float theta = pos * inv_freq;
             const float cos_t = std::cos(theta);
             const float sin_t = std::sin(theta);
+            const std::size_t i0 = neox ? i : (2u * i);
+            const std::size_t i1 = neox ? (i + half) : (2u * i + 1u);
             for (std::size_t h = 0; h < n_heads; ++h) {
                 float* qr = q + row * q_stride + h * head_dim;
-                float q0 = qr[i], q1 = qr[i + half];
-                qr[i] = q0 * cos_t - q1 * sin_t;
-                qr[i + half] = q0 * sin_t + q1 * cos_t;
+                const float q0 = qr[i0], q1 = qr[i1];
+                qr[i0] = q0 * cos_t - q1 * sin_t;
+                qr[i1] = q0 * sin_t + q1 * cos_t;
             }
             for (std::size_t h = 0; h < n_kv_heads; ++h) {
                 float* kr = k + row * k_stride + h * head_dim;
-                float k0 = kr[i], k1 = kr[i + half];
-                kr[i] = k0 * cos_t - k1 * sin_t;
-                kr[i + half] = k0 * sin_t + k1 * cos_t;
+                const float k0 = kr[i0], k1 = kr[i1];
+                kr[i0] = k0 * cos_t - k1 * sin_t;
+                kr[i1] = k0 * sin_t + k1 * cos_t;
             }
         }
     }
@@ -632,13 +646,15 @@ void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
                                       std::size_t n_layers, std::size_t page_tokens,
                                       std::size_t n_heads, std::size_t n_kv_heads,
                                       std::size_t head_dim, float rope_theta,
-                                      std::uint16_t* q_out_f16) {
+                                      std::uint16_t* q_out_f16,
+                                      const float* rope_freqs, bool neox) {
     const std::size_t embd_dim = n_heads * head_dim;
     const std::size_t kv_dim = n_kv_heads * head_dim;
     std::vector<float> k_tmp(num_rows * kv_dim);
     std::vector<float> v_tmp(num_rows * kv_dim);
     kernel_split_qkv_f32(qkv, q_out, k_tmp.data(), v_tmp.data(), num_rows, embd_dim, kv_dim);
-    kernel_rope_batched_f32(q_out, k_tmp.data(), positions, num_rows, n_heads, n_kv_heads, head_dim, rope_theta);
+    kernel_rope_batched_f32(q_out, k_tmp.data(), positions, num_rows, n_heads, n_kv_heads,
+                            head_dim, rope_theta, rope_freqs, neox);
     if (q_out_f16) {
         kernel_f32_to_f16(q_out, q_out_f16, num_rows * embd_dim);
     }

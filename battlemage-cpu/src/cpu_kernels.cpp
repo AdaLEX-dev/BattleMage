@@ -85,31 +85,38 @@ void CPUKernels::rope_f32(float* q, float* k, std::size_t head_dim,
 void CPUKernels::rope_strided_f32(float* q, float* k, std::size_t seq_len,
                                   std::size_t n_heads, std::size_t n_kv_heads,
                                   std::size_t head_dim, std::size_t pos_offset,
-                                  float rope_theta) {
+                                  float rope_theta, const float* rope_freqs,
+                                  bool neox) {
     const std::size_t half = head_dim / 2;
     const std::size_t q_stride = n_heads * head_dim;
     const std::size_t k_stride = n_kv_heads * head_dim;
     for (std::size_t pos = 0; pos < seq_len; ++pos) {
         const float p = static_cast<float>(pos_offset + pos);
         for (std::size_t i = 0; i < half; ++i) {
-            const float theta =
-                p / std::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+            float inv_freq = 1.0f / std::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+            if (rope_freqs) {
+                const float ff = rope_freqs[i];
+                if (ff != 0.0f) inv_freq /= ff;
+            }
+            const float theta = p * inv_freq;
             const float cos_t = std::cos(theta);
             const float sin_t = std::sin(theta);
+            const std::size_t i0 = neox ? i : (2u * i);
+            const std::size_t i1 = neox ? (i + half) : (2u * i + 1u);
 
             for (std::size_t h = 0; h < n_heads; ++h) {
                 float* qr = q + pos * q_stride + h * head_dim;
-                const float q0 = qr[i];
-                const float q1 = qr[i + half];
-                qr[i] = q0 * cos_t - q1 * sin_t;
-                qr[i + half] = q0 * sin_t + q1 * cos_t;
+                const float q0 = qr[i0];
+                const float q1 = qr[i1];
+                qr[i0] = q0 * cos_t - q1 * sin_t;
+                qr[i1] = q0 * sin_t + q1 * cos_t;
             }
             for (std::size_t h = 0; h < n_kv_heads; ++h) {
                 float* kr = k + pos * k_stride + h * head_dim;
-                const float k0 = kr[i];
-                const float k1 = kr[i + half];
-                kr[i] = k0 * cos_t - k1 * sin_t;
-                kr[i + half] = k0 * sin_t + k1 * cos_t;
+                const float k0 = kr[i0];
+                const float k1 = kr[i1];
+                kr[i0] = k0 * cos_t - k1 * sin_t;
+                kr[i1] = k0 * sin_t + k1 * cos_t;
             }
         }
     }
@@ -191,6 +198,9 @@ bool Model::load_from_gguf(const std::string& path) {
             arch = kv.string_value;
         }
     }
+    rope_neox_ = (arch == "qwen2" || arch == "qwen3" || arch == "gptneox" ||
+                  arch == "phi3" || arch == "stablelm" || arch == "gemma" ||
+                  arch == "gemma2" || arch == "gemma3");
     for (const auto& kv : meta.kv) {
         if (kv.key == arch + ".context_length") ctx_len_ = kv.int_value;
         if (kv.key == arch + ".embedding_length") embedding_dim_ = kv.int_value;
@@ -211,6 +221,17 @@ bool Model::load_from_gguf(const std::string& path) {
               << " kv_heads=" << n_kv_heads_
               << " rope_theta=" << rope_theta_
               << " rms_eps=" << rms_norm_eps_ << "\n";
+
+    // Load optional RoPE frequency factors (Llama-3.1/3.2 llama3 rope scaling)
+    rope_freqs_.clear();
+    if (reader_->find_tensor("rope_freqs.weight") >= 0) {
+        Tensor rf;
+        if (load_tensor_f32("rope_freqs.weight", rf) && rf.dtype() == Tensor::DType::F32) {
+            const float* p = static_cast<const float*>(rf.data());
+            rope_freqs_.assign(p, p + static_cast<std::size_t>(rf.numel()));
+            std::cout << "Model: loaded rope_freqs.weight (" << rope_freqs_.size() << " factors)\n";
+        }
+    }
 
     tensors_.clear();
     constexpr std::size_t LAZY_THRESHOLD_BYTES = 32ull * 1024ull * 1024ull;
@@ -320,6 +341,10 @@ const Tensor* Model::get_tensor(const std::string& name) const {
     auto it = tensors_.find(name);
     if (it == tensors_.end()) return nullptr;
     return &it->second;
+}
+
+const GGUFMeta* Model::gguf_meta() const {
+    return reader_ ? &reader_->meta() : nullptr;
 }
 
 } // namespace battlemage

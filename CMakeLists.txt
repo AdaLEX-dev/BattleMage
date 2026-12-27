@@ -37,7 +37,7 @@ if(BATTLEMAGE_USE_SYCL)
     add_compile_definitions(BATTLEMAGE_USE_SYCL)
     if(BATTLEMAGE_SYCL_AOT_BMG)
         add_compile_options(-fsycl-targets=spir64_gen)
-        add_link_options(-fsycl-targets=spir64_gen -Xs "-device bmg")
+        add_link_options(-fsycl-targets=spir64_gen -Xs "-device bmg-g21")
     endif()
 endif()
 

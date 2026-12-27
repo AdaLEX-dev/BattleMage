@@ -489,6 +489,63 @@ void test_flash_decode_d128_parity() {
     std::filesystem::remove(tmp_path, ec);
 }
 
+void test_prefix_cache_reuse(Runtime& rt) {
+    std::cout << "=== Test 7: Prefix KV Cache Reuse & Copy-on-Write Safety ===\n";
+    BM_CHECK(rt.init_kv_cache(64, 2));
+    const std::vector<std::int32_t> prompt_a = {1, 5, 12, 7};
+    const std::vector<std::int32_t> prompt_b = {1, 5, 12, 7, 3, 9, 4, 11};
+
+    // Reference sequence C runs full prompt_b without prefix cache
+    int seq_c = rt.create_sequence();
+    BM_CHECK(seq_c >= 0);
+    std::vector<std::vector<float>> out_c;
+    BM_CHECK(rt.forward_batch_paged({{seq_c}, {prompt_b}}, out_c));
+    BM_CHECK(out_c.size() == 1);
+    std::vector<float> ref_logits = out_c[0];
+
+    // Sequence A prefills prompt_a and commits its full pages into prefix cache
+    int seq_a = rt.create_sequence();
+    BM_CHECK(seq_a >= 0);
+    std::vector<std::vector<float>> out_a;
+    BM_CHECK(rt.forward_batch_paged({{seq_a}, {prompt_a}}, out_a));
+    BM_CHECK(rt.sequence_length(seq_a) == prompt_a.size());
+    rt.commit_prefix_cache(seq_a, prompt_a);
+    // Free sequence A: shared pages must remain alive via prefix cache refcounts
+    rt.free_sequence(seq_a);
+    BM_CHECK(rt.kv_free_pages() < rt.kv_total_pages());
+
+    // Sequence B must reuse the 4 cached prefix tokens from prompt_a
+    int seq_b = rt.create_sequence();
+    BM_CHECK(seq_b >= 0);
+    const std::size_t shared = rt.reuse_prefix_cache(seq_b, prompt_b);
+    std::cout << "Prefix cache shared tokens=" << shared << "\n";
+    BM_CHECK(shared == prompt_a.size());
+    BM_CHECK(rt.sequence_length(seq_b) == shared);
+
+    // Append the suffix of prompt_b on sequence B
+    std::vector<std::int32_t> suffix(prompt_b.begin() + static_cast<std::ptrdiff_t>(shared),
+                                     prompt_b.end());
+    std::vector<std::vector<float>> out_b;
+    BM_CHECK(rt.forward_batch_paged({{seq_b}, {suffix}}, out_b));
+    BM_CHECK(out_b.size() == 1);
+    BM_CHECK(out_b[0].size() == ref_logits.size());
+
+    float max_err = 0.0f;
+    for (std::size_t i = 0; i < ref_logits.size(); ++i) {
+        BM_CHECK(std::isfinite(out_b[0][i]));
+        max_err = std::max(max_err, std::fabs(ref_logits[i] - out_b[0][i]));
+    }
+    BM_CHECK(argmax(out_b[0]) == argmax(ref_logits));
+    std::cout << "Prefix cache reuse exactness: max_err=" << max_err
+              << " argmax=" << argmax(out_b[0]) << "/" << argmax(ref_logits) << "\n";
+    BM_CHECK(max_err < 2e-2f);
+
+    rt.free_sequence(seq_b);
+    rt.free_sequence(seq_c);
+    rt.clear_prefix_cache();
+    BM_CHECK(rt.kv_free_pages() == rt.kv_total_pages());
+}
+
 } // namespace
 
 int main() {
@@ -514,6 +571,7 @@ int main() {
 #endif
         test_flash_decode_d64_parity();
         test_flash_decode_d128_parity();
+        test_prefix_cache_reuse(rt);
 
         std::error_code ec;
         std::filesystem::remove(tmp_path, ec);

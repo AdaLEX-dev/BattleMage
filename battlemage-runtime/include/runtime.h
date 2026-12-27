@@ -7,6 +7,7 @@
 #include "cpu_kernels.h"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -81,12 +82,51 @@ public:
     std::string generate(const std::string& prompt, int max_new_tokens,
                          const SamplingParams& params);
 
+    // Streaming text generation callback (chunk = newly generated UTF-8 text)
+    std::string generate_stream(const std::string& prompt, int max_new_tokens,
+                                const SamplingParams& params,
+                                const std::function<void(const std::string&)>& on_text);
+
+    // Chat turn using embedded GGUF chat template + loaded GGUF BPE tokenizer
+    std::string chat(const std::string& user_prompt, const std::string& system_prompt,
+                     int max_new_tokens, const SamplingParams& params);
+
+    // Token sequence helper
+    std::vector<std::int32_t> tokenize(const std::string& text) const;
+
+    // Prompt + cache primitives (for radix prefix reuse and streaming chat)
+    // Prefill tokens from `start_pos` onward on new or existing sequence for a prompt.
+    bool prefill_prompt(int seq_id, const std::vector<std::int32_t>& prompt_tokens,
+                        std::int32_t& last_token,
+                        std::vector<float>* last_logits = nullptr);
+    // Attempt to reuse a previously cached token prefix for seq_id (returns matched prefix length).
+    std::size_t reuse_prefix_cache(int seq_id, const std::vector<std::int32_t>& prompt_tokens);
+    // Commit current sequence KV prefix into the prefix cache after prefill.
+    void commit_prefix_cache(int seq_id, const std::vector<std::int32_t>& prompt_tokens);
+    // Clear all cached prefix entries (frees cache-held page references).
+    void clear_prefix_cache();
+    std::size_t prefix_cache_hits() const { return prefix_cache_hits_; }
+    std::size_t prefix_cache_saved_tokens() const { return prefix_cache_saved_tokens_; }
+
+    // Format a single-turn chat prompt using the loaded GGUF chat template
+    std::string format_chat_prompt(const std::string& system_prompt,
+                                   const std::string& user_prompt) const;
+
+    // Eagerly upload/initialize backend weights and caches (avoids lazy init during generation)
+    bool prepare();
+
 private:
     struct GPUModelWeights;
     struct GPUWorkspace;
     struct SequenceState {
         std::vector<std::int32_t> page_table;
         std::size_t num_cached_tokens = 0;
+        std::vector<std::int32_t> prefix_tokens;
+    };
+
+    struct PrefixEntry {
+        std::vector<std::int32_t> tokens;
+        std::vector<std::int32_t> page_table;
     };
 
     std::unique_ptr<Device> device_;
@@ -96,6 +136,11 @@ private:
     std::unique_ptr<GPUWorkspace> gpu_workspace_;
     std::unique_ptr<KVCache> kv_cache_;
     std::map<int, SequenceState> sequences_;
+    std::map<std::string, Tensor> cpu_weight_cache_;
+    std::vector<PrefixEntry> prefix_cache_;
+    static constexpr std::size_t MAX_PREFIX_CACHE_ENTRIES = 16;
+    std::size_t prefix_cache_hits_ = 0;
+    std::size_t prefix_cache_saved_tokens_ = 0;
     int next_seq_id_ = 1;
     std::size_t kv_page_tokens_ = 16;
     bool model_loaded_ = false;
@@ -110,6 +155,7 @@ private:
                                   std::vector<std::int32_t>* next_tokens_per_seq);
     bool forward_cpu(const std::vector<std::int32_t>& tokens, std::vector<float>& logits);
     bool forward_gpu(const std::vector<std::int32_t>& tokens, std::vector<float>& logits);
+    const float* cpu_f32_tensor(const std::string& name);
 };
 
 } // namespace battlemage

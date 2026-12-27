@@ -440,12 +440,32 @@ Fused zero-staging W4A16 XMX prefill (`SM_ROW_STRIDE=36` `half2` SLM + `half8` l
 
 ---
 
-## Immediate Next Steps (v0.6 — Beyond Dense Prefill/Decode)
+## v0.6 Experimental (COMPLETE on `experimental` — Real BPE Tokenizer, Chat, RoPE Fix, Prefix Cache, AOT `bmg-g21`)
 
-1. **Interactive Chat Mode + Proper BPE Tokenizer** in `tools/main.cpp` (real English chat on 1B/3B/8B!).
-2. **Quantized KV Cache (`FP8` / `Q4` pages — ExLlamaV2/V3)** to fit 32K–128K context on 12 GB Arc B580.
-3. **MoE Hot-Expert VRAM Pool + RAM Overflow (Strata/KTransformers)** & **Speculative Verify Windows (Basalt)**.
-4. **AOT BMG Compilation (`-DBATTLEMAGE_SYCL_AOT_BMG=ON`)** & DeepSeek-style MLA/INT8 XMX prefill.
+- **GGUF BPE Tokenizer & Chat (`battlemage-gguf`, `battlemage-core`, `battlemage-runtime`, `tools/main.cpp`)**:
+  - Retained `tokenizer.ggml.tokens`, `tokenizer.ggml.merges`, `tokenizer.ggml.token_type`, `tokenizer.ggml.bos_token_id`, `eos_token_id`, `unknown_token_id`, and `tokenizer.chat_template` from GGUF metadata.
+  - Implemented byte-level BPE (`load_gguf_bpe`, GPT-2/Llama-3 byte↔unicode table, Llama-3 pre-tokenizer, merge-rank map, special token splitting) and Llama-3 Instruct chat template formatting.
+  - Added streaming `Runtime::generate_stream()`, `Runtime::chat()`, `Runtime::tokenize()`, `Runtime::format_chat_prompt()`, and `Runtime::prepare()`; wired `--chat`, `--system`, `--temp`, `--top-p`, `--ctx`, `--show-tokens` into `battlemage.exe`.
+- **Critical Model Parity Fix (NORM RoPE + `rope_freqs.weight`)**:
+  - Fixed Llama-3 RoPE to `GGML_ROPE_TYPE_NORMAL` (consecutive pairs `(2i, 2i+1)`) while retaining opt-in `neox` (interleaved half-split) for Qwen3/Gemma/GPT-NeoX style architectures, and loaded optional `rope_freqs.weight` scaling factors (`theta / ff[i]`).
+  - Also fixed CPU `forward_cpu` / CPU paged reference path to work on lazy-streaming large GGUF models (`cpu_f32_tensor` lazy cache).
+  - Verified real English greedy chat on **1B, 3B, and 8B Q4** models: all answer `"The capital of France is Paris."` for `"What is the capital of France?"` in FP16 and BMG-Q4.
+- **Prefix KV Cache Reuse (Copy-on-Write via Page Refcounts)**:
+  - Implemented `reuse_prefix_cache()`, `commit_prefix_cache()`, `clear_prefix_cache()`, and `prefill_prompt()`. Complete KV pages are shared across sequences via `KVCache::retain_page()`/`free_page()` with `max_tokens-1` suffix guarantee; `test_prefix_cache_reuse` verifies exact logits parity (`max_err < 2e-2`) and zero leaks.
+- **AOT Battlemage Build (`-DBATTLEMAGE_SYCL_AOT_BMG=ON`, `bmg-g21`)**:
+  - Updated CMake AOT link flag to `-fsycl-targets=spir64_gen -Xs "-device bmg-g21"`.
+  - Built and verified `build-sycl-aot/`: `9/9` tests pass, 1B Q4 `pp512=19,983 tok/s`, `tg128=435.0 tok/s`, `663.16 MiB` VRAM (identical to JIT with zero startup JIT delay on kernels).
+- **Tests**: `build/` CPU `7/7` passed, `build-sycl/` GPU `9/9` passed, `build-sycl-aot/` AOT GPU `9/9` passed (including new GGUF BPE unit test and prefix cache reuse test).
+
+---
+
+## Immediate Next Steps (v0.7 — Break Compute & Bandwidth Limits)
+
+1. **W4A8 / INT8 / INT4 XMX Prefill** (`dpas.u8.s8` / `dpas.s4.s8` + dynamic per-32-group INT8 activation quantization).
+2. **ESIMD 2D-block-load + `ext_intel_packed` VNNI-2 GEMM** with prefetch.
+3. **Quantized Paged KV Cache (`KV-Q8` / `KV-Q4` + FWHT-256 rotation)** to fit 32K context on 12 GB Arc B580 and cut attention bandwidth 2–4×.
+4. **Lossless Speculative Decoding** using multi-row W4A16 verify windows + n-gram / compact draft model.
+5. **MoE + Tiered VRAM/RAM/SSD Hot-Expert Cache** and sub-4-bit `BMG-Q2`.
 
 ---
 

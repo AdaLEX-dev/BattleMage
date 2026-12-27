@@ -246,9 +246,53 @@ bool GGUFReader::load(const std::string& path) {
                 break;
             }
             case GGUFValueType::ARRAY: {
-                if (!skip_value(file, GGUFValueType::ARRAY)) {
-                    std::cerr << "GGUFReader: failed skipping array KV " << kv.key << "\n";
-                    return false;
+                const bool want_str = (kv.key == "tokenizer.ggml.tokens" ||
+                                       kv.key == "tokenizer.ggml.merges");
+                const bool want_int = (kv.key == "tokenizer.ggml.token_type");
+                if (!want_str && !want_int) {
+                    if (!skip_value(file, GGUFValueType::ARRAY)) {
+                        std::cerr << "GGUFReader: failed skipping array KV " << kv.key << "\n";
+                        return false;
+                    }
+                    break;
+                }
+                std::uint32_t elem_type = 0;
+                std::uint64_t count = 0;
+                if (!file.read(reinterpret_cast<char*>(&elem_type), sizeof(elem_type))) return false;
+                if (!file.read(reinterpret_cast<char*>(&count), sizeof(count))) return false;
+                kv.array_type = elem_type;
+                kv.array_count = count;
+                const auto et = static_cast<GGUFValueType>(elem_type);
+                if (want_str && et == GGUFValueType::STRING) {
+                    kv.array_values.resize(static_cast<std::size_t>(count));
+                    for (std::uint64_t j = 0; j < count; ++j) {
+                        if (!read_string(file, kv.array_values[static_cast<std::size_t>(j)])) {
+                            std::cerr << "GGUFReader: failed reading string array " << kv.key << "\n";
+                            return false;
+                        }
+                    }
+                } else if (want_int && (et == GGUFValueType::INT32 || et == GGUFValueType::UINT32)) {
+                    kv.int_array_values.resize(static_cast<std::size_t>(count));
+                    if (count > 0) {
+                        std::vector<std::uint32_t> raw_i32(static_cast<std::size_t>(count));
+                        if (!file.read(reinterpret_cast<char*>(raw_i32.data()),
+                                       static_cast<std::streamsize>(count * 4))) {
+                            std::cerr << "GGUFReader: failed reading int array " << kv.key << "\n";
+                            return false;
+                        }
+                        for (std::size_t j = 0; j < static_cast<std::size_t>(count); ++j) {
+                            if (et == GGUFValueType::INT32) {
+                                kv.int_array_values[j] = static_cast<std::int64_t>(static_cast<std::int32_t>(raw_i32[j]));
+                            } else {
+                                kv.int_array_values[j] = static_cast<std::int64_t>(raw_i32[j]);
+                            }
+                        }
+                    }
+                } else {
+                    if (!skip_value(file, GGUFValueType::ARRAY)) {
+                        std::cerr << "GGUFReader: failed skipping array KV " << kv.key << "\n";
+                        return false;
+                    }
                 }
                 break;
             }
