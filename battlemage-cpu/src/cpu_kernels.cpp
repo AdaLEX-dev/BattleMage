@@ -1,10 +1,11 @@
 #include "cpu_kernels.h"
 
 #include "quant.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iostream>
-#include <algorithm>
+#include <limits>
 
 namespace battlemage {
 
@@ -81,6 +82,39 @@ void CPUKernels::rope_f32(float* q, float* k, std::size_t head_dim,
     }
 }
 
+void CPUKernels::rope_strided_f32(float* q, float* k, std::size_t seq_len,
+                                  std::size_t n_heads, std::size_t n_kv_heads,
+                                  std::size_t head_dim, std::size_t pos_offset,
+                                  float rope_theta) {
+    const std::size_t half = head_dim / 2;
+    const std::size_t q_stride = n_heads * head_dim;
+    const std::size_t k_stride = n_kv_heads * head_dim;
+    for (std::size_t pos = 0; pos < seq_len; ++pos) {
+        const float p = static_cast<float>(pos_offset + pos);
+        for (std::size_t i = 0; i < half; ++i) {
+            const float theta =
+                p / std::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+            const float cos_t = std::cos(theta);
+            const float sin_t = std::sin(theta);
+
+            for (std::size_t h = 0; h < n_heads; ++h) {
+                float* qr = q + pos * q_stride + h * head_dim;
+                const float q0 = qr[i];
+                const float q1 = qr[i + half];
+                qr[i] = q0 * cos_t - q1 * sin_t;
+                qr[i + half] = q0 * sin_t + q1 * cos_t;
+            }
+            for (std::size_t h = 0; h < n_kv_heads; ++h) {
+                float* kr = k + pos * k_stride + h * head_dim;
+                const float k0 = kr[i];
+                const float k1 = kr[i + half];
+                kr[i] = k0 * cos_t - k1 * sin_t;
+                kr[i + half] = k0 * sin_t + k1 * cos_t;
+            }
+        }
+    }
+}
+
 void CPUKernels::softmax_f32(float* y, std::size_t rows, std::size_t n) {
     for (std::size_t r = 0; r < rows; ++r) {
         float* row = y + r * n;
@@ -101,46 +135,36 @@ void CPUKernels::softmax_f32(float* y, std::size_t rows, std::size_t n) {
 
 void CPUKernels::attention_f32(const float* q, const float* k, const float* v, float* out,
                                std::size_t seq_len, std::size_t head_dim) {
-    // q, k, v: [seq_len, head_dim]
-    // out: [seq_len, head_dim]
+    // Causal scaled dot-product attention
+    // q, k, v, out: [seq_len, head_dim]
     float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-    std::vector<float> scores(seq_len * seq_len);
+    std::vector<float> scores(seq_len);
     for (std::size_t i = 0; i < seq_len; ++i) {
-        for (std::size_t j = 0; j < seq_len; ++j) {
+        float max_val = -std::numeric_limits<float>::infinity();
+        for (std::size_t j = 0; j <= i; ++j) {
             float sum = 0.0f;
             for (std::size_t d = 0; d < head_dim; ++d) {
                 sum += q[i * head_dim + d] * k[j * head_dim + d];
             }
-            scores[i * seq_len + j] = sum * scale;
+            float s = sum * scale;
+            scores[j] = s;
+            if (s > max_val) max_val = s;
         }
-    }
 
-    // Softmax over rows
-    for (std::size_t i = 0; i < seq_len; ++i) {
-        float* row = scores.data() + i * seq_len;
-        float max_val = row[0];
-        for (std::size_t j = 1; j < seq_len; ++j) {
-            if (row[j] > max_val) max_val = row[j];
-        }
         float sum = 0.0f;
-        for (std::size_t j = 0; j < seq_len; ++j) {
-            row[j] = std::exp(row[j] - max_val);
-            sum += row[j];
+        for (std::size_t j = 0; j <= i; ++j) {
+            scores[j] = std::exp(scores[j] - max_val);
+            sum += scores[j];
         }
-        for (std::size_t j = 0; j < seq_len; ++j) {
-            row[j] /= sum;
-        }
-    }
+        float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
 
-    // out = scores @ v
-    for (std::size_t i = 0; i < seq_len; ++i) {
         for (std::size_t d = 0; d < head_dim; ++d) {
-            float sum = 0.0f;
-            for (std::size_t j = 0; j < seq_len; ++j) {
-                sum += scores[i * seq_len + j] * v[j * head_dim + d];
+            float acc = 0.0f;
+            for (std::size_t j = 0; j <= i; ++j) {
+                acc += scores[j] * v[j * head_dim + d];
             }
-            out[i * head_dim + d] = sum;
+            out[i * head_dim + d] = acc * inv_sum;
         }
     }
 }
@@ -163,13 +187,16 @@ bool Model::load_from_gguf(const std::string& path) {
         if (kv.key == "llama.block_count") n_layers_ = kv.int_value;
         if (kv.key == "llama.attention.head_count") n_heads_ = kv.int_value;
         if (kv.key == "llama.attention.head_count_kv") n_kv_heads_ = kv.int_value;
+        if (kv.key == "llama.feed_forward_length") ffn_dim_ = kv.int_value;
+        if (kv.key == "llama.rope.freq_base") rope_theta_ = static_cast<float>(kv.float_value);
     }
 
     std::cout << "Model: ctx_len=" << ctx_len_
               << " emb_dim=" << embedding_dim_
               << " layers=" << n_layers_
               << " heads=" << n_heads_
-              << " kv_heads=" << n_kv_heads_ << "\n";
+              << " kv_heads=" << n_kv_heads_
+              << " rope_theta=" << rope_theta_ << "\n";
 
     // Load all tensors
     for (std::size_t i = 0; i < meta.tensors.size(); ++i) {
@@ -180,11 +207,18 @@ bool Model::load_from_gguf(const std::string& path) {
             continue;
         }
 
-        // Dequantize quantized types to F32 for CPU inference
-        if (ti.type != GGMLType::F32 && ti.type != GGMLType::F16 &&
-            ti.type != GGMLType::BF16) {
+        // Convert F16 and quantized types to F32 for uniform CPU baseline loading
+        if (ti.type == GGMLType::F16) {
+            Tensor f32_t(Tensor::DType::F32, ti.dims);
+            const auto* src = static_cast<const std::uint16_t*>(t.data());
+            auto* dst = static_cast<float*>(f32_t.data());
+            std::size_t n = static_cast<std::size_t>(t.numel());
+            for (std::size_t idx = 0; idx < n; ++idx) {
+                dst[idx] = fp16_to_f32(reinterpret_cast<const std::uint8_t*>(&src[idx]));
+            }
+            t = std::move(f32_t);
+        } else if (ti.type != GGMLType::F32 && ti.type != GGMLType::BF16) {
             Tensor dequantized;
-            // The raw quantized bytes are in t.data() as I8
             const std::uint8_t* raw = static_cast<const std::uint8_t*>(t.data());
             if (!dequantize_tensor(ti, raw, dequantized)) {
                 std::cerr << "Model: failed to dequantize tensor " << ti.name << "\n";

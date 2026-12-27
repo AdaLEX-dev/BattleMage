@@ -33,10 +33,16 @@ public:
     static void rope_f32(float* q, float* k, std::size_t head_dim,
                          std::size_t seq_len, std::size_t head_idx);
 
+    // Strided RoPE rotary position embedding for Q[seq_len, n_heads*head_dim], K[seq_len, n_kv_heads*head_dim]
+    static void rope_strided_f32(float* q, float* k, std::size_t seq_len,
+                                 std::size_t n_heads, std::size_t n_kv_heads,
+                                 std::size_t head_dim, std::size_t pos_offset = 0,
+                                 float rope_theta = 10000.0f);
+
     // Softmax (in-place, row-major: rows of length n)
     static void softmax_f32(float* y, std::size_t rows, std::size_t n);
 
-    // Scaled dot-product attention: softmax(QK^T / sqrt(d)) * V
+    // Causal scaled dot-product attention: softmax(QK^T / sqrt(d) + causal_mask) * V
     static void attention_f32(const float* q, const float* k, const float* v, float* out,
                               std::size_t seq_len, std::size_t head_dim);
 };
@@ -62,6 +68,8 @@ public:
     std::int64_t n_layers() const { return n_layers_; }
     std::int64_t n_heads() const { return n_heads_; }
     std::int64_t n_kv_heads() const { return n_kv_heads_; }
+    std::int64_t ffn_dim() const { return ffn_dim_; }
+    float rope_theta() const { return rope_theta_; }
 
 private:
     std::map<std::string, Tensor> tensors_;
@@ -70,6 +78,8 @@ private:
     std::int64_t n_layers_ = 32;
     std::int64_t n_heads_ = 32;
     std::int64_t n_kv_heads_ = 32;
+    std::int64_t ffn_dim_ = 0;
+    float rope_theta_ = 10000.0f;
 };
 
 } // namespace battlemage

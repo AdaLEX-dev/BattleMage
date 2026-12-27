@@ -10,6 +10,7 @@ target_include_directories(battlemage-runtime PRIVATE
     ${CMAKE_SOURCE_DIR}/battlemage-runtime/include
     ${CMAKE_SOURCE_DIR}/battlemage-cpu/include
     ${CMAKE_SOURCE_DIR}/battlemage-core/include
+    ${CMAKE_SOURCE_DIR}/battlemage-kernels/include
 )
 
 target_link_libraries(battlemage-runtime PRIVATE

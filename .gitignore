@@ -1,5 +1,6 @@
 # Build
 /build/
+/build-sycl/
 /out/
 bin/
 *.obj

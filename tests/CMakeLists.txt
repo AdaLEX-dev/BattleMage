@@ -28,7 +28,41 @@ add_executable(battlemage-test-quant
 )
 target_link_libraries(battlemage-test-quant PRIVATE battlemage-core battlemage-quant battlemage-gguf)
 target_include_directories(battlemage-test-quant PRIVATE
-    ${CMAKE_SOURCE_DIR}/../battlemage-quant/include
-    ${CMAKE_SOURCE_DIR}/../battlemage-gguf/include
+    ${CMAKE_SOURCE_DIR}/battlemage-quant/include
+    ${CMAKE_SOURCE_DIR}/battlemage-gguf/include
 )
 add_test(NAME battlemage-test-quant COMMAND battlemage-test-quant)
+
+if(BATTLEMAGE_USE_SYCL)
+    add_executable(battlemage-test-sycl-kernels
+        test_sycl_kernels.cpp
+    )
+    target_link_libraries(battlemage-test-sycl-kernels PRIVATE
+        battlemage-core
+        battlemage-kernels
+        battlemage-cpu
+    )
+    target_include_directories(battlemage-test-sycl-kernels PRIVATE
+        ${CMAKE_SOURCE_DIR}/battlemage-kernels/include
+        ${CMAKE_SOURCE_DIR}/battlemage-cpu/include
+    )
+    add_test(NAME battlemage-test-sycl-kernels COMMAND battlemage-test-sycl-kernels)
+endif()
+
+add_executable(battlemage-test-gpu-inference
+    test_gpu_inference.cpp
+)
+target_link_libraries(battlemage-test-gpu-inference PRIVATE
+    battlemage-core
+    battlemage-runtime
+    battlemage-gguf
+    battlemage-cpu
+    battlemage-kernels
+)
+target_include_directories(battlemage-test-gpu-inference PRIVATE
+    ${CMAKE_SOURCE_DIR}/battlemage-runtime/include
+    ${CMAKE_SOURCE_DIR}/battlemage-cpu/include
+    ${CMAKE_SOURCE_DIR}/battlemage-gguf/include
+    ${CMAKE_SOURCE_DIR}/battlemage-kernels/include
+)
+add_test(NAME battlemage-test-gpu-inference COMMAND battlemage-test-gpu-inference)

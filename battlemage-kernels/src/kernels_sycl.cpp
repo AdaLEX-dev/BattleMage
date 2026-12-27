@@ -1,0 +1,604 @@
+#include "kernels.h"
+
+#include <battlemage/sycl_context.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <sycl/ext/oneapi/matrix/matrix.hpp>
+#include <sycl/sycl.hpp>
+
+namespace battlemage {
+
+namespace {
+
+namespace syclex = sycl::ext::oneapi::experimental::matrix;
+
+// Xe2-HPG (Intel Arc B580) native XMX DPAS tile dimensions (SIMD16)
+constexpr std::size_t XMX_TM = 8;
+constexpr std::size_t XMX_TN = 16;
+constexpr std::size_t XMX_TK = 16;
+
+// Work-group tiling for interior global joint_matrix GEMM:
+// 4 x 2 = 8 subgroups (128 work-items), each subgroup computes 8 x 32 (two 8 x 16 accumulators).
+constexpr std::size_t WG_BM = 32;
+constexpr std::size_t WG_BN = 64;
+constexpr std::size_t WG_SG_M = 4;
+constexpr std::size_t WG_SG_N = 2;
+constexpr std::size_t WG_SIZE = WG_SG_M * WG_SG_N * 16; // 128
+
+constexpr std::size_t ceil_div(std::size_t a, std::size_t b) {
+    return (a + b - 1) / b;
+}
+
+// Fast direct-global Xe2-HPG XMX GEMM:
+//   - Interior tiles (full 8x16 output and full K in steps of 16) execute directly on
+//     hardware XMX DPAS units using global joint_matrix_load/store (2D block loads, no SLM).
+//   - For TransposeB == true (W[N, K]), B is loaded directly with layout::col_major (stride K),
+//     eliminating any transpose staging buffer.
+//   - Partial boundary tiles (non-multiple of 8/16) fall back cleanly per output element.
+template <bool TransposeB>
+void launch_xmx_gemm_f16_f32(sycl::queue& q,
+                             const sycl::half* a_ptr,
+                             const sycl::half* b_ptr,
+                             const float* bias_ptr,
+                             float* c_ptr,
+                             std::size_t M,
+                             std::size_t N,
+                             std::size_t K) {
+    if (M == 0 || N == 0 || K == 0) {
+        return;
+    }
+
+    const std::size_t k_full = (K / XMX_TK) * XMX_TK;
+    const std::size_t tiles_m = ceil_div(M, XMX_TM);
+    const std::size_t tiles_n = ceil_div(N, XMX_TN);
+
+    // Hardware 2D block loads (joint_matrix_load/store) require aligned row strides
+    // (16 bytes = 8 half elements or 4 float elements).
+    const bool aligned_strides = ((K % 8 == 0) && (N % 8 == 0));
+
+    // Sub-group tiled XMX kernel: 8 subgroups (128 threads) computing 32 x 64 output tile
+    const bool use_wg_xmx = (aligned_strides && M >= WG_BM && N >= WG_BN && k_full > 0 &&
+                             (M % WG_BM == 0) && (N % WG_BN == 0) &&
+                             (K == k_full) && (bias_ptr == nullptr));
+
+    if (use_wg_xmx) {
+        const std::size_t gm = M / WG_BM;
+        const std::size_t gn = N / WG_BN;
+        sycl::nd_range<2> range(
+            sycl::range<2>(gm, gn * WG_SIZE),
+            sycl::range<2>(1, WG_SIZE));
+
+        q.parallel_for(range, [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = item.get_sub_group();
+            const std::size_t sg_id = sg.get_group_id()[0];
+            const std::size_t sg_m = sg_id / WG_SG_N; // 0..3
+            const std::size_t sg_n = sg_id % WG_SG_N; // 0..1
+
+            const std::size_t m0 = item.get_group(0) * WG_BM + sg_m * XMX_TM;
+            const std::size_t n0 = item.get_group(1) * WG_BN + sg_n * (2 * XMX_TN);
+
+            constexpr auto layout_b =
+                TransposeB ? syclex::layout::col_major : syclex::layout::row_major;
+
+            syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::a,
+                                 XMX_TM, XMX_TK, syclex::layout::row_major> tA;
+            syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::b,
+                                 XMX_TK, XMX_TN, layout_b> tB0, tB1;
+            syclex::joint_matrix<sycl::sub_group, float, syclex::use::accumulator,
+                                 XMX_TM, XMX_TN> tC0, tC1;
+
+            syclex::joint_matrix_fill(sg, tC0, 0.0f);
+            syclex::joint_matrix_fill(sg, tC1, 0.0f);
+
+            for (std::size_t k0 = 0; k0 < K; k0 += XMX_TK) {
+                auto pA = sycl::address_space_cast<
+                    sycl::access::address_space::global_space,
+                    sycl::access::decorated::no>(a_ptr + m0 * K + k0);
+                syclex::joint_matrix_load(sg, tA, pA, K);
+
+                if constexpr (TransposeB) {
+                    auto pB0 = sycl::address_space_cast<
+                        sycl::access::address_space::global_space,
+                        sycl::access::decorated::no>(b_ptr + n0 * K + k0);
+                    auto pB1 = sycl::address_space_cast<
+                        sycl::access::address_space::global_space,
+                        sycl::access::decorated::no>(b_ptr + (n0 + XMX_TN) * K + k0);
+                    syclex::joint_matrix_load(sg, tB0, pB0, K);
+                    syclex::joint_matrix_load(sg, tB1, pB1, K);
+                } else {
+                    auto pB0 = sycl::address_space_cast<
+                        sycl::access::address_space::global_space,
+                        sycl::access::decorated::no>(b_ptr + k0 * N + n0);
+                    auto pB1 = sycl::address_space_cast<
+                        sycl::access::address_space::global_space,
+                        sycl::access::decorated::no>(b_ptr + k0 * N + (n0 + XMX_TN));
+                    syclex::joint_matrix_load(sg, tB0, pB0, N);
+                    syclex::joint_matrix_load(sg, tB1, pB1, N);
+                }
+
+                syclex::joint_matrix_mad(sg, tC0, tA, tB0, tC0);
+                syclex::joint_matrix_mad(sg, tC1, tA, tB1, tC1);
+            }
+
+            auto pC0 = sycl::address_space_cast<
+                sycl::access::address_space::global_space,
+                sycl::access::decorated::no>(c_ptr + m0 * N + n0);
+            auto pC1 = sycl::address_space_cast<
+                sycl::access::address_space::global_space,
+                sycl::access::decorated::no>(c_ptr + m0 * N + (n0 + XMX_TN));
+            syclex::joint_matrix_store(sg, tC0, pC0, N, syclex::layout::row_major);
+            syclex::joint_matrix_store(sg, tC1, pC1, N, syclex::layout::row_major);
+        });
+        return;
+    }
+
+    // General path for arbitrary shapes (and/or bias):
+    // Full 8x16 tiles run on XMX (with optional K-tail + bias), edge elements run safely.
+    sycl::nd_range<2> range(
+        sycl::range<2>(tiles_m, tiles_n * 16),
+        sycl::range<2>(1, 16));
+
+    q.parallel_for(range, [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+        auto sg = item.get_sub_group();
+        const std::size_t lane = sg.get_local_id()[0];
+        const std::size_t m0 = item.get_group(0) * XMX_TM;
+        const std::size_t n0 = item.get_group(1) * XMX_TN;
+
+        const bool full_m = (m0 + XMX_TM <= M);
+        const bool full_n = (n0 + XMX_TN <= N);
+
+        if (aligned_strides && full_m && full_n && k_full > 0) {
+            constexpr auto layout_b =
+                TransposeB ? syclex::layout::col_major : syclex::layout::row_major;
+
+            syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::a,
+                                 XMX_TM, XMX_TK, syclex::layout::row_major> tA;
+            syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::b,
+                                 XMX_TK, XMX_TN, layout_b> tB;
+            syclex::joint_matrix<sycl::sub_group, float, syclex::use::accumulator,
+                                 XMX_TM, XMX_TN> tC;
+
+            syclex::joint_matrix_fill(sg, tC, 0.0f);
+
+            for (std::size_t k0 = 0; k0 < k_full; k0 += XMX_TK) {
+                auto pA = sycl::address_space_cast<
+                    sycl::access::address_space::global_space,
+                    sycl::access::decorated::no>(a_ptr + m0 * K + k0);
+                syclex::joint_matrix_load(sg, tA, pA, K);
+
+                if constexpr (TransposeB) {
+                    auto pB = sycl::address_space_cast<
+                        sycl::access::address_space::global_space,
+                        sycl::access::decorated::no>(b_ptr + n0 * K + k0);
+                    syclex::joint_matrix_load(sg, tB, pB, K);
+                } else {
+                    auto pB = sycl::address_space_cast<
+                        sycl::access::address_space::global_space,
+                        sycl::access::decorated::no>(b_ptr + k0 * N + n0);
+                    syclex::joint_matrix_load(sg, tB, pB, N);
+                }
+
+                syclex::joint_matrix_mad(sg, tC, tA, tB, tC);
+            }
+
+            auto pC = sycl::address_space_cast<
+                sycl::access::address_space::global_space,
+                sycl::access::decorated::no>(c_ptr + m0 * N + n0);
+            syclex::joint_matrix_store(sg, tC, pC, N, syclex::layout::row_major);
+
+            if (k_full < K || bias_ptr != nullptr) {
+                sycl::group_barrier(sg);
+                for (std::size_t r = 0; r < XMX_TM; ++r) {
+                    const std::size_t c = n0 + lane;
+                    float tail = bias_ptr ? bias_ptr[c] : 0.0f;
+                    for (std::size_t p = k_full; p < K; ++p) {
+                        float av = static_cast<float>(a_ptr[(m0 + r) * K + p]);
+                        float bv = TransposeB
+                            ? static_cast<float>(b_ptr[c * K + p])
+                            : static_cast<float>(b_ptr[p * N + c]);
+                        tail += av * bv;
+                    }
+                    c_ptr[(m0 + r) * N + c] += tail;
+                }
+            }
+        } else {
+            // Bounds-safe edge tile (non-multiple of 8/16)
+            for (std::size_t r = 0; r < XMX_TM; ++r) {
+                const std::size_t row = m0 + r;
+                const std::size_t col = n0 + lane;
+                if (row < M && col < N) {
+                    float sum = bias_ptr ? bias_ptr[col] : 0.0f;
+                    for (std::size_t p = 0; p < K; ++p) {
+                        float av = static_cast<float>(a_ptr[row * K + p]);
+                        float bv = TransposeB
+                            ? static_cast<float>(b_ptr[col * K + p])
+                            : static_cast<float>(b_ptr[p * N + col]);
+                        sum += av * bv;
+                    }
+                    c_ptr[row * N + col] = sum;
+                }
+            }
+        }
+    });
+}
+
+void launch_gemv_f16_f32(sycl::queue& q,
+                         const sycl::half* x_ptr,
+                         const sycl::half* w_ptr,
+                         const float* bias_ptr,
+                         float* y_ptr,
+                         std::size_t in_features,
+                         std::size_t out_features) {
+    if (in_features == 0 || out_features == 0) {
+        return;
+    }
+
+    constexpr std::size_t SG_SIZE = 16;
+    constexpr std::size_t ROWS_PER_WG = 8;
+    constexpr std::size_t LOCAL_SIZE = SG_SIZE * ROWS_PER_WG; // 128
+    const std::size_t num_wg = ceil_div(out_features, ROWS_PER_WG);
+
+    sycl::nd_range<1> range(
+        sycl::range<1>(num_wg * LOCAL_SIZE),
+        sycl::range<1>(LOCAL_SIZE));
+
+    q.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+        auto sg = item.get_sub_group();
+        const std::size_t sg_id = sg.get_group_id()[0];
+        const std::size_t lane = sg.get_local_id()[0];
+        const std::size_t row = item.get_group(0) * ROWS_PER_WG + sg_id;
+        if (row >= out_features) {
+            return;
+        }
+
+        const sycl::half* w_row = w_ptr + row * in_features;
+        float sum = 0.0f;
+
+        if ((in_features % 4) == 0) {
+            const std::size_t vec_k = in_features / 4;
+            const auto* xv = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(x_ptr);
+            const auto* wv = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(w_row);
+            for (std::size_t i = lane; i < vec_k; i += SG_SIZE) {
+                auto a = xv[i];
+                auto b = wv[i];
+                sum += static_cast<float>(a[0]) * static_cast<float>(b[0]) +
+                       static_cast<float>(a[1]) * static_cast<float>(b[1]) +
+                       static_cast<float>(a[2]) * static_cast<float>(b[2]) +
+                       static_cast<float>(a[3]) * static_cast<float>(b[3]);
+            }
+        } else {
+            for (std::size_t i = lane; i < in_features; i += SG_SIZE) {
+                sum += static_cast<float>(x_ptr[i]) * static_cast<float>(w_row[i]);
+            }
+        }
+
+        sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+        if (lane == 0) {
+            y_ptr[row] = sum + (bias_ptr ? bias_ptr[row] : 0.0f);
+        }
+    });
+}
+
+} // namespace
+
+void kernel_f32_to_f16(const float* src, std::uint16_t* dst, std::size_t n) {
+    if (n == 0) return;
+    auto& q = get_sycl_queue();
+    auto* d = reinterpret_cast<sycl::half*>(dst);
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+        d[i] = static_cast<sycl::half>(src[i]);
+    });
+}
+
+void kernel_f16_to_f32(const std::uint16_t* src, float* dst, std::size_t n) {
+    if (n == 0) return;
+    auto& q = get_sycl_queue();
+    const auto* s = reinterpret_cast<const sycl::half*>(src);
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+        dst[i] = static_cast<float>(s[i]);
+    });
+}
+
+void kernel_matmul_xmx_f16_f32(const std::uint16_t* a, const std::uint16_t* b, float* c,
+                               std::size_t m, std::size_t n, std::size_t k) {
+    auto& q = get_sycl_queue();
+    launch_xmx_gemm_f16_f32<false>(
+        q,
+        reinterpret_cast<const sycl::half*>(a),
+        reinterpret_cast<const sycl::half*>(b),
+        nullptr,
+        c, m, n, k);
+}
+
+void kernel_linear_xmx_f16_f32(const std::uint16_t* x, const std::uint16_t* w, const float* bias,
+                               float* y, std::size_t m, std::size_t in_features,
+                               std::size_t out_features) {
+    auto& q = get_sycl_queue();
+    const auto* xh = reinterpret_cast<const sycl::half*>(x);
+    const auto* wh = reinterpret_cast<const sycl::half*>(w);
+    if (m == 1) {
+        launch_gemv_f16_f32(q, xh, wh, bias, y, in_features, out_features);
+    } else {
+        launch_xmx_gemm_f16_f32<true>(q, xh, wh, bias, y, m, out_features, in_features);
+    }
+}
+
+void kernel_rms_norm_f32(const float* x, float* y, const float* weight,
+                         std::size_t rows, std::size_t dim, float eps) {
+    if (rows == 0 || dim == 0) return;
+    auto& q = get_sycl_queue();
+    constexpr std::size_t LOCAL_SIZE = 256;
+    sycl::nd_range<1> range(sycl::range<1>(rows * LOCAL_SIZE), sycl::range<1>(LOCAL_SIZE));
+
+    q.parallel_for(range, [=](sycl::nd_item<1> item) {
+        const std::size_t row = item.get_group(0);
+        const std::size_t tid = item.get_local_id(0);
+        const float* x_row = x + row * dim;
+        float* y_row = y + row * dim;
+
+        float sum_sq = 0.0f;
+        for (std::size_t i = tid; i < dim; i += LOCAL_SIZE) {
+            float v = x_row[i];
+            sum_sq += v * v;
+        }
+        sum_sq = sycl::reduce_over_group(item.get_group(), sum_sq, sycl::plus<float>());
+        const float inv_rms = sycl::rsqrt(sum_sq / static_cast<float>(dim) + eps);
+
+        for (std::size_t i = tid; i < dim; i += LOCAL_SIZE) {
+            float w = weight ? weight[i] : 1.0f;
+            y_row[i] = x_row[i] * inv_rms * w;
+        }
+    });
+}
+
+void kernel_rope_f32(float* q_ptr, float* k_ptr, std::size_t seq_len,
+                     std::size_t n_heads, std::size_t n_kv_heads,
+                     std::size_t head_dim, std::size_t pos_offset,
+                     float rope_theta) {
+    const std::size_t half = head_dim / 2;
+    const std::size_t max_h = std::max(n_heads, n_kv_heads);
+    const std::size_t total = seq_len * max_h * half;
+    if (total == 0) return;
+
+    auto& q = get_sycl_queue();
+    const std::size_t q_stride = n_heads * head_dim;
+    const std::size_t k_stride = n_kv_heads * head_dim;
+
+    q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx_id) {
+        const std::size_t idx = idx_id[0];
+        const std::size_t i = idx % half;
+        const std::size_t tmp = idx / half;
+        const std::size_t h = tmp % max_h;
+        const std::size_t t = tmp / max_h;
+
+        const float pos = static_cast<float>(pos_offset + t);
+        const float freq = sycl::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+        const float theta = pos / freq;
+        const float cos_t = sycl::cos(theta);
+        const float sin_t = sycl::sin(theta);
+
+        if (h < n_heads) {
+            float* qr = q_ptr + t * q_stride + h * head_dim;
+            const float q0 = qr[i];
+            const float q1 = qr[i + half];
+            qr[i] = q0 * cos_t - q1 * sin_t;
+            qr[i + half] = q0 * sin_t + q1 * cos_t;
+        }
+        if (h < n_kv_heads) {
+            float* kr = k_ptr + t * k_stride + h * head_dim;
+            const float k0 = kr[i];
+            const float k1 = kr[i + half];
+            kr[i] = k0 * cos_t - k1 * sin_t;
+            kr[i + half] = k0 * sin_t + k1 * cos_t;
+        }
+    });
+}
+
+void kernel_swiglu_f32(const float* gate, const float* up, float* out, std::size_t n) {
+    if (n == 0) return;
+    auto& q = get_sycl_queue();
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+        float g = gate[i];
+        float s = g / (1.0f + sycl::exp(-g));
+        out[i] = s * up[i];
+    });
+}
+
+void kernel_add_f32(float* y, const float* x, std::size_t n) {
+    if (n == 0) return;
+    auto& q = get_sycl_queue();
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+        y[i] += x[i];
+    });
+}
+
+void kernel_embedding_f32(const std::int32_t* tokens, const float* table, float* out,
+                          std::size_t seq_len, std::size_t embd_dim, std::size_t vocab_size) {
+    const std::size_t total = seq_len * embd_dim;
+    if (total == 0) return;
+    auto& q = get_sycl_queue();
+    q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx_id) {
+        const std::size_t idx = idx_id[0];
+        const std::size_t t = idx / embd_dim;
+        const std::size_t d = idx % embd_dim;
+        const std::int32_t tok = tokens[t];
+        if (tok >= 0 && static_cast<std::size_t>(tok) < vocab_size) {
+            out[idx] = table[static_cast<std::size_t>(tok) * embd_dim + d];
+        } else {
+            out[idx] = 0.0f;
+        }
+    });
+}
+
+void kernel_attention_gqa_f32(const float* q_ptr, const float* k_ptr, const float* v_ptr, float* out,
+                              std::size_t seq_len, std::size_t n_heads, std::size_t n_kv_heads,
+                              std::size_t head_dim) {
+    if (seq_len == 0 || n_heads == 0 || n_kv_heads == 0 || head_dim == 0) return;
+    if (head_dim > 256) {
+        throw std::runtime_error("kernel_attention_gqa_f32: head_dim > 256 not yet supported");
+    }
+
+    auto& q = get_sycl_queue();
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const std::size_t q_stride = n_heads * head_dim;
+    const std::size_t kv_stride = n_kv_heads * head_dim;
+    const std::size_t gqa_group = n_heads / n_kv_heads;
+    const std::size_t total_pairs = n_heads * seq_len;
+
+    constexpr std::size_t SG_SIZE = 16;
+    constexpr std::size_t PAIRS_PER_WG = 8;
+    constexpr std::size_t LOCAL_SIZE = SG_SIZE * PAIRS_PER_WG; // 128
+    constexpr std::size_t MAX_R = 16; // 16 * 16 = 256 head_dim max
+    const std::size_t num_wg = ceil_div(total_pairs, PAIRS_PER_WG);
+
+    sycl::nd_range<1> range(
+        sycl::range<1>(num_wg * LOCAL_SIZE),
+        sycl::range<1>(LOCAL_SIZE));
+
+    q.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+        auto sg = item.get_sub_group();
+        const std::size_t sg_id = sg.get_group_id()[0];
+        const std::size_t lane = sg.get_local_id()[0];
+        const std::size_t pair_idx = item.get_group(0) * PAIRS_PER_WG + sg_id;
+        if (pair_idx >= total_pairs) {
+            return;
+        }
+
+        const std::size_t h = pair_idx / seq_len;
+        const std::size_t q_pos = pair_idx % seq_len;
+        const std::size_t kv_h = h / gqa_group;
+
+        const float* q_vec = q_ptr + q_pos * q_stride + h * head_dim;
+        float q_reg[MAX_R];
+        float acc[MAX_R];
+
+        for (std::size_t r = 0; r < MAX_R; ++r) {
+            const std::size_t d = r * SG_SIZE + lane;
+            q_reg[r] = (d < head_dim) ? q_vec[d] : 0.0f;
+            acc[r] = 0.0f;
+        }
+
+        float m_i = -std::numeric_limits<float>::infinity();
+        float l_i = 0.0f;
+
+        for (std::size_t k_pos = 0; k_pos <= q_pos; ++k_pos) {
+            const float* k_vec = k_ptr + k_pos * kv_stride + kv_h * head_dim;
+            const float* v_vec = v_ptr + k_pos * kv_stride + kv_h * head_dim;
+
+            float partial = 0.0f;
+            for (std::size_t r = 0; r < MAX_R; ++r) {
+                const std::size_t d = r * SG_SIZE + lane;
+                if (d < head_dim) {
+                    partial += q_reg[r] * k_vec[d];
+                }
+            }
+            const float dot = sycl::reduce_over_group(sg, partial, sycl::plus<float>()) * scale;
+
+            const float m_new = sycl::fmax(m_i, dot);
+            const float alpha = sycl::exp(m_i - m_new);
+            const float p = sycl::exp(dot - m_new);
+            l_i = l_i * alpha + p;
+            m_i = m_new;
+
+            for (std::size_t r = 0; r < MAX_R; ++r) {
+                const std::size_t d = r * SG_SIZE + lane;
+                if (d < head_dim) {
+                    acc[r] = acc[r] * alpha + p * v_vec[d];
+                }
+            }
+        }
+
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        float* out_vec = out + q_pos * q_stride + h * head_dim;
+        for (std::size_t r = 0; r < MAX_R; ++r) {
+            const std::size_t d = r * SG_SIZE + lane;
+            if (d < head_dim) {
+                out_vec[d] = acc[r] * inv_l;
+            }
+        }
+    });
+}
+
+// ----- Legacy FP16 wrappers -----
+
+void kernel_matmul_f16(const void* a, const void* b, void* c,
+                       std::size_t m, std::size_t n, std::size_t k) {
+    auto& q = get_sycl_queue();
+    const std::size_t out_n = m * n;
+    if (out_n == 0) return;
+
+    float* tmp = sycl::malloc_device<float>(out_n, q);
+    if (!tmp) throw std::runtime_error("kernel_matmul_f16: malloc_device failed");
+    kernel_matmul_xmx_f16_f32(
+        static_cast<const std::uint16_t*>(a),
+        static_cast<const std::uint16_t*>(b),
+        tmp, m, n, k);
+    kernel_f32_to_f16(tmp, static_cast<std::uint16_t*>(c), out_n);
+    q.wait_and_throw();
+    sycl::free(tmp, q);
+}
+
+void kernel_attention_f16(const void* q_in, const void* k_in, const void* v_in, void* out_in,
+                          std::size_t seq_len, std::size_t head_dim) {
+    auto& q = get_sycl_queue();
+    const std::size_t n = seq_len * head_dim;
+    if (n == 0) return;
+
+    float* q_f = sycl::malloc_device<float>(n, q);
+    float* k_f = sycl::malloc_device<float>(n, q);
+    float* v_f = sycl::malloc_device<float>(n, q);
+    float* o_f = sycl::malloc_device<float>(n, q);
+    if (!q_f || !k_f || !v_f || !o_f) {
+        if (q_f) sycl::free(q_f, q);
+        if (k_f) sycl::free(k_f, q);
+        if (v_f) sycl::free(v_f, q);
+        if (o_f) sycl::free(o_f, q);
+        throw std::runtime_error("kernel_attention_f16: malloc_device failed");
+    }
+
+    kernel_f16_to_f32(static_cast<const std::uint16_t*>(q_in), q_f, n);
+    kernel_f16_to_f32(static_cast<const std::uint16_t*>(k_in), k_f, n);
+    kernel_f16_to_f32(static_cast<const std::uint16_t*>(v_in), v_f, n);
+    kernel_attention_gqa_f32(q_f, k_f, v_f, o_f, seq_len, 1, 1, head_dim);
+    kernel_f32_to_f16(o_f, static_cast<std::uint16_t*>(out_in), n);
+    q.wait_and_throw();
+
+    sycl::free(q_f, q);
+    sycl::free(k_f, q);
+    sycl::free(v_f, q);
+    sycl::free(o_f, q);
+}
+
+void kernel_rms_norm_f16(const void* input, void* output, const void* weight,
+                         std::size_t n, float eps) {
+    if (n == 0) return;
+    auto& q = get_sycl_queue();
+    const auto* x = static_cast<const sycl::half*>(input);
+    auto* y = static_cast<sycl::half*>(output);
+    const auto* w = static_cast<const sycl::half*>(weight);
+
+    constexpr std::size_t LOCAL_SIZE = 256;
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(LOCAL_SIZE), sycl::range<1>(LOCAL_SIZE)),
+        [=](sycl::nd_item<1> item) {
+            const std::size_t tid = item.get_local_id(0);
+            float sum_sq = 0.0f;
+            for (std::size_t i = tid; i < n; i += LOCAL_SIZE) {
+                float v = static_cast<float>(x[i]);
+                sum_sq += v * v;
+            }
+            sum_sq = sycl::reduce_over_group(item.get_group(), sum_sq, sycl::plus<float>());
+            const float inv_rms = sycl::rsqrt(sum_sq / static_cast<float>(n) + eps);
+            for (std::size_t i = tid; i < n; i += LOCAL_SIZE) {
+                float wv = w ? static_cast<float>(w[i]) : 1.0f;
+                y[i] = static_cast<sycl::half>(static_cast<float>(x[i]) * inv_rms * wv);
+            }
+        });
+}
+
+} // namespace battlemage

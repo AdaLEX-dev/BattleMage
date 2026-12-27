@@ -4,13 +4,13 @@
 - **Name**: Battlemage
 - **Goal**: A dedicated, hyperfast, hyperefficient, bleeding-edge LLM inference engine built **exclusively for Intel Battlemage (Arc) discrete GPUs**.
 - **Primary language**: C++20
-- **Build system**: CMake 3.31.4 + Ninja 1.12.1
-- **Compiler**: Clang 23.1.7 (LLVM-MinGW) for CPU; Intel oneAPI clang++ (DPC++/SYCL) for GPU
+- **Build system**: CMake 4.5.2 + Ninja 1.13.2
+- **Compiler**: Clang 23.1.8 (LLVM-MinGW `20261215`) for CPU; Intel oneAPI `icx` 2026.3.0 (DPC++/SYCL, MSVC frontend) for GPU
 - **Project root**: `F:\Programming\Battlemage\`
 - **Git remote**: `https://github.com/AdaLEX-dev/Battlemage` (branch `main`)
 - **GitHub user**: AdaLEX-dev
 - **Git user**: AdaLEX-dev / alex@adalex.dev
-- **Tools path**: `F:\ProgrammingToolsLocal\` (cmake, ninja, oneAPI on PATH)
+- **Tools path**: `F:\ProgrammingToolsLocal\` (all tools installed here and exposed on User `PATH`; see `F:\ProgrammingToolsLocal\README.MD`)
 
 ---
 
@@ -164,49 +164,81 @@ F:\Programming\Battlemage\
 
 ## Build Commands
 
-**Configure (from `F:\Programming\Battlemage\build\`):**
+**Build SYCL GPU backend (`build-sycl/`, Release, using ONLY `F:\ProgrammingToolsLocal` tools):**
+```cmd
+call F:\ProgrammingToolsLocal\env.bat
+cmake -S F:\Programming\Battlemage -B F:\Programming\Battlemage\build-sycl -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  -DCMAKE_MAKE_PROGRAM=F:/ProgrammingToolsLocal/ninja/ninja.exe ^
+  -DCMAKE_CXX_COMPILER=F:/ProgrammingToolsLocal/oneAPI/2026.3/bin/icx.exe ^
+  -DBATTLEMAGE_USE_SYCL=ON -DBATTLEMAGE_USE_OPENCL=OFF
+cmake --build F:\Programming\Battlemage\build-sycl
+ctest --test-dir F:\Programming\Battlemage\build-sycl --output-on-failure
+F:\Programming\Battlemage\build-sycl\bin\battlemage.exe --info
 ```
-cmake .. -G Ninja -DBATTLEMAGE_USE_SYCL=OFF -DBATTLEMAGE_USE_OPENCL=OFF
+> Use `icx.exe` (MSVC frontend) on Windows with CMake + Ninja, and pass `-DCMAKE_BUILD_TYPE=Release` so `joint_matrix` layout constants fold properly in device IR.
+
+**Configure CPU baseline (using ONLY `F:\ProgrammingToolsLocal` tools):**
+```powershell
+& "F:\ProgrammingToolsLocal\cmake-4.5.2-windows-x86_64\bin\cmake.exe" -S "F:\Programming\Battlemage" -B "F:\Programming\Battlemage\build" -G Ninja `
+  -DCMAKE_MAKE_PROGRAM="F:/ProgrammingToolsLocal/ninja/ninja.exe" `
+  -DCMAKE_CXX_COMPILER="F:/ProgrammingToolsLocal/llvm-mingw-20261215-ucrt-x86_64/bin/clang++.exe" `
+  -DBATTLEMAGE_USE_SYCL=OFF -DBATTLEMAGE_USE_OPENCL=OFF
 ```
 
 **Build:**
-```
-ninja
+```powershell
+& "F:\ProgrammingToolsLocal\cmake-4.5.2-windows-x86_64\bin\cmake.exe" --build "F:\Programming\Battlemage\build"
 ```
 
 **Test:**
-```
-ctest --output-on-failure
+```powershell
+& "F:\ProgrammingToolsLocal\cmake-4.5.2-windows-x86_64\bin\ctest.exe" --test-dir "F:\Programming\Battlemage\build" --output-on-failure
 ```
 
 **Run engine:**
-```
-bin\battlemage.exe --model models\example.gguf --tokenizer vocab.txt --prompt "Hello" --tokens 32
-```
-
-**oneAPI environment (for SYCL builds):**
-```
-cmd /c "C:\Progra~2\Intel\oneAPI\setvars.bat"
+```powershell
+build\bin\battlemage.exe --model models\example.gguf --tokenizer vocab.txt --prompt "Hello" --tokens 32
 ```
 
-**Compiler paths:**
-- Clang 23 (CPU): `C:\Program Files\WinGet\Packages\MartinStorsjo.LLVM-MinGW.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\llvm-mingw-20261202-ucrt-x86_64\bin\c++.exe`
-- Intel oneAPI clang++ (SYCL): `C:\Program Files (x86)\Intel\oneAPI\compiler\2025.1\bin\clang++.exe`
-- CMake: `F:\ProgrammingToolsLocal\cmake-3.31.4-windows-x86_64\bin\cmake.exe`
-- Ninja: `F:\ProgrammingToolsLocal\ninja.exe`
+**Full oneAPI / SYCL + local tools environment:**
+```cmd
+call F:\ProgrammingToolsLocal\env.bat
+```
+Or from PowerShell:
+```powershell
+cmd /c "call F:\ProgrammingToolsLocal\env.bat && sycl-ls"
+```
+
+**Compiler paths (all under `F:\ProgrammingToolsLocal\`):**
+- LLVM-MinGW Clang 23.1.8 (CPU): `F:\ProgrammingToolsLocal\llvm-mingw-20261215-ucrt-x86_64\bin\clang++.exe`
+- Intel oneAPI `icpx` 2026.3.0 (SYCL/GPU): `F:\ProgrammingToolsLocal\oneAPI\2026.3\bin\icpx.exe`
+- Intel oneAPI `icx` 2026.3.0 (C/C++): `F:\ProgrammingToolsLocal\oneAPI\2026.3\bin\icx.exe`
+- CMake 4.5.2: `F:\ProgrammingToolsLocal\cmake-4.5.2-windows-x86_64\bin\cmake.exe`
+- Ninja 1.13.2: `F:\ProgrammingToolsLocal\ninja\ninja.exe`
+- Level Zero SDK 1.37.0: `F:\ProgrammingToolsLocal\level-zero-sdk-1.37.0\`
 
 ---
 
 ## Tools Installed (`F:\ProgrammingToolsLocal\`)
 
+See `F:\ProgrammingToolsLocal\README.MD` for the full reference and `F:\ProgrammingToolsLocal\env.bat` for shell activation.
+
 | Tool | Version | Path |
 |------|---------|------|
-| CMake | 3.31.4 | `cmake-3.31.4-windows-x86_64\bin\cmake.exe` |
-| Ninja | 1.12.1 | `ninja.exe` |
-| Intel oneAPI Base Toolkit | 2025.1.3.8 | `C:\Program Files (x86)\Intel\oneAPI\oneapi-base-toolkit\` |
-| LLVM-MinGW Clang | 23.1.7 | `C:\Program Files\WinGet\Packages\MartinStorsjo.LLVM-MinGW.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\` |
+| CMake | `4.5.2` | `F:\ProgrammingToolsLocal\cmake-4.5.2-windows-x86_64\bin\cmake.exe` |
+| Ninja | `1.13.2` | `F:\ProgrammingToolsLocal\ninja\ninja.exe` |
+| LLVM-MinGW (UCRT) | `20261215` (Clang `23.1.8`) | `F:\ProgrammingToolsLocal\llvm-mingw-20261215-ucrt-x86_64\bin\clang++.exe` |
+| Level Zero SDK | `1.37.0` | `F:\ProgrammingToolsLocal\level-zero-sdk-1.37.0\` |
+| Intel oneAPI Toolkit | `2026.3.0.487` | `F:\ProgrammingToolsLocal\oneAPI\` (unified bin: `2026.3\bin\`) |
 
-**PATH:** `F:\ProgrammingToolsLocal` and `F:\ProgrammingToolsLocal\cmake-3.31.4-windows-x86_64\bin` added persistently via `setx`.
+**External System Dependencies:**
+- **Visual Studio 2022 Build Tools** (`17.14.47`, MSVC `14.44.35207`, Windows SDK `10.0.26100.0`) at `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` (wired via User env var `VS2022INSTALLDIR`).
+- **Intel(R) Arc(TM) B580 Graphics Driver** (`32.0.101.9261`) + oneAPI Level Zero runtime (`1.34.0`).
+
+**User Environment Variables:**
+- `PATH`: `F:\ProgrammingToolsLocal;F:\ProgrammingToolsLocal\cmake-4.5.2-windows-x86_64\bin;F:\ProgrammingToolsLocal\ninja;F:\ProgrammingToolsLocal\llvm-mingw-20261215-ucrt-x86_64\bin;F:\ProgrammingToolsLocal\oneAPI\2026.3\bin;C:\Users\Alex\AppData\Local\Microsoft\WindowsApps` (corrupted `cmd.exe` banner removed).
+- `VS2022INSTALLDIR`: `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools`
+- `LEVEL_ZERO_SDK`: `F:\ProgrammingToolsLocal\level-zero-sdk-1.37.0`
 
 ---
 
@@ -226,29 +258,47 @@ cmd /c "C:\Progra~2\Intel\oneAPI\setvars.bat"
 |-----------|------|--------|
 | M1 | Repo scaffolding, CMake, clean build, `.gitignore` | ✅ Complete |
 | M2 | GGUF loader + CPU reference inference (baseline correctness) | ✅ Complete |
-| M3 | Battlemage kernel port (XMX) + GPU inference | ⏸️ PAUSED — needs oneAPI SYCL |
-| M4 | Quantization (INT4/INT3/FP8) on Battlemage | ⏸️ Not started |
+| M3 | Battlemage kernel port (Xe2-HPG XMX) + GPU inference | ✅ Complete (7/7 SYCL tests, 6/6 CPU tests) |
+| M4 | Quantization (INT4/INT3/FP8) on Battlemage | ⏸️ Next |
 | M5 | Paged KV cache + continuous batching | ⏸️ Not started |
 | M6 | Benchmark vs llama.cpp on Battlemage hardware | ⏸️ Not started |
 
 ---
 
-## What Was Paused / Blocked
+## M3 — Battlemage Xe2-HPG XMX Kernel Port & GPU Inference (COMPLETE)
 
-**M3 (Battlemage XMX kernel port) is blocked on Intel oneAPI SYCL setup.**
+**What was built:**
+- `battlemage-core/include/battlemage/sycl_context.h` + `src/device_sycl.cpp`: Level Zero V2 / SYCL device detection for `Intel(R) Arc(TM) B580 Graphics` (`0x8086:0xe20b`, Xe2-HPG, 160 CUs, 11875 MiB VRAM, 128 KiB SLM, SIMD16, XMX matrix width up to 64), singleton in-order `sycl::queue`, `device_synchronize()`.
+- `battlemage-core/src/memory.cpp` + `include/battlemage/memory.h`: Device USM `Buffer` (`sycl::malloc_device` / `memcpy` / `free`), host staging on `map()`/`unmap()`, and fixed move constructor/assignment.
+- `battlemage-kernels/src/kernels_sycl.cpp` + `src/kernels.cpp` + `include/kernels.h`:
+  - Direct-global **Xe2-HPG XMX `joint_matrix`** GEMM & Linear (`8×16×16` DPAS tiles, `32×64` work-group tiled interior fast path, `layout::col_major` zero-transpose `W[N, K]`, aligned-stride guard + safe scalar edge tail).
+  - SIMD16 subgroup-reduction GEMV fast path for `M == 1` decode.
+  - GPU `kernel_rms_norm_f32`, strided `kernel_rope_f32`, fused `kernel_swiglu_f32`, `kernel_add_f32`, `kernel_embedding_f32`, `kernel_f32_to_f16` / `kernel_f16_to_f32`.
+  - Online-softmax **causal GQA attention** (`kernel_attention_gqa_f32`, O(1) extra memory, `head_dim <= 256`).
+- `battlemage-runtime/src/runtime.cpp` + `include/runtime.h`: Uploads weights once to GPU VRAM (FP16 XMX weights, FP32 embeddings/norms), runs full transformer forward pass on GPU (both standard `blk.{L}.*` and legacy `layers.{L}.*` GGUF tensor names, tied or untied `output.weight`), exposes `set_use_gpu()`, `using_gpu()`, and `forward_tokens()`.
+- `battlemage-cpu/`: Causal attention mask, `rope_strided_f32`, `llama.rope.freq_base` / `llama.feed_forward_length` metadata, F16 GGUF loading.
+- `tools/main.cpp`: Added `--info` and `--cpu` flags.
+- `tests/test_sycl_kernels.cpp` + `tests/test_gpu_inference.cpp`: Unit tests using `BM_CHECK` (always active in Release/Debug) verifying every GPU kernel, end-to-end 2-layer Llama GGUF CPU-vs-GPU parity, and XMX GEMM throughput.
 
-oneAPI Base Toolkit 2025.1.3.8 IS installed at `C:\Program Files (x86)\Intel\oneAPI\oneapi-base-toolkit\`, but:
-1. **No Visual Studio** found — `setvars.bat` warns VS not in standard location. SYCL/DPC++ compilation typically needs MSVC headers/libs.
-2. **icpx not found** — only `clang++.exe` available in `compiler/2025.1\bin/`. Need to verify SYCL support.
-3. **No Battlemage GPU confirmed** — system has Intel Graphics Software/drivers but no verified Arc/Battlemage dGPU detected yet.
+**Verified Arc B580 Results (`build-sycl/`, Release, `icx 2026.3.0`):**
+- `battlemage-test-sycl-kernels`:
+  - `XMX Matmul (64x64x64)`: `max_err = 3.58e-7`
+  - `XMX Matmul (128x256x128)`: `max_err = 7.15e-7`
+  - `XMX Matmul (13x29x37)` (unaligned edge): `max_err = 2.38e-7`
+  - `XMX Linear (M=16, K=128, N=256, bias=0/1)`: `max_err = 4.77e-7`
+  - `XMX Linear (M=1, K=256, N=128, bias=1)` (GEMV): `max_err = 5.96e-7`
+  - `RMSNorm (8x256)`: `max_err = 2.38e-7`
+  - `RoPE (seq=8, nh=8, nkvh=2, hd=64)`: `q_err = 1.09e-6, k_err = 1.22e-6`
+  - `SwiGLU (N=4096)`: `max_err = 2.38e-7`
+  - `GQA Causal Attention (seq=16, nh=8, nkvh=2, hd=64)`: `max_err = 1.19e-7`
+  - **XMX GEMM 1024×1024×1024**: **`0.09069 ms/iter — 23.68 TFLOPS`**
+- `battlemage-test-gpu-inference` (2-layer tiny Llama GGUF, CPU FP32 vs Arc B580 FP16 XMX):
+  - Prefill `{1, 5, 12, 7}`: `max_err = 0.000774`, argmax `63 == 63`
+  - Decode `{1}`: `max_err = 0.000500`, argmax `39 == 39`
+- **All tests**: `7/7` passed (`build-sycl/`, `1.22s`); `6/6` passed (`build/` CPU LLVM-MinGW `-Werror`, `0.17s`).
 
-**To unblock M3:**
-- Install Visual Studio 2022 Build Tools (or set `VS2022INSTALLDIR`)
-- Run `setvars.bat` to activate oneAPI env
-- Test `clang++ -fsycl` compilation
-- Detect Battlemage GPU via Level Zero (`zeInit`/`zeDriverGet`) or SYCL (`sycl::device::get_devices()`)
-- Write `battlemage-core/src/device_sycl.cpp` and `battlemage-kernels/src/kernels_sycl.cpp`
-- Enable `-DBATTLEMAGE_USE_SYCL=ON` in CMake
+**Discovered B580 hardware XMX combinations:**
+`matrix_combinations` reports FP16→FP32 support for `M=1..8, N=16, K=16`, `M=16, N=16, K=16`, `M=1, N=64, K=16/32`, and `M=32, N=64, K=16/32`!
 
 ---
 
@@ -264,16 +314,10 @@ oneAPI Base Toolkit 2025.1.3.8 IS installed at `C:\Program Files (x86)\Intel\one
 
 ## Immediate Next Steps (in order)
 
-1. **Install VS 2022 Build Tools** — needed for oneAPI SYCL compilation on Windows.
-2. **Activate oneAPI env**: `cmd /c "C:\Progra~2\Intel\oneAPI\setvars.bat"`
-3. **Verify SYCL compiler**: `clang++ -fsycl --version` or `icpx --version`
-4. **Detect Battlemage GPU**: Write a small SYCL/Level Zero probe to list devices.
-5. **Implement `device_sycl.cpp`**: Level Zero/SYCL device detection, XMX capability queries.
-6. **Implement `kernels_sycl.cpp`**: SYCL kernels for matmul, attention, rms_norm targeting XMX.
-7. **Enable SYCL in CMake**: `-DBATTLEMAGE_USE_SYCL=ON`
-8. **M4**: INT4/INT3/FP8 quantization kernels on XMX.
-9. **M5**: Paged KV cache + continuous batching on device memory.
-10. **M6**: Benchmark vs llama.cpp on same Battlemage hardware.
+1. **M4 — Quantization on Battlemage XMX**: GPU-native W4A16 (`Q4_0` / `Q4_K` / groupwise INT4) & Q8_0 dequant-fused matmul/GEMV kernels + FP8 on XMX, keeping weights packed in VRAM.
+2. **M5 — Paged KV cache + continuous batching**: Move `KVCache` onto device USM pages, add incremental decode with `pos_offset` so decode is O(seq_len) instead of recomputing the full prefix.
+3. **M6 — Real model test & benchmark vs llama.cpp**: Load a real quantized GGUF model (e.g., Llama/Qwen) and benchmark prefill & decode tok/s against llama.cpp on the Arc B580.
+4. **Optional XMX tuning**: Explore the B580's native `M=32, N=64, K=32` and `M=1, N=64, K=32` `matrix_combinations`, plus `-DBATTLEMAGE_SYCL_AOT_BMG=ON` AOT compilation.
 
 ---
 
@@ -283,8 +327,8 @@ oneAPI Base Toolkit 2025.1.3.8 IS installed at `C:\Program Files (x86)\Intel\one
 - Windows `core.autocrlf=true` causes LF→CRLF warnings on commit — harmless.
 - References are gitlinks (submodules) — fresh clones need `git submodule update --init`.
 - TensorRT-LLM clone required `core.longpaths true` due to long `.cubin.tar.zst` filenames on Windows.
-- oneAPI offline installer ran as administrator; VS integration disabled (`NEED_VS2019_INTEGRATION=0`, `NEED_VS2022_INTEGRATION=0`).
-- No Battlemage GPU confirmed in system yet — verify hardware before M3 kernel work.
+- Old shells opened before the User `PATH` repair may still carry the old corrupted `cmd.exe` banner string, which breaks `vcvarsall.bat` (`Microsoft was unexpected at this time.`). Open a fresh terminal after the repair so `env.bat` works cleanly.
+- `F:\ProgrammingToolsLocal\_extract` and `F:\ProgrammingToolsLocal\_cache` were created by the elevated Intel installer and require Administrator permissions if you want to remove them later (~4.5 GB total on `F:`).
 
 ---
 

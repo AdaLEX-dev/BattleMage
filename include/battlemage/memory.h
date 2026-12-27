@@ -14,11 +14,12 @@ public:
     explicit Buffer(std::size_t size_bytes);
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
-    Buffer(Buffer&&) noexcept = default;
-    Buffer& operator=(Buffer&&) noexcept = default;
+    Buffer(Buffer&& other) noexcept;
+    Buffer& operator=(Buffer&& other) noexcept;
     ~Buffer();
 
     std::size_t size() const { return size_; }
+    bool is_device() const { return is_device_; }
     void* data() { return ptr_; }
     const void* data() const { return ptr_; }
 
@@ -28,9 +29,13 @@ public:
     void device_to_host(void* dst, std::size_t bytes) const;
 
 private:
+    void release() noexcept;
+
     void* ptr_ = nullptr;
+    void* host_stage_ = nullptr;
     std::size_t size_ = 0;
     bool mapped_ = false;
+    bool is_device_ = false;
 };
 
 class KVCache {

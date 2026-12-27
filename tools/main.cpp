@@ -5,8 +5,25 @@
 
 int main(int argc, char** argv) {
     std::cout << "Battlemage LLM Inference Engine v0.1.0\n";
-    std::cout << "Target: Intel Battlemage (Xe HPG) GPU-only\n";
+    std::cout << "Target: Intel Battlemage (Xe2-HPG) GPU-only\n";
     std::cout << "----------------------------------------\n";
+
+    std::string model_path = "models/example.gguf";
+    std::string tokenizer_path;
+    std::string prompt = "Hello, Battlemage!";
+    int max_new_tokens = 32;
+    bool info_only = false;
+    bool force_cpu = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
+        else if (arg == "--tokenizer" && i + 1 < argc) tokenizer_path = argv[++i];
+        else if (arg == "--prompt" && i + 1 < argc) prompt = argv[++i];
+        else if (arg == "--tokens" && i + 1 < argc) max_new_tokens = std::stoi(argv[++i]);
+        else if (arg == "--info") info_only = true;
+        else if (arg == "--cpu") force_cpu = true;
+    }
 
     auto dev = battlemage::select_best_device();
     if (dev) {
@@ -16,20 +33,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::string model_path = "models/example.gguf";
-    std::string tokenizer_path;
-    std::string prompt = "Hello, Battlemage!";
-    int max_new_tokens = 32;
-
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
-        else if (arg == "--tokenizer" && i + 1 < argc) tokenizer_path = argv[++i];
-        else if (arg == "--prompt" && i + 1 < argc) prompt = argv[++i];
-        else if (arg == "--tokens" && i + 1 < argc) max_new_tokens = std::stoi(argv[++i]);
+    if (info_only) {
+        return 0;
     }
 
     battlemage::Runtime rt;
+    rt.set_use_gpu(!force_cpu);
+    std::cout << "Backend: "
+              << (rt.using_gpu() ? "Intel Battlemage GPU (SYCL/XMX)" : "CPU Reference")
+              << "\n";
+
     if (!rt.load_model(model_path)) {
         std::cerr << "Failed to load model: " << model_path << "\n";
         return 1;

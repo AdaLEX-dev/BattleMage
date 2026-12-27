@@ -18,7 +18,7 @@ if(BATTLEMAGE_USE_SYCL)
     target_sources(battlemage-core PRIVATE
         src/device_sycl.cpp
     )
-    target_compile_definitions(battlemage-core PRIVATE BATTLEMAGE_USE_SYCL)
+    target_compile_definitions(battlemage-core PUBLIC BATTLEMAGE_USE_SYCL)
 elseif(BATTLEMAGE_USE_OPENCL)
     target_sources(battlemage-core PRIVATE
         src/device_opencl.cpp

@@ -1,26 +1,246 @@
+#ifndef BATTLEMAGE_USE_SYCL
+
 #include "kernels.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
-#include <iostream>
+#include <limits>
+#include <vector>
 
 namespace battlemage {
 
+namespace {
+
+// IEEE 754 float32 <-> float16 bit conversion (portable, warning-clean)
+float f16_bits_to_f32(std::uint16_t h) {
+    std::uint32_t sign = (static_cast<std::uint32_t>(h & 0x8000u)) << 16;
+    std::uint32_t exp = (h >> 10) & 0x1Fu;
+    std::uint32_t mant = h & 0x03FFu;
+    std::uint32_t f;
+    if (exp == 0) {
+        if (mant == 0) {
+            f = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x03FFu;
+            f = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        f = sign | 0x7F800000u | (mant << 13);
+    } else {
+        f = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out;
+    std::memcpy(&out, &f, sizeof(out));
+    return out;
+}
+
+std::uint16_t f32_to_f16_bits(float v) {
+    std::uint32_t f;
+    std::memcpy(&f, &v, sizeof(f));
+    std::uint32_t sign = (f >> 16) & 0x8000u;
+    std::int32_t exp = static_cast<std::int32_t>((f >> 23) & 0xFFu) - 127 + 15;
+    std::uint32_t mant = f & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<std::uint16_t>(sign);
+        mant |= 0x00800000u;
+        std::uint32_t shift = static_cast<std::uint32_t>(14 - exp);
+        std::uint32_t half_m = (mant + (1u << (shift - 1))) >> shift;
+        return static_cast<std::uint16_t>(sign | half_m);
+    }
+    if (exp >= 31) {
+        return static_cast<std::uint16_t>(sign | 0x7C00u);
+    }
+    return static_cast<std::uint16_t>(
+        sign | (static_cast<std::uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+}
+
+} // namespace
+
+void kernel_f32_to_f16(const float* src, std::uint16_t* dst, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        dst[i] = f32_to_f16_bits(src[i]);
+    }
+}
+
+void kernel_f16_to_f32(const std::uint16_t* src, float* dst, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        dst[i] = f16_bits_to_f32(src[i]);
+    }
+}
+
+void kernel_matmul_xmx_f16_f32(const std::uint16_t* a, const std::uint16_t* b, float* c,
+                               std::size_t m, std::size_t n, std::size_t k) {
+    for (std::size_t i = 0; i < m; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+            float sum = 0.0f;
+            for (std::size_t p = 0; p < k; ++p) {
+                sum += f16_bits_to_f32(a[i * k + p]) * f16_bits_to_f32(b[p * n + j]);
+            }
+            c[i * n + j] = sum;
+        }
+    }
+}
+
+void kernel_linear_xmx_f16_f32(const std::uint16_t* x, const std::uint16_t* w, const float* bias,
+                               float* y, std::size_t m, std::size_t in_features,
+                               std::size_t out_features) {
+    for (std::size_t i = 0; i < m; ++i) {
+        for (std::size_t o = 0; o < out_features; ++o) {
+            float sum = bias ? bias[o] : 0.0f;
+            for (std::size_t p = 0; p < in_features; ++p) {
+                sum += f16_bits_to_f32(x[i * in_features + p]) *
+                       f16_bits_to_f32(w[o * in_features + p]);
+            }
+            y[i * out_features + o] = sum;
+        }
+    }
+}
+
+void kernel_rms_norm_f32(const float* x, float* y, const float* weight,
+                         std::size_t rows, std::size_t dim, float eps) {
+    for (std::size_t r = 0; r < rows; ++r) {
+        const float* xr = x + r * dim;
+        float* yr = y + r * dim;
+        float sum_sq = 0.0f;
+        for (std::size_t i = 0; i < dim; ++i) sum_sq += xr[i] * xr[i];
+        float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(dim) + eps);
+        for (std::size_t i = 0; i < dim; ++i) {
+            yr[i] = xr[i] * inv * (weight ? weight[i] : 1.0f);
+        }
+    }
+}
+
+void kernel_rope_f32(float* q, float* k, std::size_t seq_len,
+                     std::size_t n_heads, std::size_t n_kv_heads,
+                     std::size_t head_dim, std::size_t pos_offset,
+                     float rope_theta) {
+    const std::size_t half = head_dim / 2;
+    const std::size_t q_stride = n_heads * head_dim;
+    const std::size_t k_stride = n_kv_heads * head_dim;
+    for (std::size_t t = 0; t < seq_len; ++t) {
+        float pos = static_cast<float>(pos_offset + t);
+        for (std::size_t i = 0; i < half; ++i) {
+            float theta = pos / std::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+            float cos_t = std::cos(theta);
+            float sin_t = std::sin(theta);
+            for (std::size_t h = 0; h < n_heads; ++h) {
+                float* qr = q + t * q_stride + h * head_dim;
+                float q0 = qr[i], q1 = qr[i + half];
+                qr[i] = q0 * cos_t - q1 * sin_t;
+                qr[i + half] = q0 * sin_t + q1 * cos_t;
+            }
+            for (std::size_t h = 0; h < n_kv_heads; ++h) {
+                float* kr = k + t * k_stride + h * head_dim;
+                float k0 = kr[i], k1 = kr[i + half];
+                kr[i] = k0 * cos_t - k1 * sin_t;
+                kr[i + half] = k0 * sin_t + k1 * cos_t;
+            }
+        }
+    }
+}
+
+void kernel_swiglu_f32(const float* gate, const float* up, float* out, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        float g = gate[i];
+        out[i] = (g / (1.0f + std::exp(-g))) * up[i];
+    }
+}
+
+void kernel_add_f32(float* y, const float* x, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) y[i] += x[i];
+}
+
+void kernel_embedding_f32(const std::int32_t* tokens, const float* table, float* out,
+                          std::size_t seq_len, std::size_t embd_dim, std::size_t vocab_size) {
+    for (std::size_t t = 0; t < seq_len; ++t) {
+        std::int32_t tok = tokens[t];
+        if (tok >= 0 && static_cast<std::size_t>(tok) < vocab_size) {
+            std::memcpy(out + t * embd_dim,
+                        table + static_cast<std::size_t>(tok) * embd_dim,
+                        embd_dim * sizeof(float));
+        } else {
+            std::memset(out + t * embd_dim, 0, embd_dim * sizeof(float));
+        }
+    }
+}
+
+void kernel_attention_gqa_f32(const float* q, const float* k, const float* v, float* out,
+                              std::size_t seq_len, std::size_t n_heads, std::size_t n_kv_heads,
+                              std::size_t head_dim) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const std::size_t q_stride = n_heads * head_dim;
+    const std::size_t kv_stride = n_kv_heads * head_dim;
+    const std::size_t gqa_group = n_heads / n_kv_heads;
+    std::vector<float> scores(seq_len);
+
+    for (std::size_t h = 0; h < n_heads; ++h) {
+        const std::size_t kv_h = h / gqa_group;
+        for (std::size_t i = 0; i < seq_len; ++i) {
+            float max_s = -std::numeric_limits<float>::infinity();
+            for (std::size_t j = 0; j <= i; ++j) {
+                float dot = 0.0f;
+                for (std::size_t d = 0; d < head_dim; ++d) {
+                    dot += q[i * q_stride + h * head_dim + d] *
+                           k[j * kv_stride + kv_h * head_dim + d];
+                }
+                float s = dot * scale;
+                scores[j] = s;
+                if (s > max_s) max_s = s;
+            }
+            float sum = 0.0f;
+            for (std::size_t j = 0; j <= i; ++j) {
+                scores[j] = std::exp(scores[j] - max_s);
+                sum += scores[j];
+            }
+            float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+            for (std::size_t d = 0; d < head_dim; ++d) {
+                float acc = 0.0f;
+                for (std::size_t j = 0; j <= i; ++j) {
+                    acc += scores[j] * v[j * kv_stride + kv_h * head_dim + d];
+                }
+                out[i * q_stride + h * head_dim + d] = acc * inv;
+            }
+        }
+    }
+}
+
 void kernel_matmul_f16(const void* a, const void* b, void* c,
                        std::size_t m, std::size_t n, std::size_t k) {
-    (void)a; (void)b; (void)c; (void)m; (void)n; (void)k;
-    std::cerr << "kernel_matmul_f16: not implemented (no GPU backend yet)\n";
+    std::vector<float> tmp(m * n);
+    kernel_matmul_xmx_f16_f32(
+        static_cast<const std::uint16_t*>(a),
+        static_cast<const std::uint16_t*>(b),
+        tmp.data(), m, n, k);
+    kernel_f32_to_f16(tmp.data(), static_cast<std::uint16_t*>(c), m * n);
 }
 
 void kernel_attention_f16(const void* q, const void* k, const void* v, void* out,
                           std::size_t seq_len, std::size_t head_dim) {
-    (void)q; (void)k; (void)v; (void)out; (void)seq_len; (void)head_dim;
-    std::cerr << "kernel_attention_f16: not implemented (no GPU backend yet)\n";
+    std::size_t n = seq_len * head_dim;
+    std::vector<float> qf(n), kf(n), vf(n), of(n);
+    kernel_f16_to_f32(static_cast<const std::uint16_t*>(q), qf.data(), n);
+    kernel_f16_to_f32(static_cast<const std::uint16_t*>(k), kf.data(), n);
+    kernel_f16_to_f32(static_cast<const std::uint16_t*>(v), vf.data(), n);
+    kernel_attention_gqa_f32(qf.data(), kf.data(), vf.data(), of.data(), seq_len, 1, 1, head_dim);
+    kernel_f32_to_f16(of.data(), static_cast<std::uint16_t*>(out), n);
 }
 
 void kernel_rms_norm_f16(const void* input, void* output, const void* weight,
                          std::size_t n, float eps) {
-    (void)input; (void)output; (void)weight; (void)n; (void)eps;
-    std::cerr << "kernel_rms_norm_f16: not implemented (no GPU backend yet)\n";
+    std::vector<float> xf(n), yf(n), wf(n);
+    kernel_f16_to_f32(static_cast<const std::uint16_t*>(input), xf.data(), n);
+    if (weight) kernel_f16_to_f32(static_cast<const std::uint16_t*>(weight), wf.data(), n);
+    kernel_rms_norm_f32(xf.data(), yf.data(), weight ? wf.data() : nullptr, 1, n, eps);
+    kernel_f32_to_f16(yf.data(), static_cast<std::uint16_t*>(output), n);
 }
 
 } // namespace battlemage
+
+#endif // BATTLEMAGE_USE_SYCL

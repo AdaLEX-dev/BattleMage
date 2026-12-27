@@ -1,18 +1,114 @@
 #include "runtime.h"
+#include "kernels.h"
 
-#include <iostream>
+#include <algorithm>
 #include <chrono>
-#include <cstring>
 #include <cmath>
-#include <numeric>
-#include <random>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <vector>
 
 namespace battlemage {
 
-Runtime::Runtime() = default;
+namespace {
+
+const float* tensor_as_f32(const Tensor* t) {
+    if (!t || !t->data()) return nullptr;
+    if (t->dtype() == Tensor::DType::F32) return static_cast<const float*>(t->data());
+    return nullptr;
+}
+
+const Tensor* find_layer_tensor(const Model& model,
+                                std::int64_t layer,
+                                const char* std_suffix,
+                                const char* legacy_suffix) {
+    std::string std_name = "blk." + std::to_string(layer) + "." + std_suffix;
+    if (const auto* t = model.get_tensor(std_name)) return t;
+    std::string legacy_name = "layers." + std::to_string(layer) + "." + legacy_suffix;
+    return model.get_tensor(legacy_name);
+}
+
+const Tensor* find_norm_tensor(const Model& model) {
+    if (const auto* t = model.get_tensor("output_norm.weight")) return t;
+    return model.get_tensor("norm.weight");
+}
+
+const Tensor* find_lm_head_tensor(const Model& model) {
+    if (const auto* t = model.get_tensor("output.weight")) return t;
+    return model.get_tensor("token_embd.weight");
+}
+
+#ifdef BATTLEMAGE_USE_SYCL
+Buffer upload_f32_to_device(const Tensor& t) {
+    const std::size_t bytes = static_cast<std::size_t>(t.numel()) * sizeof(float);
+    Buffer buf(bytes);
+    buf.host_to_device(t.data(), bytes);
+    return buf;
+}
+
+Buffer upload_f32_as_f16_to_device(const Tensor& t) {
+    const std::size_t n = static_cast<std::size_t>(t.numel());
+    Buffer f32_dev(n * sizeof(float));
+    f32_dev.host_to_device(t.data(), n * sizeof(float));
+    Buffer f16_dev(n * sizeof(std::uint16_t));
+    kernel_f32_to_f16(
+        static_cast<const float*>(f32_dev.data()),
+        static_cast<std::uint16_t*>(f16_dev.data()),
+        n);
+    device_synchronize();
+    return f16_dev;
+}
+#endif
+
+} // namespace
+
+struct Runtime::GPUModelWeights {
+#ifdef BATTLEMAGE_USE_SYCL
+    struct LayerWeights {
+        Buffer attn_norm;
+        Buffer wq_f16;
+        Buffer wk_f16;
+        Buffer wv_f16;
+        Buffer wo_f16;
+        Buffer ffn_norm;
+        Buffer w_gate_f16;
+        Buffer w_up_f16;
+        Buffer w_down_f16;
+        std::int64_t ffn_dim = 0;
+        bool has_ffn = false;
+    };
+
+    Buffer token_embd_f32;
+    Buffer output_norm_f32;
+    Buffer lm_head_f16;
+    std::vector<LayerWeights> layers;
+    std::int64_t vocab_size = 0;
+    std::int64_t embd_dim = 0;
+    std::int64_t n_heads = 0;
+    std::int64_t n_kv_heads = 0;
+    std::int64_t head_dim = 0;
+    float rope_theta = 10000.0f;
+#endif
+};
+
+Runtime::Runtime() : device_(select_best_device()) {}
 Runtime::~Runtime() = default;
 
+void Runtime::set_use_gpu(bool enable) {
+    use_gpu_ = enable;
+}
+
+bool Runtime::using_gpu() const {
+#ifdef BATTLEMAGE_USE_SYCL
+    return use_gpu_ && device_ && device_->is_gpu();
+#else
+    return false;
+#endif
+}
+
 bool Runtime::load_model(const std::string& path) {
+    gpu_weights_.reset();
     model_ = std::make_unique<Model>();
     if (!model_->load_from_gguf(path)) {
         std::cerr << "Runtime: failed to load model " << path << "\n";
@@ -33,20 +129,238 @@ bool Runtime::load_tokenizer(const std::string& path) {
     return true;
 }
 
-// Helper: get tensor data as float pointer (handles F32, dequantized F32)
-static const float* tensor_as_f32(const Tensor* t) {
-    if (!t || !t->data()) return nullptr;
-    if (t->dtype() == Tensor::DType::F32) return static_cast<const float*>(t->data());
-    return nullptr;
+bool Runtime::ensure_gpu_weights() {
+#ifdef BATTLEMAGE_USE_SYCL
+    if (gpu_weights_) return true;
+    if (!model_ || !model_loaded_ || !using_gpu()) return false;
+
+    const auto* embd_t = model_->get_tensor("token_embd.weight");
+    const auto* lm_head_t = find_lm_head_tensor(*model_);
+    const auto* norm_t = find_norm_tensor(*model_);
+    if (!tensor_as_f32(embd_t) || !tensor_as_f32(lm_head_t)) {
+        std::cerr << "Runtime GPU: token_embd.weight or lm_head missing/non-F32\n";
+        return false;
+    }
+
+    auto gw = std::make_unique<GPUModelWeights>();
+    gw->vocab_size = embd_t->shape()[0];
+    gw->embd_dim = model_->embedding_dim();
+    gw->n_heads = model_->n_heads();
+    gw->n_kv_heads = model_->n_kv_heads() > 0 ? model_->n_kv_heads() : gw->n_heads;
+    gw->head_dim = gw->embd_dim / gw->n_heads;
+    gw->rope_theta = model_->rope_theta();
+
+    gw->token_embd_f32 = upload_f32_to_device(*embd_t);
+    gw->lm_head_f16 = upload_f32_as_f16_to_device(*lm_head_t);
+    if (tensor_as_f32(norm_t)) {
+        gw->output_norm_f32 = upload_f32_to_device(*norm_t);
+    }
+
+    const std::int64_t n_layers = model_->n_layers();
+    gw->layers.reserve(static_cast<std::size_t>(n_layers));
+
+    for (std::int64_t layer = 0; layer < n_layers; ++layer) {
+        GPUModelWeights::LayerWeights lw;
+        const auto* attn_norm_t = find_layer_tensor(*model_, layer, "attn_norm.weight", "attention_norm.weight");
+        const auto* wq_t = find_layer_tensor(*model_, layer, "attn_q.weight", "attention_wq.weight");
+        const auto* wk_t = find_layer_tensor(*model_, layer, "attn_k.weight", "attention_wk.weight");
+        const auto* wv_t = find_layer_tensor(*model_, layer, "attn_v.weight", "attention_wv.weight");
+        const auto* wo_t = find_layer_tensor(*model_, layer, "attn_output.weight", "attention_wo.weight");
+
+        if (!tensor_as_f32(wq_t) || !tensor_as_f32(wk_t) ||
+            !tensor_as_f32(wv_t) || !tensor_as_f32(wo_t)) {
+            std::cerr << "Runtime GPU: attention weights missing for layer " << layer << "\n";
+            return false;
+        }
+
+        if (tensor_as_f32(attn_norm_t)) lw.attn_norm = upload_f32_to_device(*attn_norm_t);
+        lw.wq_f16 = upload_f32_as_f16_to_device(*wq_t);
+        lw.wk_f16 = upload_f32_as_f16_to_device(*wk_t);
+        lw.wv_f16 = upload_f32_as_f16_to_device(*wv_t);
+        lw.wo_f16 = upload_f32_as_f16_to_device(*wo_t);
+
+        const auto* ffn_norm_t = find_layer_tensor(*model_, layer, "ffn_norm.weight", "ffn_norm.weight");
+        const auto* w_gate_t = find_layer_tensor(*model_, layer, "ffn_gate.weight", "feed_forward_w2.weight");
+        const auto* w_up_t = find_layer_tensor(*model_, layer, "ffn_up.weight", "feed_forward_w1.weight");
+        const auto* w_down_t = find_layer_tensor(*model_, layer, "ffn_down.weight", "feed_forward_w3.weight");
+
+        if (tensor_as_f32(ffn_norm_t)) lw.ffn_norm = upload_f32_to_device(*ffn_norm_t);
+        if (tensor_as_f32(w_gate_t) && tensor_as_f32(w_up_t) && tensor_as_f32(w_down_t)) {
+            lw.ffn_dim = w_up_t->shape()[0];
+            lw.w_gate_f16 = upload_f32_as_f16_to_device(*w_gate_t);
+            lw.w_up_f16 = upload_f32_as_f16_to_device(*w_up_t);
+            lw.w_down_f16 = upload_f32_as_f16_to_device(*w_down_t);
+            lw.has_ffn = true;
+        }
+
+        gw->layers.push_back(std::move(lw));
+    }
+
+    gpu_weights_ = std::move(gw);
+    std::cout << "Runtime: uploaded " << n_layers << " layer(s) to GPU (FP16 XMX weights)\n";
+    return true;
+#else
+    return false;
+#endif
 }
 
-bool Runtime::forward(const std::vector<std::int32_t>& tokens, std::vector<float>& logits) {
-    if (!model_ || !model_loaded_) return false;
+bool Runtime::forward_gpu(const std::vector<std::int32_t>& tokens, std::vector<float>& logits) {
+#ifdef BATTLEMAGE_USE_SYCL
+    if (!ensure_gpu_weights() || tokens.empty()) return false;
+
+    const auto& gw = *gpu_weights_;
+    const std::size_t seq_len = tokens.size();
+    const std::size_t embd_dim = static_cast<std::size_t>(gw.embd_dim);
+    const std::size_t n_heads = static_cast<std::size_t>(gw.n_heads);
+    const std::size_t n_kv_heads = static_cast<std::size_t>(gw.n_kv_heads);
+    const std::size_t head_dim = static_cast<std::size_t>(gw.head_dim);
+    const std::size_t kv_dim = n_kv_heads * head_dim;
+    const std::size_t vocab_size = static_cast<std::size_t>(gw.vocab_size);
+
+    std::size_t max_ffn_dim = embd_dim;
+    for (const auto& lw : gw.layers) {
+        if (lw.has_ffn && static_cast<std::size_t>(lw.ffn_dim) > max_ffn_dim) {
+            max_ffn_dim = static_cast<std::size_t>(lw.ffn_dim);
+        }
+    }
+
+    // Device activation buffers
+    Buffer tok_buf(seq_len * sizeof(std::int32_t));
+    tok_buf.host_to_device(tokens.data(), seq_len * sizeof(std::int32_t));
+
+    Buffer hidden(seq_len * embd_dim * sizeof(float));
+    Buffer normed(seq_len * embd_dim * sizeof(float));
+    Buffer normed_f16(seq_len * embd_dim * sizeof(std::uint16_t));
+    Buffer q_buf(seq_len * embd_dim * sizeof(float));
+    Buffer k_buf(seq_len * kv_dim * sizeof(float));
+    Buffer v_buf(seq_len * kv_dim * sizeof(float));
+    Buffer attn_out(seq_len * embd_dim * sizeof(float));
+    Buffer attn_out_f16(seq_len * embd_dim * sizeof(std::uint16_t));
+    Buffer attn_proj(seq_len * embd_dim * sizeof(float));
+
+    Buffer ffn_gate(seq_len * max_ffn_dim * sizeof(float));
+    Buffer ffn_up(seq_len * max_ffn_dim * sizeof(float));
+    Buffer ffn_act(seq_len * max_ffn_dim * sizeof(float));
+    Buffer ffn_act_f16(seq_len * max_ffn_dim * sizeof(std::uint16_t));
+    Buffer ffn_down(seq_len * embd_dim * sizeof(float));
+
+    Buffer logits_buf(seq_len * vocab_size * sizeof(float));
+
+    auto* hidden_p = static_cast<float*>(hidden.data());
+    auto* normed_p = static_cast<float*>(normed.data());
+    auto* normed_f16_p = static_cast<std::uint16_t*>(normed_f16.data());
+    auto* q_p = static_cast<float*>(q_buf.data());
+    auto* k_p = static_cast<float*>(k_buf.data());
+    auto* v_p = static_cast<float*>(v_buf.data());
+    auto* attn_out_p = static_cast<float*>(attn_out.data());
+    auto* attn_out_f16_p = static_cast<std::uint16_t*>(attn_out_f16.data());
+    auto* attn_proj_p = static_cast<float*>(attn_proj.data());
+    auto* ffn_gate_p = static_cast<float*>(ffn_gate.data());
+    auto* ffn_up_p = static_cast<float*>(ffn_up.data());
+    auto* ffn_act_p = static_cast<float*>(ffn_act.data());
+    auto* ffn_act_f16_p = static_cast<std::uint16_t*>(ffn_act_f16.data());
+    auto* ffn_down_p = static_cast<float*>(ffn_down.data());
+    auto* logits_p = static_cast<float*>(logits_buf.data());
+
+    // Token embedding lookup
+    kernel_embedding_f32(
+        static_cast<const std::int32_t*>(tok_buf.data()),
+        static_cast<const float*>(gw.token_embd_f32.data()),
+        hidden_p, seq_len, embd_dim, vocab_size);
+
+    for (const auto& lw : gw.layers) {
+        // Pre-attention RMS norm
+        const float* an_p = lw.attn_norm.data()
+            ? static_cast<const float*>(lw.attn_norm.data())
+            : nullptr;
+        kernel_rms_norm_f32(hidden_p, normed_p, an_p, seq_len, embd_dim, 1e-5f);
+        kernel_f32_to_f16(normed_p, normed_f16_p, seq_len * embd_dim);
+
+        // QKV projections (XMX GEMM when seq_len > 1, SIMD16 GEMV when seq_len == 1)
+        kernel_linear_xmx_f16_f32(
+            normed_f16_p, static_cast<const std::uint16_t*>(lw.wq_f16.data()),
+            nullptr, q_p, seq_len, embd_dim, embd_dim);
+        kernel_linear_xmx_f16_f32(
+            normed_f16_p, static_cast<const std::uint16_t*>(lw.wk_f16.data()),
+            nullptr, k_p, seq_len, embd_dim, kv_dim);
+        kernel_linear_xmx_f16_f32(
+            normed_f16_p, static_cast<const std::uint16_t*>(lw.wv_f16.data()),
+            nullptr, v_p, seq_len, embd_dim, kv_dim);
+
+        // Strided RoPE
+        kernel_rope_f32(q_p, k_p, seq_len, n_heads, n_kv_heads, head_dim, 0, gw.rope_theta);
+
+        // Causal GQA online-softmax attention
+        kernel_attention_gqa_f32(q_p, k_p, v_p, attn_out_p, seq_len, n_heads, n_kv_heads, head_dim);
+
+        // Output projection + residual
+        kernel_f32_to_f16(attn_out_p, attn_out_f16_p, seq_len * embd_dim);
+        kernel_linear_xmx_f16_f32(
+            attn_out_f16_p, static_cast<const std::uint16_t*>(lw.wo_f16.data()),
+            nullptr, attn_proj_p, seq_len, embd_dim, embd_dim);
+        kernel_add_f32(hidden_p, attn_proj_p, seq_len * embd_dim);
+
+        if (!lw.has_ffn) {
+            continue;
+        }
+
+        const std::size_t ffn_dim = static_cast<std::size_t>(lw.ffn_dim);
+
+        // Pre-FFN RMS norm
+        const float* fn_p = lw.ffn_norm.data()
+            ? static_cast<const float*>(lw.ffn_norm.data())
+            : nullptr;
+        kernel_rms_norm_f32(hidden_p, normed_p, fn_p, seq_len, embd_dim, 1e-5f);
+        kernel_f32_to_f16(normed_p, normed_f16_p, seq_len * embd_dim);
+
+        // SwiGLU MLP: down(silu(gate(x)) * up(x))
+        kernel_linear_xmx_f16_f32(
+            normed_f16_p, static_cast<const std::uint16_t*>(lw.w_gate_f16.data()),
+            nullptr, ffn_gate_p, seq_len, embd_dim, ffn_dim);
+        kernel_linear_xmx_f16_f32(
+            normed_f16_p, static_cast<const std::uint16_t*>(lw.w_up_f16.data()),
+            nullptr, ffn_up_p, seq_len, embd_dim, ffn_dim);
+        kernel_swiglu_f32(ffn_gate_p, ffn_up_p, ffn_act_p, seq_len * ffn_dim);
+        kernel_f32_to_f16(ffn_act_p, ffn_act_f16_p, seq_len * ffn_dim);
+        kernel_linear_xmx_f16_f32(
+            ffn_act_f16_p, static_cast<const std::uint16_t*>(lw.w_down_f16.data()),
+            nullptr, ffn_down_p, seq_len, ffn_dim, embd_dim);
+
+        // Residual
+        kernel_add_f32(hidden_p, ffn_down_p, seq_len * embd_dim);
+    }
+
+    // Final RMS norm + LM head
+    const float* out_n_p = gw.output_norm_f32.data()
+        ? static_cast<const float*>(gw.output_norm_f32.data())
+        : nullptr;
+    kernel_rms_norm_f32(hidden_p, normed_p, out_n_p, seq_len, embd_dim, 1e-5f);
+    kernel_f32_to_f16(normed_p, normed_f16_p, seq_len * embd_dim);
+    kernel_linear_xmx_f16_f32(
+        normed_f16_p, static_cast<const std::uint16_t*>(gw.lm_head_f16.data()),
+        nullptr, logits_p, seq_len, embd_dim, vocab_size);
+
+    device_synchronize();
+    logits.resize(seq_len * vocab_size);
+    logits_buf.device_to_host(logits.data(), seq_len * vocab_size * sizeof(float));
+    return true;
+#else
+    (void)tokens;
+    (void)logits;
+    return false;
+#endif
+}
+
+bool Runtime::forward_cpu(const std::vector<std::int32_t>& tokens, std::vector<float>& logits) {
+    if (!model_ || !model_loaded_ || tokens.empty()) return false;
 
     const int64_t embd_dim = model_->embedding_dim();
     const int64_t n_layers = model_->n_layers();
     const int64_t n_heads = model_->n_heads();
+    const int64_t n_kv_heads = model_->n_kv_heads() > 0 ? model_->n_kv_heads() : n_heads;
     const int64_t head_dim = embd_dim / n_heads;
+    const int64_t kv_dim = n_kv_heads * head_dim;
+    const int64_t gqa_group = n_heads / n_kv_heads;
     const int seq_len = static_cast<int>(tokens.size());
 
     // ---- Token embedding ----
@@ -57,39 +371,34 @@ bool Runtime::forward(const std::vector<std::int32_t>& tokens, std::vector<float
         return false;
     }
 
-    // hidden: [seq_len, embd_dim]
+    const int vocab_size = static_cast<int>(embd_t->shape()[0]);
     std::vector<float> hidden(seq_len * embd_dim, 0.0f);
     for (int i = 0; i < seq_len; ++i) {
         int tok = tokens[i];
-        if (tok < 0 || tok >= static_cast<std::int32_t>(embd_t->shape()[0])) continue;
+        if (tok < 0 || tok >= vocab_size) continue;
         const float* emb_row = embd + tok * embd_dim;
         for (int64_t d = 0; d < embd_dim; ++d) hidden[i * embd_dim + d] = emb_row[d];
     }
 
     // ---- Transformer blocks ----
-    std::vector<float> tmp(embd_dim); // workspace
-
     for (int64_t layer = 0; layer < n_layers; ++layer) {
-        // Attention input: RMS norm
-        auto get_w = [&](const std::string& name) -> const float* {
-            auto* t = model_->get_tensor(name);
-            return t ? tensor_as_f32(t) : nullptr;
-        };
-
         // Pre-attention RMS norm
         std::vector<float> normed(seq_len * embd_dim, 0.0f);
-        const float* attn_norm_w = get_w("layers." + std::to_string(layer) + ".attention_norm.weight");
+        const float* attn_norm_w = tensor_as_f32(
+            find_layer_tensor(*model_, layer, "attn_norm.weight", "attention_norm.weight"));
         for (int i = 0; i < seq_len; ++i) {
             CPUKernels::rms_norm_f32(&hidden[i * embd_dim], &normed[i * embd_dim],
-                                     attn_norm_w ? attn_norm_w : tmp.data(),
-                                     embd_dim, 1e-5f);
+                                     attn_norm_w, embd_dim, 1e-5f);
         }
 
-        // Attention: QKV projections
-        const float* wq = get_w("layers." + std::to_string(layer) + ".attention_wq.weight");
-        const float* wk = get_w("layers." + std::to_string(layer) + ".attention_wk.weight");
-        const float* wv = get_w("layers." + std::to_string(layer) + ".attention_wv.weight");
-        const float* wo = get_w("layers." + std::to_string(layer) + ".attention_wo.weight");
+        const float* wq = tensor_as_f32(
+            find_layer_tensor(*model_, layer, "attn_q.weight", "attention_wq.weight"));
+        const float* wk = tensor_as_f32(
+            find_layer_tensor(*model_, layer, "attn_k.weight", "attention_wk.weight"));
+        const float* wv = tensor_as_f32(
+            find_layer_tensor(*model_, layer, "attn_v.weight", "attention_wv.weight"));
+        const float* wo = tensor_as_f32(
+            find_layer_tensor(*model_, layer, "attn_output.weight", "attention_wo.weight"));
 
         if (!wq || !wk || !wv || !wo) {
             std::cerr << "Runtime: attention weights missing for layer " << layer << "\n";
@@ -97,27 +406,26 @@ bool Runtime::forward(const std::vector<std::int32_t>& tokens, std::vector<float
         }
 
         std::vector<float> q(seq_len * embd_dim, 0.0f);
-        std::vector<float> k(seq_len * embd_dim, 0.0f);
-        std::vector<float> v(seq_len * embd_dim, 0.0f);
+        std::vector<float> k(seq_len * kv_dim, 0.0f);
+        std::vector<float> v(seq_len * kv_dim, 0.0f);
 
         for (int i = 0; i < seq_len; ++i) {
             CPUKernels::linear_f32(&normed[i * embd_dim], wq, nullptr, &q[i * embd_dim],
                                    embd_dim, embd_dim);
-            CPUKernels::linear_f32(&normed[i * embd_dim], wk, nullptr, &k[i * embd_dim],
-                                   embd_dim, embd_dim);
-            CPUKernels::linear_f32(&normed[i * embd_dim], wv, nullptr, &v[i * embd_dim],
-                                   embd_dim, embd_dim);
+            CPUKernels::linear_f32(&normed[i * embd_dim], wk, nullptr, &k[i * kv_dim],
+                                   embd_dim, kv_dim);
+            CPUKernels::linear_f32(&normed[i * embd_dim], wv, nullptr, &v[i * kv_dim],
+                                   embd_dim, kv_dim);
         }
 
-        // RoPE on q and k
-        for (int64_t h = 0; h < n_heads; ++h) {
-            CPUKernels::rope_f32(&q[h * head_dim], &k[h * head_dim],
-                                 head_dim, seq_len, h);
-        }
+        // Strided RoPE on Q and K
+        CPUKernels::rope_strided_f32(q.data(), k.data(), seq_len, n_heads, n_kv_heads,
+                                     head_dim, 0, model_->rope_theta());
 
-        // Attention per head: output [seq_len, embd_dim]
+        // Causal GQA Attention per head
         std::vector<float> attn_out(seq_len * embd_dim, 0.0f);
         for (int64_t h = 0; h < n_heads; ++h) {
+            const int64_t kv_h = h / gqa_group;
             std::vector<float> q_head(seq_len * head_dim);
             std::vector<float> k_head(seq_len * head_dim);
             std::vector<float> v_head(seq_len * head_dim);
@@ -126,8 +434,8 @@ bool Runtime::forward(const std::vector<std::int32_t>& tokens, std::vector<float
             for (int i = 0; i < seq_len; ++i) {
                 for (int64_t d = 0; d < head_dim; ++d) {
                     q_head[i * head_dim + d] = q[i * embd_dim + h * head_dim + d];
-                    k_head[i * head_dim + d] = k[i * embd_dim + h * head_dim + d];
-                    v_head[i * head_dim + d] = v[i * embd_dim + h * head_dim + d];
+                    k_head[i * head_dim + d] = k[i * kv_dim + kv_h * head_dim + d];
+                    v_head[i * head_dim + d] = v[i * kv_dim + kv_h * head_dim + d];
                 }
             }
 
@@ -141,39 +449,36 @@ bool Runtime::forward(const std::vector<std::int32_t>& tokens, std::vector<float
             }
         }
 
-        // Output projection
+        // Output projection + residual
         std::vector<float> attn_proj(seq_len * embd_dim, 0.0f);
         for (int i = 0; i < seq_len; ++i) {
             CPUKernels::linear_f32(&attn_out[i * embd_dim], wo, nullptr,
                                    &attn_proj[i * embd_dim], embd_dim, embd_dim);
         }
-
-        // Residual: hidden = hidden + attn_proj
         for (int i = 0; i < seq_len * embd_dim; ++i) hidden[i] += attn_proj[i];
 
         // Pre-FFN RMS norm
         std::fill(normed.begin(), normed.end(), 0.0f);
-        const float* ffn_norm_w = get_w("layers." + std::to_string(layer) + ".ffn_norm.weight");
+        const float* ffn_norm_w = tensor_as_f32(
+            find_layer_tensor(*model_, layer, "ffn_norm.weight", "ffn_norm.weight"));
         for (int i = 0; i < seq_len; ++i) {
             CPUKernels::rms_norm_f32(&hidden[i * embd_dim], &normed[i * embd_dim],
-                                     ffn_norm_w ? ffn_norm_w : tmp.data(),
-                                     embd_dim, 1e-5f);
+                                     ffn_norm_w, embd_dim, 1e-5f);
         }
 
-        // MLP: up -> gate -> silu -> down
-        const float* w_up = get_w("layers." + std::to_string(layer) + ".feed_forward_w1.weight");
-        const float* w_gate = get_w("layers." + std::to_string(layer) + ".feed_forward_w2.weight");
-        const float* w_down = get_w("layers." + std::to_string(layer) + ".feed_forward_w3.weight");
+        // SwiGLU MLP: down(silu(gate(x)) * up(x))
+        const auto* w_up_t = find_layer_tensor(*model_, layer, "ffn_up.weight", "feed_forward_w1.weight");
+        const auto* w_gate_t = find_layer_tensor(*model_, layer, "ffn_gate.weight", "feed_forward_w2.weight");
+        const auto* w_down_t = find_layer_tensor(*model_, layer, "ffn_down.weight", "feed_forward_w3.weight");
+        const float* w_up = tensor_as_f32(w_up_t);
+        const float* w_gate = tensor_as_f32(w_gate_t);
+        const float* w_down = tensor_as_f32(w_down_t);
 
-        // Note: weight naming varies by model; this is a best-effort reference
-        if (!w_up || !w_down) {
-            // Skip MLP if weights not found - still produce output
+        if (!w_up || !w_gate || !w_down) {
             continue;
         }
 
-        int64_t ffn_dim = w_up ? static_cast<int64_t>(model_->get_tensor(
-            "layers." + std::to_string(layer) + ".feed_forward_w1.weight")->shape()[0]) : embd_dim * 4;
-
+        const int64_t ffn_dim = w_up_t->shape()[0];
         std::vector<float> ffn_up(seq_len * ffn_dim, 0.0f);
         std::vector<float> ffn_gate(seq_len * ffn_dim, 0.0f);
         std::vector<float> ffn_act(seq_len * ffn_dim, 0.0f);
@@ -184,43 +489,42 @@ bool Runtime::forward(const std::vector<std::int32_t>& tokens, std::vector<float
                                    embd_dim, ffn_dim);
             CPUKernels::linear_f32(&normed[i * embd_dim], w_gate, nullptr, &ffn_gate[i * ffn_dim],
                                    embd_dim, ffn_dim);
-            // silu(gate) * up
             for (int64_t d = 0; d < ffn_dim; ++d) {
                 float g = ffn_gate[i * ffn_dim + d];
-                float s = g / (1.0f + std::exp(-g)); // silu
+                float s = g / (1.0f + std::exp(-g));
                 ffn_act[i * ffn_dim + d] = s * ffn_up[i * ffn_dim + d];
             }
             CPUKernels::linear_f32(&ffn_act[i * ffn_dim], w_down, nullptr,
                                    &ffn_down[i * embd_dim], ffn_dim, embd_dim);
         }
 
-        // Residual: hidden = hidden + ffn_down
         for (int i = 0; i < seq_len * embd_dim; ++i) hidden[i] += ffn_down[i];
     }
 
     // ---- Final RMS norm ----
     std::vector<float> final_normed(seq_len * embd_dim, 0.0f);
-    const auto* final_norm_t = model_->get_tensor("norm.weight");
-    const float* final_norm_w = tensor_as_f32(final_norm_t);
+    const float* final_norm_w = tensor_as_f32(find_norm_tensor(*model_));
     for (int i = 0; i < seq_len; ++i) {
         CPUKernels::rms_norm_f32(&hidden[i * embd_dim], &final_normed[i * embd_dim],
                                  final_norm_w, embd_dim, 1e-5f);
     }
 
-    // ---- LM head: logits = hidden @ embd^T (tied weights) ----
-    int vocab_size = static_cast<int>(embd_t->shape()[0]);
+    // ---- LM head ----
+    const float* lm_head = tensor_as_f32(find_lm_head_tensor(*model_));
     logits.resize(seq_len * vocab_size, 0.0f);
     for (int i = 0; i < seq_len; ++i) {
-        for (int v = 0; v < vocab_size; ++v) {
-            float sum = 0.0f;
-            for (int64_t d = 0; d < embd_dim; ++d) {
-                sum += final_normed[i * embd_dim + d] * embd[v * embd_dim + d];
-            }
-            logits[i * vocab_size + v] = sum;
-        }
+        CPUKernels::linear_f32(&final_normed[i * embd_dim], lm_head, nullptr,
+                               &logits[i * vocab_size], embd_dim, vocab_size);
     }
 
     return true;
+}
+
+bool Runtime::forward_tokens(const std::vector<std::int32_t>& tokens, std::vector<float>& logits) {
+    if (using_gpu()) {
+        return forward_gpu(tokens, logits);
+    }
+    return forward_cpu(tokens, logits);
 }
 
 InferenceResponse Runtime::infer(const InferenceRequest& req) {
@@ -233,7 +537,7 @@ InferenceResponse Runtime::infer(const InferenceRequest& req) {
     }
 
     std::vector<float> logits;
-    if (!forward(req.input_tokens, logits)) {
+    if (!forward_tokens(req.input_tokens, logits)) {
         std::cerr << "Runtime: forward pass failed\n";
         return resp;
     }
@@ -241,8 +545,7 @@ InferenceResponse Runtime::infer(const InferenceRequest& req) {
     auto end = std::chrono::high_resolution_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(end - start).count();
 
-    // Sample from last token logits
-    int vocab_size = static_cast<int>(logits.size()) / req.input_tokens.size();
+    int vocab_size = static_cast<int>(logits.size() / req.input_tokens.size());
     const float* last_logits = &logits[(req.input_tokens.size() - 1) * vocab_size];
 
     SamplingParams default_params;
@@ -253,7 +556,8 @@ InferenceResponse Runtime::infer(const InferenceRequest& req) {
     resp.total_tokens = 1;
     resp.output_tokens.push_back(next_token);
 
-    std::cout << "Runtime: inference done in " << prefill_ms << " ms, next token: "
+    std::cout << "Runtime (" << (using_gpu() ? "GPU SYCL/XMX" : "CPU")
+              << "): inference done in " << prefill_ms << " ms, next token: "
               << next_token << "\n";
     return resp;
 }
@@ -272,12 +576,12 @@ std::string Runtime::generate(const std::string& prompt, int max_new_tokens,
 
     for (int i = 0; i < max_new_tokens; ++i) {
         std::vector<float> logits;
-        if (!forward(generated, logits)) {
+        if (!forward_tokens(generated, logits)) {
             std::cerr << "Runtime: forward failed at step " << i << "\n";
             break;
         }
 
-        int vocab_size = static_cast<int>(logits.size()) / generated.size();
+        int vocab_size = static_cast<int>(logits.size() / generated.size());
         const float* last_logits = &logits[(generated.size() - 1) * vocab_size];
         int next_token = sample_token(last_logits, vocab_size, params);
 

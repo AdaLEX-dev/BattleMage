@@ -1,38 +1,128 @@
 #include <battlemage/memory.h>
+#ifdef BATTLEMAGE_USE_SYCL
+#include <battlemage/sycl_context.h>
+#endif
 
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <utility>
 
 namespace battlemage {
 
 Buffer::Buffer(std::size_t size_bytes) : size_(size_bytes) {
-    // Default: host-allocated; device subclasses override
+    if (size_bytes == 0) {
+        return;
+    }
+#ifdef BATTLEMAGE_USE_SYCL
+    if (has_sycl_gpu()) {
+        ptr_ = sycl::malloc_device(size_bytes, get_sycl_queue());
+        if (!ptr_) {
+            throw std::runtime_error("Buffer: sycl::malloc_device failed");
+        }
+        is_device_ = true;
+        return;
+    }
+#endif
     ptr_ = std::malloc(size_bytes);
     if (!ptr_) throw std::runtime_error("Buffer: failed to allocate host memory");
+    is_device_ = false;
+}
+
+Buffer::Buffer(Buffer&& other) noexcept
+    : ptr_(std::exchange(other.ptr_, nullptr)),
+      host_stage_(std::exchange(other.host_stage_, nullptr)),
+      size_(std::exchange(other.size_, 0)),
+      mapped_(std::exchange(other.mapped_, false)),
+      is_device_(std::exchange(other.is_device_, false)) {}
+
+Buffer& Buffer::operator=(Buffer&& other) noexcept {
+    if (this != &other) {
+        release();
+        ptr_ = std::exchange(other.ptr_, nullptr);
+        host_stage_ = std::exchange(other.host_stage_, nullptr);
+        size_ = std::exchange(other.size_, 0);
+        mapped_ = std::exchange(other.mapped_, false);
+        is_device_ = std::exchange(other.is_device_, false);
+    }
+    return *this;
+}
+
+void Buffer::release() noexcept {
+    if (host_stage_) {
+        std::free(host_stage_);
+        host_stage_ = nullptr;
+    }
+    mapped_ = false;
+    if (ptr_) {
+#ifdef BATTLEMAGE_USE_SYCL
+        if (is_device_ && has_sycl_gpu()) {
+            sycl::free(ptr_, get_sycl_queue());
+        } else {
+            std::free(ptr_);
+        }
+#else
+        std::free(ptr_);
+#endif
+        ptr_ = nullptr;
+    }
+    size_ = 0;
+    is_device_ = false;
 }
 
 Buffer::~Buffer() {
-    if (mapped_) unmap();
-    if (ptr_) std::free(ptr_);
+    release();
 }
 
 void* Buffer::map() {
-    if (mapped_) return ptr_;
+    if (mapped_) {
+        return is_device_ ? host_stage_ : ptr_;
+    }
+    if (size_ == 0 || !ptr_) {
+        return nullptr;
+    }
+    if (is_device_) {
+        host_stage_ = std::malloc(size_);
+        if (!host_stage_) throw std::runtime_error("Buffer: failed to allocate staging buffer");
+        device_to_host(host_stage_, size_);
+        mapped_ = true;
+        return host_stage_;
+    }
     mapped_ = true;
     return ptr_;
 }
 
 void Buffer::unmap() {
+    if (!mapped_) return;
+    if (is_device_ && host_stage_) {
+        host_to_device(host_stage_, size_);
+        std::free(host_stage_);
+        host_stage_ = nullptr;
+    }
     mapped_ = false;
 }
 
 void Buffer::host_to_device(const void* src, std::size_t bytes) {
     if (bytes > size_) throw std::runtime_error("Buffer: host_to_device overflow");
+    if (bytes == 0) return;
+#ifdef BATTLEMAGE_USE_SYCL
+    if (is_device_) {
+        get_sycl_queue().memcpy(ptr_, src, bytes).wait();
+        return;
+    }
+#endif
     std::memcpy(ptr_, src, bytes);
 }
 
 void Buffer::device_to_host(void* dst, std::size_t bytes) const {
     if (bytes > size_) throw std::runtime_error("Buffer: device_to_host overflow");
+    if (bytes == 0) return;
+#ifdef BATTLEMAGE_USE_SYCL
+    if (is_device_) {
+        get_sycl_queue().memcpy(dst, ptr_, bytes).wait();
+        return;
+    }
+#endif
     std::memcpy(dst, ptr_, bytes);
 }
 
