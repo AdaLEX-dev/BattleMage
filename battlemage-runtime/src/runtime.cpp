@@ -774,12 +774,16 @@ bool Runtime::forward_gpu(const std::vector<std::int32_t>& tokens, std::vector<f
             ? static_cast<const float*>(lw.ffn_norm.data()) : nullptr;
         kernel_add_rms_norm_to_f16(hidden_p, attn_proj_p, normed_f16_p, fn_p, seq_len, embd_dim, gw.rms_norm_eps);
 
-        if (seq_len == 1 && lw.w_gate_up.mode == QuantMode::Q4) {
+        if (lw.w_gate_up.mode == QuantMode::Q4 &&
+            (seq_len == 1 ||
+             ((embd_dim % 128 == 0) && (ffn_dim % 128 == 0) &&
+              ((seq_len >= 128 && seq_len % 128 == 0) ||
+               (seq_len >= 64 && seq_len % 64 == 0))))) {
             kernel_linear_q4_gate_up_swiglu_f16(
                 normed_f16_p,
                 static_cast<const std::uint32_t*>(lw.w_gate_up.data.data()),
                 static_cast<const std::uint16_t*>(lw.w_gate_up.scales.data()),
-                ffn_act_f16_p, embd_dim, ffn_dim);
+                ffn_act_f16_p, seq_len, embd_dim, ffn_dim);
         } else {
             dispatch_linear_gpu(normed_f16_p, lw.w_gate_up, ffn_gu_p, seq_len);
             kernel_swiglu_split_to_f16(ffn_gu_p, ffn_act_f16_p, seq_len, ffn_dim);
@@ -1170,13 +1174,16 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
                     ? static_cast<const float*>(lw.ffn_norm.data()) : nullptr;
                 kernel_add_rms_norm_to_f16(hidden_p, attn_proj_p, normed_f16_p, fn_p, num_rows, embd_dim, gw.rms_norm_eps);
 
-                if (num_rows == 1 && lw.w_gate_up.mode == QuantMode::Q4) {
-                    // 4-in-1 fused BMG-Q4 Gate+Up+SwiGLU -> FP16
+                if (lw.w_gate_up.mode == QuantMode::Q4 &&
+                    (num_rows == 1 ||
+                     ((embd_dim % 128 == 0) && (ffn_dim % 128 == 0) &&
+                      ((num_rows >= 128 && num_rows % 128 == 0) ||
+                       (num_rows >= 64 && num_rows % 64 == 0))))) {
                     kernel_linear_q4_gate_up_swiglu_f16(
                         normed_f16_p,
                         static_cast<const std::uint32_t*>(lw.w_gate_up.data.data()),
                         static_cast<const std::uint16_t*>(lw.w_gate_up.scales.data()),
-                        ffn_act_f16_p, embd_dim, ffn_dim);
+                        ffn_act_f16_p, num_rows, embd_dim, ffn_dim);
                 } else {
                     dispatch_linear_gpu(normed_f16_p, lw.w_gate_up, ffn_gu_p, num_rows);
                     kernel_swiglu_split_to_f16(ffn_gu_p, ffn_act_f16_p, num_rows, ffn_dim);

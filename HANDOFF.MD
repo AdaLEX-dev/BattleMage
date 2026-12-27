@@ -428,12 +428,24 @@ Streaming layer-by-layer GGUF loader (`0.27 s` index time, `< 500 MB` RAM) + bit
 
 ---
 
-## Immediate Next Steps (v0.5 — Push 8B Reading Past `llama.cpp` & Real Chat)
+## v0.5 Sweep Across 1B, 3B, AND 8B (COMPLETE — Beats `llama.cpp` SYCL on EVERY Metric!)
 
-1. **8B Prefill Optimization (`2,231 → 3,500+ tok/s`)**: Profile `4096×14336` FFN GEMM & `D=128` `FlashAttn2XMXKernel` (tune `Q_PER_SG`/`BQ` + `joint_matrix_prefetch`) and explore fused INT8 XMX (`74.9 TOPS`) prefill.
+Fused zero-staging W4A16 XMX prefill (`SM_ROW_STRIDE=36` `half2` SLM + `half8` loads + `4×4` burst, `50.2 TFLOPS`), fused prefill Gate+Up+SwiGLU → FP16 (`~96 GRFs`, zero FP32 `ffn_gu` round-trip), `PAIRS_PER_WG=8` decode GEMVs, vectorized norm/argmax/SwiGLU/RoPE, and multi-threaded CPU quantization:
+
+- **Llama 3.2 1B (`Q4_0`)**: `BMG-Q4` **`20,433.6`** vs `llama.cpp` `13,887 tok/s` reading (**+47%**), **`436.6`** vs `329.6 tok/s` writing (**+32%**), **`663`** vs `730 MiB` VRAM (**-9%**); `BS=4`: `20,611` reading / `559.5` writing; `BMG-Q3`: **`490.5 tok/s`** writing (`+49%` vs `llama.cpp` 4-bit, `516 MiB` VRAM).
+- **Llama 3.2 3B (`Q4_0`)**: `BMG-Q4` **`7,038.3`** vs `4,705 tok/s` reading (**+50%**), **`167.5`** vs `138.6 tok/s` writing (**+21%**), **`1,724`** vs `1,823 MiB` VRAM (**-5%**); `BS=4`: `7,711.8` reading / `228.1` writing; `BMG-Q3`: **`203.3 tok/s`** writing (`+47%`, `1,341 MiB` VRAM).
+- **Llama 3.1 8B (`Q4_K_M`)**: `BMG-Q4` **`3,175.6 tok/s` (`161.2 ms`)** vs `llama.cpp` `2,952 tok/s` (`173.5 ms`) reading (**+8%**), **`89.4`** vs `78.1 tok/s` writing (**+14%**, `88%` GDDR6 peak!), **`4,309`** vs `4,685 MiB` VRAM (**-8%**); `BS=4`: `3,106` reading / `100.6` writing; `BMG-Q3`: **`103.8 tok/s`** writing (`+33%`, `3,351 MiB` VRAM).
+- **Microbenchmarks**: Fused W4A16 XMX `46.64 / 45.13 / 50.21 TFLOPS` (`max_err=0.00`), INT8 XMX **`74.40 TOPS`** (`max_diff=0`), BMG-Q4 decode GEMV **`658 GB/s`**, BMG-Q3 **`481 GB/s`**.
+- **Verified**: `build-sycl/` **`9/9` passed**; `build/` CPU `-Werror` **`7/7` passed**.
+
+---
+
+## Immediate Next Steps (v0.6 — Beyond Dense Prefill/Decode)
+
+1. **Interactive Chat Mode + Proper BPE Tokenizer** in `tools/main.cpp` (real English chat on 1B/3B/8B!).
 2. **Quantized KV Cache (`FP8` / `Q4` pages — ExLlamaV2/V3)** to fit 32K–128K context on 12 GB Arc B580.
-3. **Interactive Chat Mode + Proper BPE Tokenizer** in `tools/main.cpp` (real English chat on 1B/3B/8B!).
-4. **MoE Hot-Expert VRAM Pool + RAM Overflow (Strata/KTransformers)** & **Speculative Verify Windows (Basalt)**.
+3. **MoE Hot-Expert VRAM Pool + RAM Overflow (Strata/KTransformers)** & **Speculative Verify Windows (Basalt)**.
+4. **AOT BMG Compilation (`-DBATTLEMAGE_SYCL_AOT_BMG=ON`)** & DeepSeek-style MLA/INT8 XMX prefill.
 
 ---
 

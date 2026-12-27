@@ -636,6 +636,15 @@ void kernel_swiglu_f32(const float* gate, const float* up, float* out, std::size
 void kernel_add_f32(float* y, const float* x, std::size_t n) {
     if (n == 0) return;
     auto& q = get_sycl_queue();
+    if ((n % 4) == 0) {
+        const std::size_t n4 = n / 4;
+        auto* y4 = reinterpret_cast<sycl::vec<float, 4>*>(y);
+        const auto* x4 = reinterpret_cast<const sycl::vec<float, 4>*>(x);
+        q.parallel_for(sycl::range<1>(n4), [=](sycl::id<1> i) {
+            y4[i] = y4[i] + x4[i];
+        });
+        return;
+    }
     q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
         y[i] += x[i];
     });
@@ -701,6 +710,36 @@ void kernel_rms_norm_to_f16(const float* x, std::uint16_t* y_f16, const float* w
     constexpr std::size_t LOCAL_SIZE = 256;
     sycl::nd_range<1> range(sycl::range<1>(rows * LOCAL_SIZE), sycl::range<1>(LOCAL_SIZE));
 
+    if ((dim % 4) == 0) {
+        const std::size_t dim4 = dim / 4;
+        q.parallel_for(range, [=](sycl::nd_item<1> item) {
+            const std::size_t row = item.get_group(0);
+            const std::size_t tid = item.get_local_id(0);
+            const auto* x4 = reinterpret_cast<const sycl::vec<float, 4>*>(x + row * dim);
+            const auto* w4 = weight ? reinterpret_cast<const sycl::vec<float, 4>*>(weight) : nullptr;
+            auto* y4 = reinterpret_cast<sycl::vec<sycl::half, 4>*>(yh + row * dim);
+
+            float sum_sq = 0.0f;
+            for (std::size_t i = tid; i < dim4; i += LOCAL_SIZE) {
+                const auto v = x4[i];
+                sum_sq += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+            }
+            sum_sq = sycl::reduce_over_group(item.get_group(), sum_sq, sycl::plus<float>());
+            const float inv_rms = sycl::rsqrt(sum_sq / static_cast<float>(dim) + eps);
+
+            for (std::size_t i = tid; i < dim4; i += LOCAL_SIZE) {
+                const auto v = x4[i];
+                const auto w = w4 ? w4[i] : sycl::vec<float, 4>(1.0f);
+                y4[i] = sycl::vec<sycl::half, 4>(
+                    static_cast<sycl::half>(v[0] * inv_rms * w[0]),
+                    static_cast<sycl::half>(v[1] * inv_rms * w[1]),
+                    static_cast<sycl::half>(v[2] * inv_rms * w[2]),
+                    static_cast<sycl::half>(v[3] * inv_rms * w[3]));
+            }
+        });
+        return;
+    }
+
     q.parallel_for(range, [=](sycl::nd_item<1> item) {
         const std::size_t row = item.get_group(0);
         const std::size_t tid = item.get_local_id(0);
@@ -729,6 +768,38 @@ void kernel_add_rms_norm_to_f16(float* hidden, const float* delta, std::uint16_t
     auto* yh = reinterpret_cast<sycl::half*>(y_f16);
     constexpr std::size_t LOCAL_SIZE = 256;
     sycl::nd_range<1> range(sycl::range<1>(rows * LOCAL_SIZE), sycl::range<1>(LOCAL_SIZE));
+
+    if ((dim % 4) == 0) {
+        const std::size_t dim4 = dim / 4;
+        q.parallel_for(range, [=](sycl::nd_item<1> item) {
+            const std::size_t row = item.get_group(0);
+            const std::size_t tid = item.get_local_id(0);
+            auto* h4 = reinterpret_cast<sycl::vec<float, 4>*>(hidden + row * dim);
+            const auto* d4 = reinterpret_cast<const sycl::vec<float, 4>*>(delta + row * dim);
+            const auto* w4 = weight ? reinterpret_cast<const sycl::vec<float, 4>*>(weight) : nullptr;
+            auto* y4 = reinterpret_cast<sycl::vec<sycl::half, 4>*>(yh + row * dim);
+
+            float sum_sq = 0.0f;
+            for (std::size_t i = tid; i < dim4; i += LOCAL_SIZE) {
+                const auto v = h4[i] + d4[i];
+                h4[i] = v;
+                sum_sq += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+            }
+            sum_sq = sycl::reduce_over_group(item.get_group(), sum_sq, sycl::plus<float>());
+            const float inv_rms = sycl::rsqrt(sum_sq / static_cast<float>(dim) + eps);
+
+            for (std::size_t i = tid; i < dim4; i += LOCAL_SIZE) {
+                const auto v = h4[i];
+                const auto w = w4 ? w4[i] : sycl::vec<float, 4>(1.0f);
+                y4[i] = sycl::vec<sycl::half, 4>(
+                    static_cast<sycl::half>(v[0] * inv_rms * w[0]),
+                    static_cast<sycl::half>(v[1] * inv_rms * w[1]),
+                    static_cast<sycl::half>(v[2] * inv_rms * w[2]),
+                    static_cast<sycl::half>(v[3] * inv_rms * w[3]));
+            }
+        });
+        return;
+    }
 
     q.parallel_for(range, [=](sycl::nd_item<1> item) {
         const std::size_t row = item.get_group(0);
@@ -760,6 +831,30 @@ void kernel_swiglu_split_to_f16(const float* gate_up, std::uint16_t* out_f16,
     auto& q = get_sycl_queue();
     auto* oh = reinterpret_cast<sycl::half*>(out_f16);
     const std::size_t row_stride = 2 * ffn_dim;
+    if ((ffn_dim % 4) == 0) {
+        const std::size_t ffn4 = ffn_dim / 4;
+        const std::size_t total4 = rows * ffn4;
+        const std::size_t row_stride4 = 2 * ffn4;
+        auto* out4 = reinterpret_cast<sycl::vec<sycl::half, 4>*>(oh);
+        q.parallel_for(sycl::range<1>(total4), [=](sycl::id<1> idx_id) {
+            const std::size_t idx = idx_id[0];
+            const std::size_t r = idx / ffn4;
+            const std::size_t d = idx % ffn4;
+            const auto* base4 = reinterpret_cast<const sycl::vec<float, 4>*>(gate_up + r * row_stride);
+            const auto gv = base4[d];
+            const auto uv = base4[d + ffn4];
+            sycl::vec<sycl::half, 4> res;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float g = gv[k];
+                const float s = g / (1.0f + sycl::native::exp2(-g * LOG2E_F));
+                res[k] = static_cast<sycl::half>(s * uv[k]);
+            }
+            out4[idx] = res;
+        });
+        (void)row_stride4;
+        return;
+    }
     q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx_id) {
         const std::size_t idx = idx_id[0];
         const std::size_t r = idx / ffn_dim;
@@ -814,11 +909,24 @@ void kernel_argmax_f32(const float* logits, std::int32_t* out_ids,
 
             float best_v = -std::numeric_limits<float>::infinity();
             std::int32_t best_i = 0;
-            for (std::size_t i = tid; i < vocab_size; i += LOCAL_SIZE) {
-                const float v = row[i];
-                if (v > best_v) {
-                    best_v = v;
-                    best_i = static_cast<std::int32_t>(i);
+            if ((vocab_size % 4) == 0) {
+                const std::size_t v4 = vocab_size / 4;
+                const auto* row4 = reinterpret_cast<const sycl::vec<float, 4>*>(row);
+                for (std::size_t i = tid; i < v4; i += LOCAL_SIZE) {
+                    const auto vec = row4[i];
+                    const std::int32_t base = static_cast<std::int32_t>(i * 4);
+                    if (vec[0] > best_v) { best_v = vec[0]; best_i = base + 0; }
+                    if (vec[1] > best_v) { best_v = vec[1]; best_i = base + 1; }
+                    if (vec[2] > best_v) { best_v = vec[2]; best_i = base + 2; }
+                    if (vec[3] > best_v) { best_v = vec[3]; best_i = base + 3; }
+                }
+            } else {
+                for (std::size_t i = tid; i < vocab_size; i += LOCAL_SIZE) {
+                    const float v = row[i];
+                    if (v > best_v) {
+                        best_v = v;
+                        best_i = static_cast<std::int32_t>(i);
+                    }
                 }
             }
 
@@ -1057,8 +1165,6 @@ inline void unpack_q3_group(const std::uint32_t* src, std::uint32_t (&vals)[32])
     vals[30] = ((w0 >> 30) & 0x3u) | (((w1 >> 30) & 0x1u) << 2);
     vals[31] = ((w1 >> 31) & 0x1u) | (((w2 >> 30) & 0x3u) << 1);
 }
-
-constexpr std::size_t PREFILL_CHUNK_N = 8192;
 
 } // namespace
 
@@ -1383,6 +1489,361 @@ void kernel_dequant_q4_to_f16(const std::uint32_t* packed, const std::uint16_t* 
     });
 }
 
+namespace {
+
+// Fused Zero-Staging W4A16 XMX Prefill Kernel for BMG-Q4 (v6):
+// - Cooperative coalesced 32B-sector uint4 loads + 4x-reduced half2 unpack into 18 KiB SLM
+//   (128 rows x 36 half2 stride = 144 B, 16B-aligned -> zero 32-bank conflicts on BOTH
+//   128-bit SLM stores and 128-bit SLM loads!).
+// - Zero unpack ALU inside DPAS loop; full 4x4 back-to-back 16-DPAS systolic burst
+//   matching XMXGemm128x128Kernel, M-fastest L2 launch order (~112 GRFs in 256-GRF mode).
+template <int SG_M_TILES>
+void launch_w4a16_xmx_gemm_f16_f32(sycl::queue& q,
+                                   const sycl::half* a_ptr,
+                                   const std::uint32_t* w_packed,
+                                   const sycl::half* scales_h,
+                                   float* c_ptr,
+                                   std::size_t M,
+                                   std::size_t N,
+                                   std::size_t K) {
+    constexpr std::size_t BM = WG_SG_M * SG_M_TILES * XMX_TM;
+    constexpr std::size_t BN = WG_SG_N * 4 * XMX_TN; // 128
+    constexpr std::size_t SM_ROW_STRIDE = 36;        // 36 half2 = 144 B: 16B-aligned, 4 mod 32 -> conflict-free
+
+    const std::size_t gm = M / BM;
+    const std::size_t gn = N / BN;
+    sycl::nd_range<1> range(
+        sycl::range<1>(gm * gn * WG_SIZE),
+        sycl::range<1>(WG_SIZE));
+
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::half2, 1> sm_b2(128 * SM_ROW_STRIDE, h);
+
+        struct FusedW4A16XMXKernel {
+            const sycl::half* a_ptr;
+            const std::uint32_t* w_packed;
+            const sycl::half* scales_h;
+            float* c_ptr;
+            std::size_t N;
+            std::size_t K;
+            std::size_t gm;
+            sycl::local_accessor<sycl::half2, 1> sm_b2;
+
+            auto get(syclexp::properties_tag) const {
+                return syclexp::properties{sycl::ext::intel::experimental::grf_size<256>};
+            }
+
+            [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+                const std::size_t wg_id = item.get_group(0);
+                const std::size_t bn_idx = wg_id / gm;
+                const std::size_t bm_idx = wg_id % gm;
+
+                auto sg = item.get_sub_group();
+                const std::size_t sg_id = sg.get_group_id()[0];
+                const std::size_t lane = sg.get_local_id()[0];
+                const std::size_t sg_m = sg_id / WG_SG_N;
+                const std::size_t sg_n = sg_id % WG_SG_N;
+
+                const std::size_t m0 = bm_idx * BM + sg_m * (SG_M_TILES * XMX_TM);
+                const std::size_t wg_n0 = bn_idx * BN;
+                const std::size_t n0 = wg_n0 + sg_n * (4 * XMX_TN);
+                const std::size_t num_groups = K / 32;
+
+                syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::a,
+                                     XMX_TM, XMX_TK, syclex::layout::row_major> tA[SG_M_TILES];
+                syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::b,
+                                     XMX_TK, XMX_TN, syclex::layout::row_major> tB[4];
+                syclex::joint_matrix<sycl::sub_group, float, syclex::use::accumulator,
+                                     XMX_TM, XMX_TN> tC[SG_M_TILES][4];
+
+                #pragma unroll
+                for (int i = 0; i < SG_M_TILES; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        syclex::joint_matrix_fill(sg, tC[i][j], 0.0f);
+                    }
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    syclex::joint_matrix_fill(sg, tB[j], sycl::half(0.0f));
+                }
+
+                const sycl::half2 h_bias_c(static_cast<sycl::half>(-1032.0f),
+                                           static_cast<sycl::half>(-1032.0f));
+
+                for (std::size_t g0 = 0; g0 < num_groups; g0 += 2) {
+                    // 1) Cooperative coalesced 32B-sector load + half2 unpack + 16B-aligned SLM store
+                    const std::size_t sub_row = lane >> 1;
+                    const std::size_t sub_dg = lane & 1;
+                    #pragma unroll
+                    for (std::size_t step = 0; step < 2; ++step) {
+                        const std::size_t r = step * 64 + sg_id * 8 + sub_row;
+                        const std::size_t n_row = wg_n0 + r;
+                        const std::size_t g_cur = g0 + sub_dg;
+                        const std::size_t rg = n_row * num_groups + g_cur;
+                        const auto pw = *reinterpret_cast<const sycl::vec<std::uint32_t, 4>*>(
+                            w_packed + rg * 4);
+                        const sycl::half h_sc = scales_h[rg];
+                        const sycl::half2 h_sc2(h_sc, h_sc);
+                        const std::size_t dst = r * SM_ROW_STRIDE + sub_dg * 16;
+
+                        auto unpack_store = [&](std::uint32_t p, std::size_t off) {
+                            const auto q04 = (sycl::bit_cast<sycl::half2>((p & 0x000F000Fu) | 0x64006400u) + h_bias_c) * h_sc2;
+                            const auto q15 = (sycl::bit_cast<sycl::half2>(((p >> 4) & 0x000F000Fu) | 0x64006400u) + h_bias_c) * h_sc2;
+                            const auto q26 = (sycl::bit_cast<sycl::half2>(((p >> 8) & 0x000F000Fu) | 0x64006400u) + h_bias_c) * h_sc2;
+                            const auto q37 = (sycl::bit_cast<sycl::half2>(((p >> 12) & 0x000F000Fu) | 0x64006400u) + h_bias_c) * h_sc2;
+                            *reinterpret_cast<sycl::vec<sycl::half, 8>*>(&sm_b2[dst + off + 0]) =
+                                sycl::vec<sycl::half, 8>(
+                                    q04[0], q15[0], q26[0], q37[0],
+                                    q04[1], q15[1], q26[1], q37[1]);
+                        };
+                        unpack_store(pw.x(), 0);
+                        unpack_store(pw.y(), 4);
+                        unpack_store(pw.z(), 8);
+                        unpack_store(pw.w(), 12);
+                    }
+                    sycl::group_barrier(item.get_group());
+
+                    // 2) Pure zero-unpack 4x4 DPAS burst over 4 K=16 steps (K_BLOCK = 64)
+                    for (std::size_t tk = 0; tk < 4; ++tk) {
+                        const std::size_t k0 = g0 * 32 + tk * XMX_TK;
+                        #pragma unroll
+                        for (int i = 0; i < SG_M_TILES; ++i) {
+                            auto pA = sycl::address_space_cast<
+                                sycl::access::address_space::global_space,
+                                sycl::access::decorated::no>(a_ptr + (m0 + i * XMX_TM) * K + k0);
+                            syclex::joint_matrix_load(sg, tA[i], pA, K);
+                        }
+                        const std::size_t k_base = tk * 8;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const std::size_t r_local = sg_n * 64 + j * 16 + lane;
+                            const std::size_t base_idx = r_local * SM_ROW_STRIDE + k_base;
+                            auto wd = sycl::ext::oneapi::detail::get_wi_data(sg, tB[j]);
+                            const auto v0 = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(&sm_b2[base_idx + 0]);
+                            const auto v1 = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(&sm_b2[base_idx + 4]);
+                            wd[0]  = v0[0]; wd[1]  = v0[1]; wd[2]  = v0[2]; wd[3]  = v0[3];
+                            wd[4]  = v0[4]; wd[5]  = v0[5]; wd[6]  = v0[6]; wd[7]  = v0[7];
+                            wd[8]  = v1[0]; wd[9]  = v1[1]; wd[10] = v1[2]; wd[11] = v1[3];
+                            wd[12] = v1[4]; wd[13] = v1[5]; wd[14] = v1[6]; wd[15] = v1[7];
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < SG_M_TILES; ++i) {
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                syclex::joint_matrix_mad(sg, tC[i][j], tA[i], tB[j], tC[i][j]);
+                            }
+                        }
+                    }
+                    sycl::group_barrier(item.get_group());
+                }
+
+                #pragma unroll
+                for (int i = 0; i < SG_M_TILES; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        auto pC = sycl::address_space_cast<
+                            sycl::access::address_space::global_space,
+                            sycl::access::decorated::no>(c_ptr + (m0 + i * XMX_TM) * N + (n0 + j * XMX_TN));
+                        syclex::joint_matrix_store(sg, tC[i][j], pC, N, syclex::layout::row_major);
+                    }
+                }
+            }
+        };
+
+        h.parallel_for(range, FusedW4A16XMXKernel{
+            a_ptr, w_packed, scales_h, c_ptr, N, K, gm, sm_b2});
+    });
+}
+
+// Fused Zero-Staging W4A16 Prefill Gate+Up+SwiGLU -> FP16 Kernel for BMG-Q4:
+// - Computes 64 gate columns + 64 up columns (128 total columns) per workgroup for BM=128.
+// - Fits in 64 accumulator GRFs (tC_g[4][2] + tC_u[4][2]) + 16 tA + 16 tB = ~96 GRFs -> zero spills!
+// - 17 KiB SLM (64 gate + 64 up rows x 34 half2 stride), shared tA[4] halving activation traffic,
+//   and fused in-register SwiGLU storing FP16 directly (zero FP32 ffn_gu round-trip).
+template <int SG_M_TILES>
+void launch_w4a16_gate_up_swiglu_f16(sycl::queue& q,
+                                     const sycl::half* a_ptr,
+                                     const std::uint32_t* w_packed,
+                                     const sycl::half* scales_h,
+                                     sycl::half* out_h,
+                                     std::size_t M,
+                                     std::size_t ffn_dim,
+                                     std::size_t K) {
+    constexpr std::size_t BM = WG_SG_M * SG_M_TILES * XMX_TM;
+    constexpr std::size_t BN = WG_SG_N * 2 * XMX_TN; // 64 gate + 64 up
+    constexpr std::size_t SM_ROW_STRIDE = 36;        // 36 half2 = 144 B: 16B-aligned, 4 mod 32 -> conflict-free
+
+    const std::size_t gm = M / BM;
+    const std::size_t gn = ffn_dim / BN;
+    sycl::nd_range<1> range(
+        sycl::range<1>(gm * gn * WG_SIZE),
+        sycl::range<1>(WG_SIZE));
+
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::half2, 1> sm_b2(128 * SM_ROW_STRIDE, h);
+
+        struct FusedW4A16GateUpSwiGLUKernel {
+            const sycl::half* a_ptr;
+            const std::uint32_t* w_packed;
+            const sycl::half* scales_h;
+            sycl::half* out_h;
+            std::size_t ffn_dim;
+            std::size_t K;
+            std::size_t gm;
+            sycl::local_accessor<sycl::half2, 1> sm_b2;
+
+            auto get(syclexp::properties_tag) const {
+                return syclexp::properties{sycl::ext::intel::experimental::grf_size<256>};
+            }
+
+            [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+                const std::size_t wg_id = item.get_group(0);
+                const std::size_t bn_idx = wg_id / gm;
+                const std::size_t bm_idx = wg_id % gm;
+
+                auto sg = item.get_sub_group();
+                const std::size_t sg_id = sg.get_group_id()[0];
+                const std::size_t lane = sg.get_local_id()[0];
+                const std::size_t sg_m = sg_id / WG_SG_N;
+                const std::size_t sg_n = sg_id % WG_SG_N;
+
+                const std::size_t m0 = bm_idx * BM + sg_m * (SG_M_TILES * XMX_TM);
+                const std::size_t wg_n0 = bn_idx * BN;
+                const std::size_t n0 = wg_n0 + sg_n * (2 * XMX_TN);
+                const std::size_t num_groups = K / 32;
+
+                syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::a,
+                                     XMX_TM, XMX_TK, syclex::layout::row_major> tA[SG_M_TILES];
+                syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::b,
+                                     XMX_TK, XMX_TN, syclex::layout::row_major> tB0, tB1;
+                syclex::joint_matrix<sycl::sub_group, float, syclex::use::accumulator,
+                                     XMX_TM, XMX_TN> tC_g[SG_M_TILES][2];
+                syclex::joint_matrix<sycl::sub_group, float, syclex::use::accumulator,
+                                     XMX_TM, XMX_TN> tC_u[SG_M_TILES][2];
+
+                #pragma unroll
+                for (int i = 0; i < SG_M_TILES; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        syclex::joint_matrix_fill(sg, tC_g[i][j], 0.0f);
+                        syclex::joint_matrix_fill(sg, tC_u[i][j], 0.0f);
+                    }
+                }
+                syclex::joint_matrix_fill(sg, tB0, sycl::half(0.0f));
+                syclex::joint_matrix_fill(sg, tB1, sycl::half(0.0f));
+
+                const sycl::half2 h_bias_c(static_cast<sycl::half>(-1032.0f),
+                                           static_cast<sycl::half>(-1032.0f));
+
+                for (std::size_t g0 = 0; g0 < num_groups; g0 += 2) {
+                    const std::size_t sub_row = lane >> 1;
+                    const std::size_t sub_dg = lane & 1;
+                    const std::size_t g_cur = g0 + sub_dg;
+                    // step=0: 64 gate rows -> slm[0..63], step=1: 64 up rows -> slm[64..127]
+                    #pragma unroll
+                    for (std::size_t step = 0; step < 2; ++step) {
+                        const std::size_t r = sg_id * 8 + sub_row;
+                        const std::size_t n_row = wg_n0 + r + (step == 0 ? 0 : ffn_dim);
+                        const std::size_t rg = n_row * num_groups + g_cur;
+                        const auto pw = *reinterpret_cast<const sycl::vec<std::uint32_t, 4>*>(
+                            w_packed + rg * 4);
+                        const sycl::half h_sc = scales_h[rg];
+                        const sycl::half2 h_sc2(h_sc, h_sc);
+                        const std::size_t dst = (step * 64 + r) * SM_ROW_STRIDE + sub_dg * 16;
+                        auto store_grp = [&](std::uint32_t p, std::size_t off) {
+                            const auto q04 = (sycl::bit_cast<sycl::half2>((p & 0x000F000Fu) | 0x64006400u) + h_bias_c) * h_sc2;
+                            const auto q15 = (sycl::bit_cast<sycl::half2>(((p >> 4) & 0x000F000Fu) | 0x64006400u) + h_bias_c) * h_sc2;
+                            const auto q26 = (sycl::bit_cast<sycl::half2>(((p >> 8) & 0x000F000Fu) | 0x64006400u) + h_bias_c) * h_sc2;
+                            const auto q37 = (sycl::bit_cast<sycl::half2>(((p >> 12) & 0x000F000Fu) | 0x64006400u) + h_bias_c) * h_sc2;
+                            *reinterpret_cast<sycl::vec<sycl::half, 8>*>(&sm_b2[dst + off + 0]) =
+                                sycl::vec<sycl::half, 8>(
+                                    q04[0], q15[0], q26[0], q37[0],
+                                    q04[1], q15[1], q26[1], q37[1]);
+                        };
+                        store_grp(pw.x(), 0);
+                        store_grp(pw.y(), 4);
+                        store_grp(pw.z(), 8);
+                        store_grp(pw.w(), 12);
+                    }
+                    sycl::group_barrier(item.get_group());
+
+                    for (std::size_t tk = 0; tk < 4; ++tk) {
+                        const std::size_t k0 = g0 * 32 + tk * XMX_TK;
+                        #pragma unroll
+                        for (int i = 0; i < SG_M_TILES; ++i) {
+                            auto pA = sycl::address_space_cast<
+                                sycl::access::address_space::global_space,
+                                sycl::access::decorated::no>(a_ptr + (m0 + i * XMX_TM) * K + k0);
+                            syclex::joint_matrix_load(sg, tA[i], pA, K);
+                        }
+                        const std::size_t k_base = tk * 8;
+                        #pragma unroll
+                        for (int j = 0; j < 2; ++j) {
+                            const std::size_t r_gate = sg_n * 32 + j * 16 + lane;
+                            const std::size_t r_up = 64 + r_gate;
+                            const std::size_t b_gate = r_gate * SM_ROW_STRIDE + k_base;
+                            const std::size_t b_up = r_up * SM_ROW_STRIDE + k_base;
+
+                            auto wd_g = sycl::ext::oneapi::detail::get_wi_data(sg, tB0);
+                            const auto vg0 = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(&sm_b2[b_gate + 0]);
+                            const auto vg1 = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(&sm_b2[b_gate + 4]);
+                            wd_g[0]  = vg0[0]; wd_g[1]  = vg0[1]; wd_g[2]  = vg0[2]; wd_g[3]  = vg0[3];
+                            wd_g[4]  = vg0[4]; wd_g[5]  = vg0[5]; wd_g[6]  = vg0[6]; wd_g[7]  = vg0[7];
+                            wd_g[8]  = vg1[0]; wd_g[9]  = vg1[1]; wd_g[10] = vg1[2]; wd_g[11] = vg1[3];
+                            wd_g[12] = vg1[4]; wd_g[13] = vg1[5]; wd_g[14] = vg1[6]; wd_g[15] = vg1[7];
+                            auto wd_u = sycl::ext::oneapi::detail::get_wi_data(sg, tB1);
+                            const auto vu0 = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(&sm_b2[b_up + 0]);
+                            const auto vu1 = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(&sm_b2[b_up + 4]);
+                            wd_u[0]  = vu0[0]; wd_u[1]  = vu0[1]; wd_u[2]  = vu0[2]; wd_u[3]  = vu0[3];
+                            wd_u[4]  = vu0[4]; wd_u[5]  = vu0[5]; wd_u[6]  = vu0[6]; wd_u[7]  = vu0[7];
+                            wd_u[8]  = vu1[0]; wd_u[9]  = vu1[1]; wd_u[10] = vu1[2]; wd_u[11] = vu1[3];
+                            wd_u[12] = vu1[4]; wd_u[13] = vu1[5]; wd_u[14] = vu1[6]; wd_u[15] = vu1[7];
+                            #pragma unroll
+                            for (int i = 0; i < SG_M_TILES; ++i) {
+                                syclex::joint_matrix_mad(sg, tC_g[i][j], tA[i], tB0, tC_g[i][j]);
+                                syclex::joint_matrix_mad(sg, tC_u[i][j], tA[i], tB1, tC_u[i][j]);
+                            }
+                        }
+                    }
+                    sycl::group_barrier(item.get_group());
+                }
+
+                // Fused SwiGLU + hardware XMX FP16 2D block store (zero get_coord, zero scalar stores)
+                #pragma unroll
+                for (int i = 0; i < SG_M_TILES; ++i) {
+                    const std::size_t row_base = m0 + i * XMX_TM;
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const std::size_t col_base = n0 + j * XMX_TN;
+                        auto wd_g = sycl::ext::oneapi::detail::get_wi_data(sg, tC_g[i][j]);
+                        auto wd_u = sycl::ext::oneapi::detail::get_wi_data(sg, tC_u[i][j]);
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const float g = static_cast<float>(wd_g[e]);
+                            const float u = static_cast<float>(wd_u[e]);
+                            const float silu = g / (1.0f + sycl::native::exp2(-g * LOG2E_F));
+                            wd_g[e] = silu * u;
+                        }
+                        syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::accumulator,
+                                             XMX_TM, XMX_TN> tOut_h;
+                        syclex::joint_matrix_copy(sg, tC_g[i][j], tOut_h);
+                        auto pOut = sycl::address_space_cast<
+                            sycl::access::address_space::global_space,
+                            sycl::access::decorated::no>(out_h + row_base * ffn_dim + col_base);
+                        syclex::joint_matrix_store(sg, tOut_h, pOut, ffn_dim, syclex::layout::row_major);
+                    }
+                }
+            }
+        };
+
+        h.parallel_for(range, FusedW4A16GateUpSwiGLUKernel{
+            a_ptr, w_packed, scales_h, out_h, ffn_dim, K, gm, sm_b2});
+    });
+}
+
+} // namespace
+
 void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_packed,
                               const std::uint16_t* w_scales, const float* bias, float* y,
                               std::size_t m, std::size_t in_features, std::size_t out_features) {
@@ -1396,7 +1857,7 @@ void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
         // Dedicated zero-overhead single-token SIMD16 GEMV with ROWS_PER_SG=2 + xsum trick
         constexpr std::size_t SG_SIZE = 16;
         if (out_features >= 2048 && (out_features % 2 == 0)) {
-            constexpr std::size_t PAIRS_PER_WG = 4; // 4 subgroups * 2 rows = 8 rows/WG
+            constexpr std::size_t PAIRS_PER_WG = 8; // 8 subgroups/WG matching 8 XVEs/Xe-core
             constexpr std::size_t LOCAL_SIZE = SG_SIZE * PAIRS_PER_WG;
             const std::size_t num_pairs = out_features / 2;
             const std::size_t num_wg = ceil_div(num_pairs, PAIRS_PER_WG);
@@ -1416,6 +1877,7 @@ void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
 
                 float sum0 = 0.0f;
                 float sum1 = 0.0f;
+                #pragma unroll 2
                 for (std::size_t g = lane; g < num_groups; g += SG_SIZE) {
                     const float sc0 = static_cast<float>(s0[g]);
                     const float sc1 = static_cast<float>(s1[g]);
@@ -1592,8 +2054,23 @@ void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
         return;
     }
 
-    // Prefill: chunked GPU dequant into reusable scratch -> hardware XMX DPAS
-    const std::size_t chunk_n = std::min(PREFILL_CHUNK_N, out_features);
+    // Prefill: fused zero-staging W4A16 XMX DPAS when shapes are aligned and no bias
+    if (bias == nullptr && (in_features % 128 == 0) && (out_features % WG3_BN == 0)) {
+        if (m >= WG3_BM && (m % WG3_BM == 0)) {
+            launch_w4a16_xmx_gemm_f16_f32<4>(
+                q, xh, w_packed, scales_h, y, m, out_features, in_features);
+            return;
+        }
+        if (m >= WG2_BM && (m % WG2_BM == 0)) {
+            launch_w4a16_xmx_gemm_f16_f32<2>(
+                q, xh, w_packed, scales_h, y, m, out_features, in_features);
+            return;
+        }
+    }
+
+    // Fallback prefill: chunked GPU dequant into reusable scratch -> hardware XMX DPAS
+    constexpr std::size_t PREFILL_CHUNK_N = 8192;
+    const std::size_t chunk_n = std::min<std::size_t>(out_features, PREFILL_CHUNK_N);
     auto* w_tile = static_cast<std::uint16_t*>(
         get_sycl_scratch(chunk_n * in_features * sizeof(std::uint16_t)));
     for (std::size_t row0 = 0; row0 < out_features; row0 += chunk_n) {
@@ -1613,13 +2090,27 @@ void kernel_linear_q4_gate_up_swiglu_f16(const std::uint16_t* x,
                                          const std::uint32_t* w_packed,
                                          const std::uint16_t* w_scales,
                                          std::uint16_t* out_f16,
+                                         std::size_t m,
                                          std::size_t in_features,
                                          std::size_t ffn_dim) {
-    if (in_features == 0 || ffn_dim == 0) return;
+    if (m == 0 || in_features == 0 || ffn_dim == 0) return;
     auto& q = get_sycl_queue();
     const auto* xh = reinterpret_cast<const sycl::half*>(x);
     const auto* scales_h = reinterpret_cast<const sycl::half*>(w_scales);
     auto* out_h = reinterpret_cast<sycl::half*>(out_f16);
+
+    if (m > 1 && (in_features % 128 == 0) && (ffn_dim % 64 == 0)) {
+        if (m >= WG3_BM && (m % WG3_BM == 0)) {
+            launch_w4a16_gate_up_swiglu_f16<4>(q, xh, w_packed, scales_h, out_h, m, ffn_dim, in_features);
+            return;
+        }
+        if (m >= WG2_BM && (m % WG2_BM == 0)) {
+            launch_w4a16_gate_up_swiglu_f16<2>(q, xh, w_packed, scales_h, out_h, m, ffn_dim, in_features);
+            return;
+        }
+        return;
+    }
+    if (m > 1) return;
     const std::size_t num_groups = in_features / 32;
 
     constexpr std::size_t SG_SIZE = 16;
@@ -1642,6 +2133,7 @@ void kernel_linear_q4_gate_up_swiglu_f16(const std::uint16_t* x,
 
         float sum_g = 0.0f;
         float sum_u = 0.0f;
+        #pragma unroll 2
         for (std::size_t g = lane; g < num_groups; g += SG_SIZE) {
             const float sg_scale = static_cast<float>(gate_s[g]);
             const float su_scale = static_cast<float>(up_s[g]);
@@ -1733,7 +2225,7 @@ void kernel_linear_q3_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
     if (m == 1) {
         constexpr std::size_t SG_SIZE = 16;
         if (out_features >= 2048 && (out_features % 2 == 0)) {
-            constexpr std::size_t PAIRS_PER_WG = 4;
+            constexpr std::size_t PAIRS_PER_WG = 8; // 8 subgroups/WG matching 8 XVEs/Xe-core
             constexpr std::size_t LOCAL_SIZE = SG_SIZE * PAIRS_PER_WG;
             const std::size_t num_pairs = out_features / 2;
             const std::size_t num_wg = ceil_div(num_pairs, PAIRS_PER_WG);
@@ -1753,6 +2245,7 @@ void kernel_linear_q3_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
 
                 float sum0 = 0.0f;
                 float sum1 = 0.0f;
+                #pragma unroll 2
                 for (std::size_t g = lane; g < num_groups; g += SG_SIZE) {
                     const float sc0 = static_cast<float>(s0[g]);
                     const float sc1 = static_cast<float>(s1[g]);
@@ -1895,7 +2388,8 @@ void kernel_linear_q3_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
         return;
     }
 
-    const std::size_t chunk_n = std::min(PREFILL_CHUNK_N, out_features);
+    constexpr std::size_t PREFILL_CHUNK_N = 8192;
+    const std::size_t chunk_n = std::min<std::size_t>(out_features, PREFILL_CHUNK_N);
     auto* w_tile = static_cast<std::uint16_t*>(
         get_sycl_scratch(chunk_n * in_features * sizeof(std::uint16_t)));
     for (std::size_t row0 = 0; row0 < out_features; row0 += chunk_n) {
@@ -1981,7 +2475,8 @@ void kernel_linear_fp8_f16_f32(const std::uint16_t* x, const std::uint8_t* w_fp8
         return;
     }
 
-    const std::size_t chunk_n = std::min(PREFILL_CHUNK_N, out_features);
+    constexpr std::size_t PREFILL_CHUNK_N = 8192;
+    const std::size_t chunk_n = std::min<std::size_t>(out_features, PREFILL_CHUNK_N);
     auto* w_tile = static_cast<std::uint16_t*>(
         get_sycl_scratch(chunk_n * in_features * sizeof(std::uint16_t)));
     for (std::size_t row0 = 0; row0 < out_features; row0 += chunk_n) {
@@ -2097,6 +2592,8 @@ void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
     const std::size_t kv_half_stride = page_tokens * kv_dim;
     const std::size_t layer_stride = 2 * kv_half_stride;
     const std::size_t page_stride = n_layers * layer_stride;
+    const float inv_freq_scale =
+        static_cast<float>(-2.0 * std::log2(static_cast<double>(rope_theta)) / static_cast<double>(head_dim));
 
     q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx_id) {
         const std::size_t idx = idx_id[0];
@@ -2105,9 +2602,8 @@ void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
         const std::size_t h = tmp % max_h;
         const std::size_t row = tmp / max_h;
 
-        const float pos = static_cast<float>(positions[row]);
-        const float freq = sycl::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
-        const float theta = pos / freq;
+        const float inv_freq = sycl::native::exp2(static_cast<float>(i) * inv_freq_scale);
+        const float theta = static_cast<float>(positions[row]) * inv_freq;
         const float cos_t = sycl::native::cos(theta);
         const float sin_t = sycl::native::sin(theta);
 
@@ -2120,8 +2616,10 @@ void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
             const float q1 = qr[i + half];
             const float ro0 = q0 * cos_t - q1 * sin_t;
             const float ro1 = q0 * sin_t + q1 * cos_t;
-            q_out[q_off + i] = ro0;
-            q_out[q_off + i + half] = ro1;
+            if (q_out) {
+                q_out[q_off + i] = ro0;
+                q_out[q_off + i + half] = ro1;
+            }
             if (q_h) {
                 q_h[q_off + i] = static_cast<sycl::half>(ro0);
                 q_h[q_off + i + half] = static_cast<sycl::half>(ro1);
@@ -2385,13 +2883,15 @@ void launch_paged_attention_xmx_prefill(sycl::queue& q,
                 const std::size_t num_pages = (q_pos / page_tokens) + 1;
                 const std::int32_t* bt = block_tables + seq_id * max_pages_per_seq;
 
-                const auto* q_v4 = reinterpret_cast<const sycl::vec<float, 4>*>(
-                    q_f32 + row * q_stride + head * HEAD_DIM);
+                const auto* qh4 = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(
+                    q_f16 + row * q_stride + head * HEAD_DIM);
                 sycl::vec<float, 4> q_reg[NVECS];
                 sycl::vec<float, 4> acc[NVECS];
                 #pragma unroll
                 for (int v = 0; v < NVECS; ++v) {
-                    q_reg[v] = q_v4[v * SG_SIZE + lane];
+                    const auto qv = qh4[v * SG_SIZE + lane];
+                    q_reg[v] = sycl::vec<float, 4>(static_cast<float>(qv[0]), static_cast<float>(qv[1]),
+                                                   static_cast<float>(qv[2]), static_cast<float>(qv[3]));
                     acc[v] = sycl::vec<float, 4>(0.0f);
                 }
 

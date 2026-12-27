@@ -7,6 +7,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 namespace battlemage {
 
@@ -416,20 +417,40 @@ QuantizedFP8 quantize_matrix_fp8_e4m3(const float* w, std::size_t rows, std::siz
     q.data.resize(rows * cols);
     q.row_scales.resize(rows);
 
-    for (std::size_t r = 0; r < rows; ++r) {
-        const float* row = w + r * cols;
-        float max_abs = 0.0f;
-        for (std::size_t c = 0; c < cols; ++c) {
-            float av = std::fabs(row[c]);
-            if (av > max_abs) max_abs = av;
+    auto worker = [&](std::size_t r_begin, std::size_t r_end) {
+        for (std::size_t r = r_begin; r < r_end; ++r) {
+            const float* row = w + r * cols;
+            float max_abs = 0.0f;
+            for (std::size_t c = 0; c < cols; ++c) {
+                float av = std::fabs(row[c]);
+                if (av > max_abs) max_abs = av;
+            }
+            float scale = std::max(max_abs, 1e-8f) / 448.0f;
+            float inv_scale = 1.0f / scale;
+            q.row_scales[r] = scale;
+            std::uint8_t* dst = q.data.data() + r * cols;
+            for (std::size_t c = 0; c < cols; ++c) {
+                dst[c] = f32_to_fp8_e4m3(row[c] * inv_scale);
+            }
         }
-        float scale = std::max(max_abs, 1e-8f) / 448.0f;
-        float inv_scale = 1.0f / scale;
-        q.row_scales[r] = scale;
-        std::uint8_t* dst = q.data.data() + r * cols;
-        for (std::size_t c = 0; c < cols; ++c) {
-            dst[c] = f32_to_fp8_e4m3(row[c] * inv_scale);
+    };
+
+    const std::size_t num_threads = (rows * cols >= 1048576u)
+        ? std::min<std::size_t>(std::max<std::size_t>(1, std::thread::hardware_concurrency()),
+                                  std::min<std::size_t>(12, rows))
+        : 1;
+    if (num_threads <= 1) {
+        worker(0, rows);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(num_threads);
+        const std::size_t chunk = (rows + num_threads - 1) / num_threads;
+        for (std::size_t t = 0; t < num_threads; ++t) {
+            const std::size_t r0 = t * chunk;
+            const std::size_t r1 = std::min(r0 + chunk, rows);
+            if (r0 < r1) pool.emplace_back(worker, r0, r1);
         }
+        for (auto& th : pool) th.join();
     }
     return q;
 }
@@ -458,31 +479,51 @@ QuantizedQ4 quantize_matrix_bmg_q4(const float* w, std::size_t rows, std::size_t
     q.packed.resize(rows * num_groups * 4, 0u);
     q.scales.resize(rows * num_groups, 0u);
 
-    for (std::size_t r = 0; r < rows; ++r) {
-        for (std::size_t g = 0; g < num_groups; ++g) {
-            const float* src = w + r * cols + g * BMG_QUANT_GROUP;
-            float max_abs = 0.0f;
-            for (std::size_t i = 0; i < BMG_QUANT_GROUP; ++i) {
-                float av = std::fabs(src[i]);
-                if (av > max_abs) max_abs = av;
-            }
-            const std::uint16_t s_f16 = f32_to_fp16_bits(std::max(max_abs, 1e-8f) / 7.0f);
-            const float scale = fp16_bits_to_f32(s_f16);
-            const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
-            q.scales[r * num_groups + g] = s_f16;
-
-            std::uint32_t* dst = q.packed.data() + (r * num_groups + g) * 4;
-            for (std::size_t word = 0; word < 4; ++word) {
-                std::uint32_t p = 0;
-                for (std::size_t k = 0; k < 8; ++k) {
-                    float val = src[word * 8 + k] * inv_scale;
-                    int qi = static_cast<int>(std::lround(val)) + 8;
-                    qi = std::clamp(qi, 0, 15);
-                    p |= (static_cast<std::uint32_t>(qi) << (k * 4));
+    auto worker = [&](std::size_t r_begin, std::size_t r_end) {
+        for (std::size_t r = r_begin; r < r_end; ++r) {
+            for (std::size_t g = 0; g < num_groups; ++g) {
+                const float* src = w + r * cols + g * BMG_QUANT_GROUP;
+                float max_abs = 0.0f;
+                for (std::size_t i = 0; i < BMG_QUANT_GROUP; ++i) {
+                    float av = std::fabs(src[i]);
+                    if (av > max_abs) max_abs = av;
                 }
-                dst[word] = p;
+                const std::uint16_t s_f16 = f32_to_fp16_bits(std::max(max_abs, 1e-8f) / 7.0f);
+                const float scale = fp16_bits_to_f32(s_f16);
+                const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+                q.scales[r * num_groups + g] = s_f16;
+
+                std::uint32_t* dst = q.packed.data() + (r * num_groups + g) * 4;
+                for (std::size_t word = 0; word < 4; ++word) {
+                    std::uint32_t p = 0;
+                    for (std::size_t k = 0; k < 8; ++k) {
+                        float val = src[word * 8 + k] * inv_scale;
+                        int qi = static_cast<int>(std::lround(val)) + 8;
+                        qi = std::clamp(qi, 0, 15);
+                        p |= (static_cast<std::uint32_t>(qi) << (k * 4));
+                    }
+                    dst[word] = p;
+                }
             }
         }
+    };
+
+    const std::size_t num_threads = (rows * cols >= 1048576u)
+        ? std::min<std::size_t>(std::max<std::size_t>(1, std::thread::hardware_concurrency()),
+                                  std::min<std::size_t>(12, rows))
+        : 1;
+    if (num_threads <= 1) {
+        worker(0, rows);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(num_threads);
+        const std::size_t chunk = (rows + num_threads - 1) / num_threads;
+        for (std::size_t t = 0; t < num_threads; ++t) {
+            const std::size_t r0 = t * chunk;
+            const std::size_t r1 = std::min(r0 + chunk, rows);
+            if (r0 < r1) pool.emplace_back(worker, r0, r1);
+        }
+        for (auto& th : pool) th.join();
     }
     return q;
 }
@@ -548,43 +589,63 @@ QuantizedQ3 quantize_matrix_bmg_q3(const float* w, std::size_t rows, std::size_t
     q.packed.resize(rows * num_groups * 3, 0u);
     q.scales.resize(rows * num_groups, 0u);
 
-    for (std::size_t r = 0; r < rows; ++r) {
-        for (std::size_t g = 0; g < num_groups; ++g) {
-            const float* src = w + r * cols + g * BMG_QUANT_GROUP;
-            float max_abs = 0.0f;
-            for (std::size_t i = 0; i < BMG_QUANT_GROUP; ++i) {
-                float av = std::fabs(src[i]);
-                if (av > max_abs) max_abs = av;
-            }
-            const std::uint16_t s_f16 = f32_to_fp16_bits(std::max(max_abs, 1e-8f) / 3.0f);
-            const float scale = fp16_bits_to_f32(s_f16);
-            const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
-            q.scales[r * num_groups + g] = s_f16;
+    auto worker = [&](std::size_t r_begin, std::size_t r_end) {
+        for (std::size_t r = r_begin; r < r_end; ++r) {
+            for (std::size_t g = 0; g < num_groups; ++g) {
+                const float* src = w + r * cols + g * BMG_QUANT_GROUP;
+                float max_abs = 0.0f;
+                for (std::size_t i = 0; i < BMG_QUANT_GROUP; ++i) {
+                    float av = std::fabs(src[i]);
+                    if (av > max_abs) max_abs = av;
+                }
+                const std::uint16_t s_f16 = f32_to_fp16_bits(std::max(max_abs, 1e-8f) / 3.0f);
+                const float scale = fp16_bits_to_f32(s_f16);
+                const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+                q.scales[r * num_groups + g] = s_f16;
 
-            std::uint32_t vals[32];
-            for (std::size_t i = 0; i < 32; ++i) {
-                int qi = static_cast<int>(std::lround(src[i] * inv_scale)) + 4;
-                vals[i] = static_cast<std::uint32_t>(std::clamp(qi, 1, 7));
-            }
+                std::uint32_t vals[32];
+                for (std::size_t i = 0; i < 32; ++i) {
+                    int qi = static_cast<int>(std::lround(src[i] * inv_scale)) + 4;
+                    vals[i] = static_cast<std::uint32_t>(std::clamp(qi, 1, 7));
+                }
 
-            std::uint32_t w0 = 0, w1 = 0, w2 = 0;
-            for (std::size_t i = 0; i < 10; ++i) {
-                w0 |= (vals[i] << (i * 3));
-                w1 |= (vals[i + 10] << (i * 3));
-                w2 |= (vals[i + 20] << (i * 3));
-            }
-            // Elem 30: low 2 bits in w0[30..31], high 1 bit in w1[30]
-            w0 |= ((vals[30] & 0x3u) << 30);
-            w1 |= (((vals[30] >> 2) & 0x1u) << 30);
-            // Elem 31: low 1 bit in w1[31], high 2 bits in w2[30..31]
-            w1 |= ((vals[31] & 0x1u) << 31);
-            w2 |= (((vals[31] >> 1) & 0x3u) << 30);
+                std::uint32_t w0 = 0, w1 = 0, w2 = 0;
+                for (std::size_t i = 0; i < 10; ++i) {
+                    w0 |= (vals[i] << (i * 3));
+                    w1 |= (vals[i + 10] << (i * 3));
+                    w2 |= (vals[i + 20] << (i * 3));
+                }
+                // Elem 30: low 2 bits in w0[30..31], high 1 bit in w1[30]
+                w0 |= ((vals[30] & 0x3u) << 30);
+                w1 |= (((vals[30] >> 2) & 0x1u) << 30);
+                // Elem 31: low 1 bit in w1[31], high 2 bits in w2[30..31]
+                w1 |= ((vals[31] & 0x1u) << 31);
+                w2 |= (((vals[31] >> 1) & 0x3u) << 30);
 
-            std::uint32_t* dst = q.packed.data() + (r * num_groups + g) * 3;
-            dst[0] = w0;
-            dst[1] = w1;
-            dst[2] = w2;
+                std::uint32_t* dst = q.packed.data() + (r * num_groups + g) * 3;
+                dst[0] = w0;
+                dst[1] = w1;
+                dst[2] = w2;
+            }
         }
+    };
+
+    const std::size_t num_threads = (rows * cols >= 1048576u)
+        ? std::min<std::size_t>(std::max<std::size_t>(1, std::thread::hardware_concurrency()),
+                                  std::min<std::size_t>(12, rows))
+        : 1;
+    if (num_threads <= 1) {
+        worker(0, rows);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(num_threads);
+        const std::size_t chunk = (rows + num_threads - 1) / num_threads;
+        for (std::size_t t = 0; t < num_threads; ++t) {
+            const std::size_t r0 = t * chunk;
+            const std::size_t r1 = std::min(r0 + chunk, rows);
+            if (r0 < r1) pool.emplace_back(worker, r0, r1);
+        }
+        for (auto& th : pool) th.join();
     }
     return q;
 }

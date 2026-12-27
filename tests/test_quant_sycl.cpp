@@ -353,6 +353,92 @@ void bench_decode_gemv(std::mt19937& rng) {
     });
 }
 
+void test_and_bench_w4a16_prefill(std::mt19937& rng) {
+    std::cout << "=== Test & Benchmark: Fused W4A16 XMX Prefill ===\n";
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+    struct Shape { std::size_t m, n, k; };
+    const Shape test_shapes[] = {
+        {64, 256, 128},  // SG_M_TILES = 2
+        {128, 256, 128}, // SG_M_TILES = 4
+        {128, 128, 256}, // multi-group K
+    };
+    for (const auto& s : test_shapes) {
+        std::vector<float> w(s.n * s.k), x_f(s.m * s.k), y_ref(s.m * s.n, 0.0f), y_gpu(s.m * s.n, 0.0f);
+        std::vector<std::uint16_t> x_h(s.m * s.k);
+        for (auto& v : w) v = dist(rng);
+        for (std::size_t i = 0; i < x_h.size(); ++i) {
+            x_h[i] = f32_to_fp16_bits(dist(rng));
+            x_f[i] = fp16_bits_to_f32(x_h[i]);
+        }
+        auto q4 = quantize_matrix_bmg_q4(w.data(), s.n, s.k);
+        std::vector<float> w_cpu(s.n * s.k);
+        dequantize_matrix_bmg_q4(q4, w_cpu.data());
+        for (std::size_t r = 0; r < s.m; ++r) {
+            CPUKernels::linear_f32(x_f.data() + r * s.k, w_cpu.data(), nullptr, y_ref.data() + r * s.n, s.k, s.n);
+        }
+
+        Buffer dx(x_h.size() * 2), dp(q4.packed.size() * 4), ds(q4.scales.size() * 2), dy(y_gpu.size() * 4);
+        dx.host_to_device(x_h.data(), dx.size());
+        dp.host_to_device(q4.packed.data(), dp.size());
+        ds.host_to_device(q4.scales.data(), ds.size());
+        kernel_linear_q4_f16_f32(
+            static_cast<const std::uint16_t*>(dx.data()),
+            static_cast<const std::uint32_t*>(dp.data()),
+            static_cast<const std::uint16_t*>(ds.data()),
+            nullptr,
+            static_cast<float*>(dy.data()),
+            s.m, s.k, s.n);
+        device_synchronize();
+        dy.device_to_host(y_gpu.data(), dy.size());
+        float err = max_abs_err(y_ref, y_gpu);
+        std::cout << "Fused W4A16 (" << s.m << "x" << s.n << "x" << s.k << ") max_err=" << err << "\n";
+        BM_CHECK(err < 2e-2f);
+    }
+
+    const Shape bench_shapes[] = {
+        {512, 4096, 4096},
+        {512, 4096, 14336},
+        {512, 28672, 4096},
+    };
+    constexpr int WARMUP = 5;
+    constexpr int ITERS = 20;
+    for (const auto& s : bench_shapes) {
+        std::vector<float> w(s.n * s.k);
+        std::vector<std::uint16_t> x_h(s.m * s.k);
+        for (auto& v : w) v = dist(rng);
+        for (auto& v : x_h) v = f32_to_fp16_bits(dist(rng));
+        auto q4 = quantize_matrix_bmg_q4(w.data(), s.n, s.k);
+
+        Buffer dx(x_h.size() * 2), dp(q4.packed.size() * 4), ds(q4.scales.size() * 2), dy(s.m * s.n * 4);
+        dx.host_to_device(x_h.data(), dx.size());
+        dp.host_to_device(q4.packed.data(), dp.size());
+        ds.host_to_device(q4.scales.data(), ds.size());
+
+        auto run_once = [&] {
+            kernel_linear_q4_f16_f32(
+                static_cast<const std::uint16_t*>(dx.data()),
+                static_cast<const std::uint32_t*>(dp.data()),
+                static_cast<const std::uint16_t*>(ds.data()),
+                nullptr,
+                static_cast<float*>(dy.data()),
+                s.m, s.k, s.n);
+        };
+        for (int i = 0; i < WARMUP; ++i) run_once();
+        device_synchronize();
+        auto t0 = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < ITERS; ++i) run_once();
+        device_synchronize();
+        auto t1 = std::chrono::high_resolution_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / ITERS;
+        double tflops = (2.0 * static_cast<double>(s.m) * static_cast<double>(s.n) * static_cast<double>(s.k)) /
+                        (ms * 1e-3) / 1e12;
+        std::cout << "BENCH W4A16 (" << s.m << "x" << s.n << "x" << s.k << "): "
+                  << std::fixed << std::setprecision(3) << ms << " ms/iter, "
+                  << std::setprecision(2) << tflops << " TFLOPS\n";
+    }
+}
+
 } // namespace
 
 int main() {
@@ -362,6 +448,7 @@ int main() {
         test_int8_xmx(rng);
         test_quant_formats_and_linear(rng);
         bench_decode_gemv(rng);
+        test_and_bench_w4a16_prefill(rng);
         std::cout << "\nAll M4 quantized SYCL/XMX tests passed!\n";
         return 0;
     } catch (const std::exception& e) {

@@ -459,11 +459,12 @@ void kernel_linear_q4_gate_up_swiglu_f16(const std::uint16_t* x,
                                          const std::uint32_t* w_packed,
                                          const std::uint16_t* w_scales,
                                          std::uint16_t* out_f16,
+                                         std::size_t m,
                                          std::size_t in_features,
                                          std::size_t ffn_dim) {
-    std::vector<float> gu(2 * ffn_dim);
-    kernel_linear_q4_f16_f32(x, w_packed, w_scales, nullptr, gu.data(), 1, in_features, 2 * ffn_dim);
-    kernel_swiglu_split_to_f16(gu.data(), out_f16, 1, ffn_dim);
+    std::vector<float> gu(m * 2 * ffn_dim);
+    kernel_linear_q4_f16_f32(x, w_packed, w_scales, nullptr, gu.data(), m, in_features, 2 * ffn_dim);
+    kernel_swiglu_split_to_f16(gu.data(), out_f16, m, ffn_dim);
 }
 
 void kernel_dequant_q3_to_f16(const std::uint32_t* packed, const std::uint16_t* scales,

@@ -104,11 +104,12 @@ void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
                               std::size_t m, std::size_t in_features, std::size_t out_features);
 
 // Fused BMG-Q4 Gate+Up+SwiGLU -> FP16 (w_gate_up has [gate(ffn_dim); up(ffn_dim)] rows)
-// Single-token (m == 1) loads x_f16 once and fuses 4 kernels into 1.
+// m == 1 uses 4-in-1 decode kernel; m > 1 uses paired-tile XMX prefill with fused SwiGLU.
 void kernel_linear_q4_gate_up_swiglu_f16(const std::uint16_t* x,
                                          const std::uint32_t* w_packed,
                                          const std::uint16_t* w_scales,
                                          std::uint16_t* out_f16,
+                                         std::size_t m,
                                          std::size_t in_features,
                                          std::size_t ffn_dim);
 
