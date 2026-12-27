@@ -630,13 +630,17 @@ void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
                                       std::size_t num_rows, std::size_t layer,
                                       std::size_t n_layers, std::size_t page_tokens,
                                       std::size_t n_heads, std::size_t n_kv_heads,
-                                      std::size_t head_dim, float rope_theta) {
+                                      std::size_t head_dim, float rope_theta,
+                                      std::uint16_t* q_out_f16) {
     const std::size_t embd_dim = n_heads * head_dim;
     const std::size_t kv_dim = n_kv_heads * head_dim;
     std::vector<float> k_tmp(num_rows * kv_dim);
     std::vector<float> v_tmp(num_rows * kv_dim);
     kernel_split_qkv_f32(qkv, q_out, k_tmp.data(), v_tmp.data(), num_rows, embd_dim, kv_dim);
     kernel_rope_batched_f32(q_out, k_tmp.data(), positions, num_rows, n_heads, n_kv_heads, head_dim, rope_theta);
+    if (q_out_f16) {
+        kernel_f32_to_f16(q_out, q_out_f16, num_rows * embd_dim);
+    }
     kernel_kv_cache_write_f16(k_tmp.data(), v_tmp.data(), kv_pool_f16, slot_pages, slot_offsets,
                               num_rows, layer, n_layers, page_tokens, n_kv_heads, head_dim);
 }
@@ -650,7 +654,9 @@ void kernel_paged_attention_f16_out(const float* q, const std::uint16_t* kv_pool
                                     std::size_t layer, std::size_t n_layers,
                                     std::size_t page_tokens,
                                     std::size_t n_heads, std::size_t n_kv_heads,
-                                    std::size_t head_dim) {
+                                    std::size_t head_dim,
+                                    const std::uint16_t* q_f16) {
+    (void)q_f16;
     std::vector<float> tmp(num_rows * n_heads * head_dim);
     kernel_paged_attention_f32(q, kv_pool_f16, row_seq_ids, row_positions, block_tables,
                                tmp.data(), num_rows, max_pages_per_seq, layer, n_layers,

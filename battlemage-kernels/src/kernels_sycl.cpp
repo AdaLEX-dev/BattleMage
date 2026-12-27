@@ -24,6 +24,11 @@ constexpr std::size_t XMX_TM = 8;
 constexpr std::size_t XMX_TN = 16;
 constexpr std::size_t XMX_TK = 16;
 
+// Ultra-high-intensity prefill XMX work-group tiling:
+// 4 x 2 = 8 subgroups (128 work-items), each subgroup computes 32 x 64 (4x4 = 16 DPAS tiles)
+constexpr std::size_t WG3_BM = 128;
+constexpr std::size_t WG3_BN = 128;
+
 // High-intensity prefill XMX work-group tiling:
 // 4 x 2 = 8 subgroups (128 work-items), each subgroup computes 16 x 64 (2x4 = 8 DPAS tiles)
 constexpr std::size_t WG2_BM = 64;
@@ -74,7 +79,110 @@ void launch_xmx_gemm_f16_f32(sycl::queue& q,
     // (16 bytes = 8 half elements or 4 float elements).
     const bool aligned_strides = ((K % 8 == 0) && (N % 8 == 0) && (ldc % 4 == 0));
 
-    // High-intensity XMX kernel: 8 subgroups (128 threads) computing 64 x 128 output tile
+    // Tier 1: Ultra-high-intensity XMX kernel: 8 subgroups (128 threads) computing 128 x 128
+    // (each subgroup holds 4 x 4 = 16 accumulators -> 2.0 DPAS/load, +50% intensity vs 64x128).
+    // Uses 256-GRF mode on Xe2-HPG (~176 GRFs used -> zero spills).
+    const bool use_wg3_xmx = (aligned_strides && M >= WG3_BM && N >= WG3_BN && k_full > 0 &&
+                              (M % WG3_BM == 0) && (N % WG3_BN == 0) &&
+                              (K == k_full) && (bias_ptr == nullptr));
+
+    if (use_wg3_xmx) {
+        const std::size_t gm = M / WG3_BM;
+        const std::size_t gn = N / WG3_BN;
+        sycl::nd_range<2> range(
+            sycl::range<2>(gm, gn * WG_SIZE),
+            sycl::range<2>(1, WG_SIZE));
+
+        struct XMXGemm128x128Kernel {
+            const sycl::half* a_ptr;
+            const sycl::half* b_ptr;
+            float* c_ptr;
+            std::size_t N;
+            std::size_t K;
+            std::size_t ldc;
+
+            auto get(syclexp::properties_tag) const {
+                return syclexp::properties{sycl::ext::intel::experimental::grf_size<256>};
+            }
+
+            [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<2> item) const {
+                auto sg = item.get_sub_group();
+                const std::size_t sg_id = sg.get_group_id()[0];
+                const std::size_t sg_m = sg_id / WG_SG_N; // 0..3
+                const std::size_t sg_n = sg_id % WG_SG_N; // 0..1
+
+                const std::size_t m0 = item.get_group(0) * WG3_BM + sg_m * (4 * XMX_TM);
+                const std::size_t n0 = item.get_group(1) * WG3_BN + sg_n * (4 * XMX_TN);
+
+                constexpr auto layout_b =
+                    TransposeB ? syclex::layout::col_major : syclex::layout::row_major;
+
+                syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::a,
+                                     XMX_TM, XMX_TK, syclex::layout::row_major> tA[4];
+                syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::b,
+                                     XMX_TK, XMX_TN, layout_b> tB[4];
+                syclex::joint_matrix<sycl::sub_group, float, syclex::use::accumulator,
+                                     XMX_TM, XMX_TN> tC[4][4];
+
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        syclex::joint_matrix_fill(sg, tC[i][j], 0.0f);
+                    }
+                }
+
+                for (std::size_t k0 = 0; k0 < K; k0 += XMX_TK) {
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        auto pA = sycl::address_space_cast<
+                            sycl::access::address_space::global_space,
+                            sycl::access::decorated::no>(a_ptr + (m0 + i * XMX_TM) * K + k0);
+                        syclex::joint_matrix_load(sg, tA[i], pA, K);
+                    }
+
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if constexpr (TransposeB) {
+                            auto pB = sycl::address_space_cast<
+                                sycl::access::address_space::global_space,
+                                sycl::access::decorated::no>(b_ptr + (n0 + j * XMX_TN) * K + k0);
+                            syclex::joint_matrix_load(sg, tB[j], pB, K);
+                        } else {
+                            auto pB = sycl::address_space_cast<
+                                sycl::access::address_space::global_space,
+                                sycl::access::decorated::no>(b_ptr + k0 * N + (n0 + j * XMX_TN));
+                            syclex::joint_matrix_load(sg, tB[j], pB, N);
+                        }
+                    }
+
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            syclex::joint_matrix_mad(sg, tC[i][j], tA[i], tB[j], tC[i][j]);
+                        }
+                    }
+                }
+
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        auto pC = sycl::address_space_cast<
+                            sycl::access::address_space::global_space,
+                            sycl::access::decorated::no>(c_ptr + (m0 + i * XMX_TM) * ldc + (n0 + j * XMX_TN));
+                        syclex::joint_matrix_store(sg, tC[i][j], pC, ldc, syclex::layout::row_major);
+                    }
+                }
+            }
+        };
+
+        q.parallel_for(range, XMXGemm128x128Kernel{a_ptr, b_ptr, c_ptr, N, K, ldc});
+        return;
+    }
+
+    // Tier 2: High-intensity XMX kernel: 8 subgroups (128 threads) computing 64 x 128 output tile
     // (each subgroup holds 2 x 4 = 8 accumulators -> 2x compute-to-load ratio vs 32x64).
     // Uses 256-GRF mode on Xe2-HPG to keep all tiles resident with zero register spills.
     const bool use_wg2_xmx = (aligned_strides && M >= WG2_BM && N >= WG2_BN && k_full > 0 &&
@@ -964,6 +1072,87 @@ void kernel_matmul_xmx_i8_i32(const std::int8_t* a_ptr, const std::int8_t* b_ptr
     constexpr std::size_t TK = 32;
 
     const bool aligned = ((K % 16 == 0) && (N % 16 == 0));
+    const bool use_wg2_i8 = (aligned && M >= WG2_BM && N >= WG2_BN &&
+                             (M % WG2_BM == 0) && (N % WG2_BN == 0) && (K % TK == 0));
+    if (use_wg2_i8) {
+        const std::size_t gm = M / WG2_BM;
+        const std::size_t gn = N / WG2_BN;
+        sycl::nd_range<2> range(sycl::range<2>(gm, gn * WG_SIZE), sycl::range<2>(1, WG_SIZE));
+
+        struct XMXI8Gemm64x128Kernel {
+            const std::int8_t* a_ptr;
+            const std::int8_t* b_ptr;
+            std::int32_t* c_ptr;
+            std::size_t N;
+            std::size_t K;
+
+            auto get(syclexp::properties_tag) const {
+                return syclexp::properties{sycl::ext::intel::experimental::grf_size<256>};
+            }
+
+            [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<2> item) const {
+                auto sg = item.get_sub_group();
+                const std::size_t sg_id = sg.get_group_id()[0];
+                const std::size_t sg_m = sg_id / WG_SG_N;
+                const std::size_t sg_n = sg_id % WG_SG_N;
+
+                const std::size_t m0 = item.get_group(0) * WG2_BM + sg_m * (2 * TM);
+                const std::size_t n0 = item.get_group(1) * WG2_BN + sg_n * (4 * TN);
+
+                syclex::joint_matrix<sycl::sub_group, std::int8_t, syclex::use::a,
+                                     TM, TK, syclex::layout::row_major> tA[2];
+                syclex::joint_matrix<sycl::sub_group, std::int8_t, syclex::use::b,
+                                     TK, TN, syclex::layout::row_major> tB[4];
+                syclex::joint_matrix<sycl::sub_group, std::int32_t, syclex::use::accumulator,
+                                     TM, TN> tC[2][4];
+
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        syclex::joint_matrix_fill(sg, tC[i][j], 0);
+                    }
+                }
+                for (std::size_t k0 = 0; k0 < K; k0 += TK) {
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        auto pA = sycl::address_space_cast<
+                            sycl::access::address_space::global_space,
+                            sycl::access::decorated::no>(a_ptr + (m0 + i * TM) * K + k0);
+                        syclex::joint_matrix_load(sg, tA[i], pA, K);
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        auto pB = sycl::address_space_cast<
+                            sycl::access::address_space::global_space,
+                            sycl::access::decorated::no>(b_ptr + k0 * N + (n0 + j * TN));
+                        syclex::joint_matrix_load(sg, tB[j], pB, N);
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            syclex::joint_matrix_mad(sg, tC[i][j], tA[i], tB[j], tC[i][j]);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        auto pC = sycl::address_space_cast<
+                            sycl::access::address_space::global_space,
+                            sycl::access::decorated::no>(c_ptr + (m0 + i * TM) * N + (n0 + j * TN));
+                        syclex::joint_matrix_store(sg, tC[i][j], pC, N, syclex::layout::row_major);
+                    }
+                }
+            }
+        };
+
+        q.parallel_for(range, XMXI8Gemm64x128Kernel{a_ptr, b_ptr, c_ptr, N, K});
+        return;
+    }
+
     const bool use_wg_xmx = (aligned && (M % WG_BM == 0) && (N % WG_BN == 0) && (K % TK == 0));
 
     if (use_wg_xmx) {
@@ -1204,8 +1393,86 @@ void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
     const std::size_t num_groups = in_features / 32;
 
     if (m == 1) {
-        // Dedicated zero-overhead single-token SIMD16 GEMV (500+ GB/s on Arc B580)
+        // Dedicated zero-overhead single-token SIMD16 GEMV with ROWS_PER_SG=2 + xsum trick
         constexpr std::size_t SG_SIZE = 16;
+        if (out_features >= 2048 && (out_features % 2 == 0)) {
+            constexpr std::size_t PAIRS_PER_WG = 4; // 4 subgroups * 2 rows = 8 rows/WG
+            constexpr std::size_t LOCAL_SIZE = SG_SIZE * PAIRS_PER_WG;
+            const std::size_t num_pairs = out_features / 2;
+            const std::size_t num_wg = ceil_div(num_pairs, PAIRS_PER_WG);
+            sycl::nd_range<1> range(sycl::range<1>(num_wg * LOCAL_SIZE), sycl::range<1>(LOCAL_SIZE));
+
+            q.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                auto sg = item.get_sub_group();
+                const std::size_t sg_id = sg.get_group_id()[0];
+                const std::size_t lane = sg.get_local_id()[0];
+                const std::size_t row0 = (item.get_group(0) * PAIRS_PER_WG + sg_id) * 2;
+                if (row0 >= out_features) return;
+
+                const std::uint32_t* p0 = w_packed + row0 * num_groups * 4;
+                const sycl::half* s0 = scales_h + row0 * num_groups;
+                const std::uint32_t* p1 = p0 + num_groups * 4;
+                const sycl::half* s1 = s0 + num_groups;
+
+                float sum0 = 0.0f;
+                float sum1 = 0.0f;
+                for (std::size_t g = lane; g < num_groups; g += SG_SIZE) {
+                    const float sc0 = static_cast<float>(s0[g]);
+                    const float sc1 = static_cast<float>(s1[g]);
+                    const auto pw0 = *reinterpret_cast<const sycl::uint4*>(p0 + g * 4);
+                    const auto pw1 = *reinterpret_cast<const sycl::uint4*>(p1 + g * 4);
+                    const auto* xv = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(xh + g * 32);
+                    const std::uint32_t w0[4] = {pw0.x(), pw0.y(), pw0.z(), pw0.w()};
+                    const std::uint32_t w1[4] = {pw1.x(), pw1.y(), pw1.z(), pw1.w()};
+                    float d0 = 0.0f;
+                    float d1 = 0.0f;
+                    float xsum = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const auto x0 = xv[w * 2];
+                        const auto x1 = xv[w * 2 + 1];
+                        const float xf0 = static_cast<float>(x0[0]);
+                        const float xf1 = static_cast<float>(x0[1]);
+                        const float xf2 = static_cast<float>(x0[2]);
+                        const float xf3 = static_cast<float>(x0[3]);
+                        const float xf4 = static_cast<float>(x1[0]);
+                        const float xf5 = static_cast<float>(x1[1]);
+                        const float xf6 = static_cast<float>(x1[2]);
+                        const float xf7 = static_cast<float>(x1[3]);
+                        xsum += xf0 + xf1 + xf2 + xf3 + xf4 + xf5 + xf6 + xf7;
+                        const std::uint32_t a = w0[w];
+                        const std::uint32_t b = w1[w];
+                        d0 += static_cast<float>((a >> 0) & 0xFu) * xf0 +
+                              static_cast<float>((a >> 4) & 0xFu) * xf1 +
+                              static_cast<float>((a >> 8) & 0xFu) * xf2 +
+                              static_cast<float>((a >> 12) & 0xFu) * xf3 +
+                              static_cast<float>((a >> 16) & 0xFu) * xf4 +
+                              static_cast<float>((a >> 20) & 0xFu) * xf5 +
+                              static_cast<float>((a >> 24) & 0xFu) * xf6 +
+                              static_cast<float>((a >> 28) & 0xFu) * xf7;
+                        d1 += static_cast<float>((b >> 0) & 0xFu) * xf0 +
+                              static_cast<float>((b >> 4) & 0xFu) * xf1 +
+                              static_cast<float>((b >> 8) & 0xFu) * xf2 +
+                              static_cast<float>((b >> 12) & 0xFu) * xf3 +
+                              static_cast<float>((b >> 16) & 0xFu) * xf4 +
+                              static_cast<float>((b >> 20) & 0xFu) * xf5 +
+                              static_cast<float>((b >> 24) & 0xFu) * xf6 +
+                              static_cast<float>((b >> 28) & 0xFu) * xf7;
+                    }
+                    const float z = 8.0f * xsum;
+                    sum0 += (d0 - z) * sc0;
+                    sum1 += (d1 - z) * sc1;
+                }
+                sum0 = sycl::reduce_over_group(sg, sum0, sycl::plus<float>());
+                sum1 = sycl::reduce_over_group(sg, sum1, sycl::plus<float>());
+                if (lane == 0) {
+                    y[row0] = sum0 + (bias ? bias[row0] : 0.0f);
+                    y[row0 + 1] = sum1 + (bias ? bias[row0 + 1] : 0.0f);
+                }
+            });
+            return;
+        }
+
         constexpr std::size_t ROWS_PER_WG = 8;
         constexpr std::size_t LOCAL_SIZE = SG_SIZE * ROWS_PER_WG;
         const std::size_t num_wg = ceil_div(out_features, ROWS_PER_WG);
@@ -1228,20 +1495,31 @@ void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
                 const auto* xv = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(xh + g * 32);
                 const std::uint32_t words[4] = {pw.x(), pw.y(), pw.z(), pw.w()};
                 float gdot = 0.0f;
+                float xsum = 0.0f;
+                #pragma unroll
                 for (int w = 0; w < 4; ++w) {
                     const std::uint32_t p = words[w];
                     const auto x0 = xv[w * 2];
                     const auto x1 = xv[w * 2 + 1];
-                    gdot += static_cast<float>(static_cast<int>((p >> 0) & 0xFu) - 8) * static_cast<float>(x0[0]) +
-                            static_cast<float>(static_cast<int>((p >> 4) & 0xFu) - 8) * static_cast<float>(x0[1]) +
-                            static_cast<float>(static_cast<int>((p >> 8) & 0xFu) - 8) * static_cast<float>(x0[2]) +
-                            static_cast<float>(static_cast<int>((p >> 12) & 0xFu) - 8) * static_cast<float>(x0[3]) +
-                            static_cast<float>(static_cast<int>((p >> 16) & 0xFu) - 8) * static_cast<float>(x1[0]) +
-                            static_cast<float>(static_cast<int>((p >> 20) & 0xFu) - 8) * static_cast<float>(x1[1]) +
-                            static_cast<float>(static_cast<int>((p >> 24) & 0xFu) - 8) * static_cast<float>(x1[2]) +
-                            static_cast<float>(static_cast<int>((p >> 28) & 0xFu) - 8) * static_cast<float>(x1[3]);
+                    const float xf0 = static_cast<float>(x0[0]);
+                    const float xf1 = static_cast<float>(x0[1]);
+                    const float xf2 = static_cast<float>(x0[2]);
+                    const float xf3 = static_cast<float>(x0[3]);
+                    const float xf4 = static_cast<float>(x1[0]);
+                    const float xf5 = static_cast<float>(x1[1]);
+                    const float xf6 = static_cast<float>(x1[2]);
+                    const float xf7 = static_cast<float>(x1[3]);
+                    xsum += xf0 + xf1 + xf2 + xf3 + xf4 + xf5 + xf6 + xf7;
+                    gdot += static_cast<float>((p >> 0) & 0xFu) * xf0 +
+                            static_cast<float>((p >> 4) & 0xFu) * xf1 +
+                            static_cast<float>((p >> 8) & 0xFu) * xf2 +
+                            static_cast<float>((p >> 12) & 0xFu) * xf3 +
+                            static_cast<float>((p >> 16) & 0xFu) * xf4 +
+                            static_cast<float>((p >> 20) & 0xFu) * xf5 +
+                            static_cast<float>((p >> 24) & 0xFu) * xf6 +
+                            static_cast<float>((p >> 28) & 0xFu) * xf7;
                 }
-                sum += gdot * scale;
+                sum += (gdot - 8.0f * xsum) * scale;
             }
             sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
             if (lane == 0) {
@@ -1374,6 +1652,7 @@ void kernel_linear_q4_gate_up_swiglu_f16(const std::uint16_t* x,
             const std::uint32_t wu[4] = {pu.x(), pu.y(), pu.z(), pu.w()};
             float dg = 0.0f;
             float du = 0.0f;
+            float xsum = 0.0f;
             #pragma unroll
             for (int w = 0; w < 4; ++w) {
                 const auto x0 = xv[w * 2];
@@ -1386,27 +1665,29 @@ void kernel_linear_q4_gate_up_swiglu_f16(const std::uint16_t* x,
                 const float xf5 = static_cast<float>(x1[1]);
                 const float xf6 = static_cast<float>(x1[2]);
                 const float xf7 = static_cast<float>(x1[3]);
+                xsum += xf0 + xf1 + xf2 + xf3 + xf4 + xf5 + xf6 + xf7;
                 const std::uint32_t gv = wg[w];
                 const std::uint32_t uv = wu[w];
-                dg += static_cast<float>(static_cast<int>((gv >> 0) & 0xFu) - 8) * xf0 +
-                      static_cast<float>(static_cast<int>((gv >> 4) & 0xFu) - 8) * xf1 +
-                      static_cast<float>(static_cast<int>((gv >> 8) & 0xFu) - 8) * xf2 +
-                      static_cast<float>(static_cast<int>((gv >> 12) & 0xFu) - 8) * xf3 +
-                      static_cast<float>(static_cast<int>((gv >> 16) & 0xFu) - 8) * xf4 +
-                      static_cast<float>(static_cast<int>((gv >> 20) & 0xFu) - 8) * xf5 +
-                      static_cast<float>(static_cast<int>((gv >> 24) & 0xFu) - 8) * xf6 +
-                      static_cast<float>(static_cast<int>((gv >> 28) & 0xFu) - 8) * xf7;
-                du += static_cast<float>(static_cast<int>((uv >> 0) & 0xFu) - 8) * xf0 +
-                      static_cast<float>(static_cast<int>((uv >> 4) & 0xFu) - 8) * xf1 +
-                      static_cast<float>(static_cast<int>((uv >> 8) & 0xFu) - 8) * xf2 +
-                      static_cast<float>(static_cast<int>((uv >> 12) & 0xFu) - 8) * xf3 +
-                      static_cast<float>(static_cast<int>((uv >> 16) & 0xFu) - 8) * xf4 +
-                      static_cast<float>(static_cast<int>((uv >> 20) & 0xFu) - 8) * xf5 +
-                      static_cast<float>(static_cast<int>((uv >> 24) & 0xFu) - 8) * xf6 +
-                      static_cast<float>(static_cast<int>((uv >> 28) & 0xFu) - 8) * xf7;
+                dg += static_cast<float>((gv >> 0) & 0xFu) * xf0 +
+                      static_cast<float>((gv >> 4) & 0xFu) * xf1 +
+                      static_cast<float>((gv >> 8) & 0xFu) * xf2 +
+                      static_cast<float>((gv >> 12) & 0xFu) * xf3 +
+                      static_cast<float>((gv >> 16) & 0xFu) * xf4 +
+                      static_cast<float>((gv >> 20) & 0xFu) * xf5 +
+                      static_cast<float>((gv >> 24) & 0xFu) * xf6 +
+                      static_cast<float>((gv >> 28) & 0xFu) * xf7;
+                du += static_cast<float>((uv >> 0) & 0xFu) * xf0 +
+                      static_cast<float>((uv >> 4) & 0xFu) * xf1 +
+                      static_cast<float>((uv >> 8) & 0xFu) * xf2 +
+                      static_cast<float>((uv >> 12) & 0xFu) * xf3 +
+                      static_cast<float>((uv >> 16) & 0xFu) * xf4 +
+                      static_cast<float>((uv >> 20) & 0xFu) * xf5 +
+                      static_cast<float>((uv >> 24) & 0xFu) * xf6 +
+                      static_cast<float>((uv >> 28) & 0xFu) * xf7;
             }
-            sum_g += dg * sg_scale;
-            sum_u += du * su_scale;
+            const float z = 8.0f * xsum;
+            sum_g += (dg - z) * sg_scale;
+            sum_u += (du - z) * su_scale;
         }
         sum_g = sycl::reduce_over_group(sg, sum_g, sycl::plus<float>());
         sum_u = sycl::reduce_over_group(sg, sum_u, sycl::plus<float>());
@@ -1451,6 +1732,83 @@ void kernel_linear_q3_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
 
     if (m == 1) {
         constexpr std::size_t SG_SIZE = 16;
+        if (out_features >= 2048 && (out_features % 2 == 0)) {
+            constexpr std::size_t PAIRS_PER_WG = 4;
+            constexpr std::size_t LOCAL_SIZE = SG_SIZE * PAIRS_PER_WG;
+            const std::size_t num_pairs = out_features / 2;
+            const std::size_t num_wg = ceil_div(num_pairs, PAIRS_PER_WG);
+            sycl::nd_range<1> range(sycl::range<1>(num_wg * LOCAL_SIZE), sycl::range<1>(LOCAL_SIZE));
+
+            q.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                auto sg = item.get_sub_group();
+                const std::size_t sg_id = sg.get_group_id()[0];
+                const std::size_t lane = sg.get_local_id()[0];
+                const std::size_t row0 = (item.get_group(0) * PAIRS_PER_WG + sg_id) * 2;
+                if (row0 >= out_features) return;
+
+                const std::uint32_t* p0 = w_packed + row0 * num_groups * 3;
+                const sycl::half* s0 = scales_h + row0 * num_groups;
+                const std::uint32_t* p1 = p0 + num_groups * 3;
+                const sycl::half* s1 = s0 + num_groups;
+
+                float sum0 = 0.0f;
+                float sum1 = 0.0f;
+                for (std::size_t g = lane; g < num_groups; g += SG_SIZE) {
+                    const float sc0 = static_cast<float>(s0[g]);
+                    const float sc1 = static_cast<float>(s1[g]);
+                    const std::uint32_t a0 = p0[g * 3 + 0], a1 = p0[g * 3 + 1], a2 = p0[g * 3 + 2];
+                    const std::uint32_t b0 = p1[g * 3 + 0], b1 = p1[g * 3 + 1], b2 = p1[g * 3 + 2];
+                    const auto* xv = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(xh + g * 32);
+
+                    float d0 = 0.0f, d1 = 0.0f, xsum = 0.0f;
+                    auto acc4 = [&](int i, std::uint32_t qa0, std::uint32_t qa1, std::uint32_t qa2, std::uint32_t qa3,
+                                    std::uint32_t qb0, std::uint32_t qb1, std::uint32_t qb2, std::uint32_t qb3) {
+                        const auto x4 = xv[i];
+                        const float xf0 = static_cast<float>(x4[0]);
+                        const float xf1 = static_cast<float>(x4[1]);
+                        const float xf2 = static_cast<float>(x4[2]);
+                        const float xf3 = static_cast<float>(x4[3]);
+                        xsum += xf0 + xf1 + xf2 + xf3;
+                        d0 += static_cast<float>(qa0) * xf0 + static_cast<float>(qa1) * xf1 +
+                              static_cast<float>(qa2) * xf2 + static_cast<float>(qa3) * xf3;
+                        d1 += static_cast<float>(qb0) * xf0 + static_cast<float>(qb1) * xf1 +
+                              static_cast<float>(qb2) * xf2 + static_cast<float>(qb3) * xf3;
+                    };
+                    acc4(0, (a0 >> 0) & 7u, (a0 >> 3) & 7u, (a0 >> 6) & 7u, (a0 >> 9) & 7u,
+                            (b0 >> 0) & 7u, (b0 >> 3) & 7u, (b0 >> 6) & 7u, (b0 >> 9) & 7u);
+                    acc4(1, (a0 >> 12) & 7u, (a0 >> 15) & 7u, (a0 >> 18) & 7u, (a0 >> 21) & 7u,
+                            (b0 >> 12) & 7u, (b0 >> 15) & 7u, (b0 >> 18) & 7u, (b0 >> 21) & 7u);
+                    acc4(2, (a0 >> 24) & 7u, (a0 >> 27) & 7u, (a1 >> 0) & 7u, (a1 >> 3) & 7u,
+                            (b0 >> 24) & 7u, (b0 >> 27) & 7u, (b1 >> 0) & 7u, (b1 >> 3) & 7u);
+                    acc4(3, (a1 >> 6) & 7u, (a1 >> 9) & 7u, (a1 >> 12) & 7u, (a1 >> 15) & 7u,
+                            (b1 >> 6) & 7u, (b1 >> 9) & 7u, (b1 >> 12) & 7u, (b1 >> 15) & 7u);
+                    acc4(4, (a1 >> 18) & 7u, (a1 >> 21) & 7u, (a1 >> 24) & 7u, (a1 >> 27) & 7u,
+                            (b1 >> 18) & 7u, (b1 >> 21) & 7u, (b1 >> 24) & 7u, (b1 >> 27) & 7u);
+                    acc4(5, (a2 >> 0) & 7u, (a2 >> 3) & 7u, (a2 >> 6) & 7u, (a2 >> 9) & 7u,
+                            (b2 >> 0) & 7u, (b2 >> 3) & 7u, (b2 >> 6) & 7u, (b2 >> 9) & 7u);
+                    acc4(6, (a2 >> 12) & 7u, (a2 >> 15) & 7u, (a2 >> 18) & 7u, (a2 >> 21) & 7u,
+                            (b2 >> 12) & 7u, (b2 >> 15) & 7u, (b2 >> 18) & 7u, (b2 >> 21) & 7u);
+                    acc4(7, (a2 >> 24) & 7u, (a2 >> 27) & 7u,
+                            ((a0 >> 30) & 3u) | (((a1 >> 30) & 1u) << 2),
+                            ((a1 >> 31) & 1u) | (((a2 >> 30) & 3u) << 1),
+                            (b2 >> 24) & 7u, (b2 >> 27) & 7u,
+                            ((b0 >> 30) & 3u) | (((b1 >> 30) & 1u) << 2),
+                            ((b1 >> 31) & 1u) | (((b2 >> 30) & 3u) << 1));
+
+                    const float z = 4.0f * xsum;
+                    sum0 += (d0 - z) * sc0;
+                    sum1 += (d1 - z) * sc1;
+                }
+                sum0 = sycl::reduce_over_group(sg, sum0, sycl::plus<float>());
+                sum1 = sycl::reduce_over_group(sg, sum1, sycl::plus<float>());
+                if (lane == 0) {
+                    y[row0] = sum0 + (bias ? bias[row0] : 0.0f);
+                    y[row0 + 1] = sum1 + (bias ? bias[row0 + 1] : 0.0f);
+                }
+            });
+            return;
+        }
+
         constexpr std::size_t ROWS_PER_WG = 8;
         constexpr std::size_t LOCAL_SIZE = SG_SIZE * ROWS_PER_WG;
         const std::size_t num_wg = ceil_div(out_features, ROWS_PER_WG);
@@ -1723,7 +2081,8 @@ void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
                                       std::size_t num_rows, std::size_t layer,
                                       std::size_t n_layers, std::size_t page_tokens,
                                       std::size_t n_heads, std::size_t n_kv_heads,
-                                      std::size_t head_dim, float rope_theta) {
+                                      std::size_t head_dim, float rope_theta,
+                                      std::uint16_t* q_out_f16) {
     const std::size_t half = head_dim / 2;
     const std::size_t max_h = std::max(n_heads, n_kv_heads);
     const std::size_t total = num_rows * max_h * half;
@@ -1731,6 +2090,7 @@ void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
 
     auto& q = get_sycl_queue();
     auto* pool_h = reinterpret_cast<sycl::half*>(kv_pool_f16);
+    auto* q_h = reinterpret_cast<sycl::half*>(q_out_f16);
     const std::size_t embd_dim = n_heads * head_dim;
     const std::size_t kv_dim = n_kv_heads * head_dim;
     const std::size_t qkv_dim = embd_dim + 2 * kv_dim;
@@ -1755,11 +2115,17 @@ void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
 
         if (h < n_heads) {
             const float* qr = qkv_row + h * head_dim;
-            float* qo = q_out + row * embd_dim + h * head_dim;
+            const std::size_t q_off = row * embd_dim + h * head_dim;
             const float q0 = qr[i];
             const float q1 = qr[i + half];
-            qo[i] = q0 * cos_t - q1 * sin_t;
-            qo[i + half] = q0 * sin_t + q1 * cos_t;
+            const float ro0 = q0 * cos_t - q1 * sin_t;
+            const float ro1 = q0 * sin_t + q1 * cos_t;
+            q_out[q_off + i] = ro0;
+            q_out[q_off + i + half] = ro1;
+            if (q_h) {
+                q_h[q_off + i] = static_cast<sycl::half>(ro0);
+                q_h[q_off + i + half] = static_cast<sycl::half>(ro1);
+            }
         }
         if (h < n_kv_heads) {
             const float* kr = qkv_row + embd_dim + h * head_dim;
@@ -1784,6 +2150,312 @@ namespace {
 template <typename OutT>
 inline OutT cast_attn_out(float v) {
     return static_cast<OutT>(v);
+}
+
+// Tier 0: Hardware Xe2-HPG FlashAttention-2 XMX Prefill Kernel for HEAD_DIM in {64, 128}
+// 8 subgroups per WG covering BQ=64 consecutive query rows of the SAME head h (shared L1/L2 K/V!).
+// Each subgroup runs Q[8,D] x K[16,D]^T -> online softmax in registers -> P[8,16] x V[16,D] on XMX DPAS.
+template <int HEAD_DIM, typename OutT>
+void launch_paged_attention_xmx_prefill(sycl::queue& q,
+                                        const float* q_f32,
+                                        const sycl::half* q_f16,
+                                        const sycl::half* pool_h,
+                                        const std::int32_t* row_seq_ids,
+                                        const std::int32_t* row_positions,
+                                        const std::int32_t* block_tables,
+                                        OutT* out_ptr,
+                                        std::size_t num_rows,
+                                        std::size_t max_pages_per_seq,
+                                        std::size_t layer,
+                                        std::size_t n_layers,
+                                        std::size_t page_tokens,
+                                        std::size_t n_heads,
+                                        std::size_t n_kv_heads) {
+    constexpr std::size_t SG_SIZE = 16;
+    constexpr std::size_t SG_PER_WG = 8;
+    constexpr std::size_t Q_PER_SG = 8;
+    constexpr std::size_t BQ = SG_PER_WG * Q_PER_SG; // 64
+    constexpr std::size_t LOCAL_SIZE = SG_SIZE * SG_PER_WG; // 128
+    constexpr int ND = HEAD_DIM / 16; // 4 for D=64, 8 for D=128
+    constexpr int NVECS = HEAD_DIM / (SG_SIZE * 4); // 1 for D=64, 2 for D=128
+
+    const float scale_log2 = (1.0f / std::sqrt(static_cast<float>(HEAD_DIM))) * LOG2E_F;
+    const std::size_t q_stride = n_heads * HEAD_DIM;
+    const std::size_t kv_dim = n_kv_heads * HEAD_DIM;
+    const std::size_t kv_half_stride = page_tokens * kv_dim;
+    const std::size_t layer_stride = 2 * kv_half_stride;
+    const std::size_t page_stride = n_layers * layer_stride;
+    const std::size_t gqa_group = n_heads / n_kv_heads;
+    const std::size_t num_q_blocks = ceil_div(num_rows, BQ);
+
+    sycl::nd_range<2> range(
+        sycl::range<2>(num_q_blocks, n_heads * LOCAL_SIZE),
+        sycl::range<2>(1, LOCAL_SIZE));
+
+    struct FlashAttn2XMXKernel {
+        const float* q_f32;
+        const sycl::half* q_f16;
+        const sycl::half* pool_h;
+        const std::int32_t* row_seq_ids;
+        const std::int32_t* row_positions;
+        const std::int32_t* block_tables;
+        OutT* out_ptr;
+        std::size_t num_rows;
+        std::size_t max_pages_per_seq;
+        std::size_t layer;
+        std::size_t page_tokens;
+        std::size_t n_heads;
+        std::size_t q_stride;
+        std::size_t kv_dim;
+        std::size_t kv_half_stride;
+        std::size_t layer_stride;
+        std::size_t page_stride;
+        std::size_t gqa_group;
+        float scale_log2;
+
+        auto get(syclexp::properties_tag) const {
+            return syclexp::properties{sycl::ext::intel::experimental::grf_size<256>};
+        }
+
+        [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<2> item) const {
+            auto sg = item.get_sub_group();
+            const std::size_t sg_id = sg.get_group_id()[0];
+            const std::size_t lane = sg.get_local_id()[0];
+            const std::size_t head = item.get_group(1);
+            const std::size_t kv_h = head / gqa_group;
+            const std::size_t r0 = item.get_group(0) * BQ + sg_id * Q_PER_SG;
+            if (r0 >= num_rows) return;
+
+            const std::size_t head_layer_off = layer * layer_stride + kv_h * HEAD_DIM;
+
+            // Verify all 8 rows belong to the same sequence with contiguous causal positions
+            bool fast_8 = (r0 + Q_PER_SG <= num_rows);
+            const std::int32_t seq0 = row_seq_ids[r0];
+            const std::int32_t pos0 = row_positions[r0];
+            if (fast_8) {
+                #pragma unroll
+                for (std::size_t rr = 1; rr < Q_PER_SG; ++rr) {
+                    if (row_seq_ids[r0 + rr] != seq0 ||
+                        row_positions[r0 + rr] != pos0 + static_cast<std::int32_t>(rr)) {
+                        fast_8 = false;
+                    }
+                }
+            }
+
+            if (fast_8) {
+                const std::size_t seq_id = static_cast<std::size_t>(seq0);
+                const std::size_t q_pos0 = static_cast<std::size_t>(pos0);
+                const std::int32_t* bt = block_tables + seq_id * max_pages_per_seq;
+                const std::size_t num_k_tiles = (q_pos0 + Q_PER_SG + 15) / 16;
+
+                // Load Q[8, HEAD_DIM] directly from global memory into XMX A registers once
+                syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::a,
+                                     8, 16, syclex::layout::row_major> tQ[ND];
+                syclex::joint_matrix<sycl::sub_group, float, syclex::use::accumulator,
+                                     8, 16> tO[ND];
+
+                const sycl::half* q_base = q_f16 + r0 * q_stride + head * HEAD_DIM;
+                #pragma unroll
+                for (int d = 0; d < ND; ++d) {
+                    auto pQ = sycl::address_space_cast<
+                        sycl::access::address_space::global_space,
+                        sycl::access::decorated::no>(q_base + d * 16);
+                    syclex::joint_matrix_load(sg, tQ[d], pQ, q_stride);
+                    syclex::joint_matrix_fill(sg, tO[d], 0.0f);
+                }
+
+                float m[8] = {-1.0e30f, -1.0e30f, -1.0e30f, -1.0e30f,
+                              -1.0e30f, -1.0e30f, -1.0e30f, -1.0e30f};
+                float l[8] = {0.0f, 0.0f, 0.0f, 0.0f,
+                              0.0f, 0.0f, 0.0f, 0.0f};
+
+                syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::b,
+                                     16, 16, syclex::layout::col_major> tK;
+                syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::b,
+                                     16, 16, syclex::layout::row_major> tV;
+                syclex::joint_matrix<sycl::sub_group, float, syclex::use::accumulator,
+                                     8, 16> tS;
+                syclex::joint_matrix<sycl::sub_group, sycl::half, syclex::use::a,
+                                     8, 16, syclex::layout::row_major> tP;
+
+                for (std::size_t kt = 0; kt < num_k_tiles; ++kt) {
+                    const std::size_t k0 = kt * 16;
+                    const std::size_t lp = k0 / page_tokens;
+                    const std::size_t in_page = k0 % page_tokens;
+                    const std::size_t phys_page = static_cast<std::size_t>(bt[lp]);
+                    const sycl::half* k_tile = pool_h + phys_page * page_stride + head_layer_off +
+                                               in_page * kv_dim;
+                    const sycl::half* v_tile = k_tile + kv_half_stride;
+
+                    // 1) S[8,16] = Q[8,D] x K[16,D]^T on XMX DPAS
+                    syclex::joint_matrix_fill(sg, tS, 0.0f);
+                    #pragma unroll
+                    for (int d = 0; d < ND; ++d) {
+                        auto pK = sycl::address_space_cast<
+                            sycl::access::address_space::global_space,
+                            sycl::access::decorated::no>(k_tile + d * 16);
+                        syclex::joint_matrix_load(sg, tK, pK, kv_dim);
+                        syclex::joint_matrix_mad(sg, tS, tQ[d], tK, tS);
+                    }
+
+                    // 2) Online Softmax in registers (exact coordinate mapping)
+                    auto wd_s = sycl::ext::oneapi::detail::get_wi_data(sg, tS);
+                    float s_row[8];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        auto [rr, cc] = wd_s[i].get_coord();
+                        const bool valid = (k0 + cc <= q_pos0 + rr);
+                        s_row[rr] = valid ? (static_cast<float>(wd_s[i]) * scale_log2) : -1.0e30f;
+                    }
+
+                    float alphas[8];
+                    float p_row[8];
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const float m_tile = sycl::reduce_over_group(sg, s_row[r], sycl::maximum<float>());
+                        const float m_new = sycl::fmax(m[r], m_tile);
+                        const float alpha = (l[r] > 0.0f) ? sycl::native::exp2(m[r] - m_new) : 0.0f;
+                        const float p = (s_row[r] > -1.0e29f) ? sycl::native::exp2(s_row[r] - m_new) : 0.0f;
+                        const float l_tile = sycl::reduce_over_group(sg, p, sycl::plus<float>());
+                        l[r] = l[r] * alpha + l_tile;
+                        m[r] = m_new;
+                        alphas[r] = alpha;
+                        p_row[r] = p;
+                    }
+
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        auto [rr, cc] = wd_s[i].get_coord();
+                        (void)cc;
+                        wd_s[i] = p_row[rr];
+                    }
+
+                    // Rescale O[8,D] accumulators in registers
+                    #pragma unroll
+                    for (int d = 0; d < ND; ++d) {
+                        auto wd_o = sycl::ext::oneapi::detail::get_wi_data(sg, tO[d]);
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            auto [rr, cc] = wd_o[i].get_coord();
+                            (void)cc;
+                            wd_o[i] = static_cast<float>(wd_o[i]) * alphas[rr];
+                        }
+                    }
+
+                    // Convert FP32 probabilities P[8,16] -> FP16 XMX A register fragment
+                    syclex::joint_matrix_copy(sg, tS, tP);
+
+                    // 3) O[8,D] += P[8,16] x V[16,D] on XMX DPAS
+                    #pragma unroll
+                    for (int d = 0; d < ND; ++d) {
+                        auto pV = sycl::address_space_cast<
+                            sycl::access::address_space::global_space,
+                            sycl::access::decorated::no>(v_tile + d * 16);
+                        syclex::joint_matrix_load(sg, tV, pV, kv_dim);
+                        syclex::joint_matrix_mad(sg, tO[d], tP, tV, tO[d]);
+                    }
+                }
+
+                // 4) Final normalize and store OutT
+                float inv_l[8];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    inv_l[r] = (l[r] > 0.0f) ? (1.0f / l[r]) : 0.0f;
+                }
+
+                OutT* out_base = out_ptr + r0 * q_stride + head * HEAD_DIM;
+                #pragma unroll
+                for (int d = 0; d < ND; ++d) {
+                    auto wd_o = sycl::ext::oneapi::detail::get_wi_data(sg, tO[d]);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        auto [rr, cc] = wd_o[i].get_coord();
+                        out_base[rr * q_stride + d * 16 + cc] =
+                            cast_attn_out<OutT>(static_cast<float>(wd_o[i]) * inv_l[rr]);
+                    }
+                }
+                return;
+            }
+
+            // Boundary / non-contiguous row fallback (exact half4 vectorized page-outer loop)
+            const std::size_t r_end = std::min(r0 + Q_PER_SG, num_rows);
+            for (std::size_t row = r0; row < r_end; ++row) {
+                const std::size_t seq_id = static_cast<std::size_t>(row_seq_ids[row]);
+                const std::size_t q_pos = static_cast<std::size_t>(row_positions[row]);
+                const std::size_t num_pages = (q_pos / page_tokens) + 1;
+                const std::int32_t* bt = block_tables + seq_id * max_pages_per_seq;
+
+                const auto* q_v4 = reinterpret_cast<const sycl::vec<float, 4>*>(
+                    q_f32 + row * q_stride + head * HEAD_DIM);
+                sycl::vec<float, 4> q_reg[NVECS];
+                sycl::vec<float, 4> acc[NVECS];
+                #pragma unroll
+                for (int v = 0; v < NVECS; ++v) {
+                    q_reg[v] = q_v4[v * SG_SIZE + lane];
+                    acc[v] = sycl::vec<float, 4>(0.0f);
+                }
+
+                float m_i = -1.0e30f;
+                float l_i = 0.0f;
+
+                for (std::size_t lp = 0; lp < num_pages; ++lp) {
+                    const std::size_t phys_page = static_cast<std::size_t>(bt[lp]);
+                    const std::size_t p_start = lp * page_tokens;
+                    const std::size_t p_end = std::min(page_tokens, (q_pos + 1) - p_start);
+                    const std::size_t page_base = phys_page * page_stride + head_layer_off;
+
+                    for (std::size_t off = 0; off < p_end; ++off) {
+                        const sycl::half* k_ptr_t = pool_h + page_base + off * kv_dim;
+                        const sycl::half* v_ptr_t = k_ptr_t + kv_half_stride;
+                        const auto* k_v4 = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(k_ptr_t);
+                        const auto* v_v4 = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(v_ptr_t);
+
+                        float partial = 0.0f;
+                        #pragma unroll
+                        for (int v = 0; v < NVECS; ++v) {
+                            const auto kv = k_v4[v * SG_SIZE + lane];
+                            partial += q_reg[v][0] * static_cast<float>(kv[0]) +
+                                       q_reg[v][1] * static_cast<float>(kv[1]) +
+                                       q_reg[v][2] * static_cast<float>(kv[2]) +
+                                       q_reg[v][3] * static_cast<float>(kv[3]);
+                        }
+                        const float score_log2 = sycl::reduce_over_group(sg, partial, sycl::plus<float>()) * scale_log2;
+
+                        const float m_new = sycl::fmax(m_i, score_log2);
+                        const float alpha = (l_i > 0.0f) ? sycl::native::exp2(m_i - m_new) : 0.0f;
+                        const float p = sycl::native::exp2(score_log2 - m_new);
+                        l_i = l_i * alpha + p;
+                        m_i = m_new;
+
+                        #pragma unroll
+                        for (int v = 0; v < NVECS; ++v) {
+                            const auto vv = v_v4[v * SG_SIZE + lane];
+                            acc[v][0] = acc[v][0] * alpha + p * static_cast<float>(vv[0]);
+                            acc[v][1] = acc[v][1] * alpha + p * static_cast<float>(vv[1]);
+                            acc[v][2] = acc[v][2] * alpha + p * static_cast<float>(vv[2]);
+                            acc[v][3] = acc[v][3] * alpha + p * static_cast<float>(vv[3]);
+                        }
+                    }
+                }
+
+                const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+                OutT* out_vec = out_ptr + row * q_stride + head * HEAD_DIM;
+                #pragma unroll
+                for (int v = 0; v < NVECS; ++v) {
+                    const std::size_t d0 = (v * SG_SIZE + lane) * 4;
+                    out_vec[d0 + 0] = cast_attn_out<OutT>(acc[v][0] * inv_l);
+                    out_vec[d0 + 1] = cast_attn_out<OutT>(acc[v][1] * inv_l);
+                    out_vec[d0 + 2] = cast_attn_out<OutT>(acc[v][2] * inv_l);
+                    out_vec[d0 + 3] = cast_attn_out<OutT>(acc[v][3] * inv_l);
+                }
+            }
+        }
+    };
+
+    q.parallel_for(range, FlashAttn2XMXKernel{
+        q_f32, q_f16, pool_h, row_seq_ids, row_positions, block_tables, out_ptr,
+        num_rows, max_pages_per_seq, layer, page_tokens, n_heads,
+        q_stride, kv_dim, kv_half_stride, layer_stride, page_stride, gqa_group, scale_log2});
 }
 
 // Tier 1: FlashDecoding Split-K Work-Group Kernel for HEAD_DIM in {64, 128}
@@ -2228,7 +2900,8 @@ void dispatch_paged_attention(const float* q_ptr, const std::uint16_t* kv_pool_f
                               std::size_t layer, std::size_t n_layers,
                               std::size_t page_tokens,
                               std::size_t n_heads, std::size_t n_kv_heads,
-                              std::size_t head_dim) {
+                              std::size_t head_dim,
+                              const std::uint16_t* q_f16 = nullptr) {
     if (num_rows == 0 || n_heads == 0 || n_kv_heads == 0 || head_dim == 0) return;
     if (head_dim > 256) {
         throw std::runtime_error("kernel_paged_attention: head_dim > 256 not yet supported");
@@ -2237,9 +2910,16 @@ void dispatch_paged_attention(const float* q_ptr, const std::uint16_t* kv_pool_f
     auto& q = get_sycl_queue();
     const auto* pool_h = reinterpret_cast<const sycl::half*>(kv_pool_f16);
     const std::size_t total_pairs = num_rows * n_heads;
+    const bool xmx_ok = (q_f16 != nullptr && num_rows >= 32 &&
+                         page_tokens >= 16 && (page_tokens % 16 == 0));
 
     if (head_dim == 64) {
-        if (total_pairs <= 256) {
+        if (xmx_ok) {
+            launch_paged_attention_xmx_prefill<64, OutT>(
+                q, q_ptr, reinterpret_cast<const sycl::half*>(q_f16), pool_h,
+                row_seq_ids, row_positions, block_tables, out_ptr,
+                num_rows, max_pages_per_seq, layer, n_layers, page_tokens, n_heads, n_kv_heads);
+        } else if (total_pairs <= 256) {
             launch_paged_attention_flash_decode<64, OutT>(
                 q, q_ptr, pool_h, row_seq_ids, row_positions, block_tables, out_ptr,
                 num_rows, max_pages_per_seq, layer, n_layers, page_tokens, n_heads, n_kv_heads);
@@ -2251,7 +2931,12 @@ void dispatch_paged_attention(const float* q_ptr, const std::uint16_t* kv_pool_f
         return;
     }
     if (head_dim == 128) {
-        if (total_pairs <= 256) {
+        if (xmx_ok) {
+            launch_paged_attention_xmx_prefill<128, OutT>(
+                q, q_ptr, reinterpret_cast<const sycl::half*>(q_f16), pool_h,
+                row_seq_ids, row_positions, block_tables, out_ptr,
+                num_rows, max_pages_per_seq, layer, n_layers, page_tokens, n_heads, n_kv_heads);
+        } else if (total_pairs <= 256) {
             launch_paged_attention_flash_decode<128, OutT>(
                 q, q_ptr, pool_h, row_seq_ids, row_positions, block_tables, out_ptr,
                 num_rows, max_pages_per_seq, layer, n_layers, page_tokens, n_heads, n_kv_heads);
@@ -2294,11 +2979,12 @@ void kernel_paged_attention_f16_out(const float* q_ptr, const std::uint16_t* kv_
                                     std::size_t layer, std::size_t n_layers,
                                     std::size_t page_tokens,
                                     std::size_t n_heads, std::size_t n_kv_heads,
-                                    std::size_t head_dim) {
+                                    std::size_t head_dim,
+                                    const std::uint16_t* q_f16) {
     dispatch_paged_attention<sycl::half>(
         q_ptr, kv_pool_f16, row_seq_ids, row_positions, block_tables,
         reinterpret_cast<sycl::half*>(out_f16),
-        num_rows, max_pages_per_seq, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim);
+        num_rows, max_pages_per_seq, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim, q_f16);
 }
 
 } // namespace battlemage

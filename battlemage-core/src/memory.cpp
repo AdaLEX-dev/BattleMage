@@ -147,6 +147,17 @@ KVCache::KVCache(std::size_t total_bytes, std::size_t page_bytes)
     if (num_pages == 0) throw std::runtime_error("KVCache: total_bytes < page_bytes");
 
     pool_ = Buffer(num_pages * page_bytes_);
+    if (pool_.data() && pool_.size() > 0) {
+#ifdef BATTLEMAGE_USE_SYCL
+        if (pool_.is_device() && has_sycl_gpu()) {
+            get_sycl_queue().memset(pool_.data(), 0, pool_.size()).wait();
+        } else {
+            std::memset(pool_.data(), 0, pool_.size());
+        }
+#else
+        std::memset(pool_.data(), 0, pool_.size());
+#endif
+    }
     auto* base = static_cast<std::uint8_t*>(pool_.data());
 
     pages_.reserve(num_pages);

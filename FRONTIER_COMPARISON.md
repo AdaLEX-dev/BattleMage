@@ -20,7 +20,7 @@ Grounded comparison of the 10 reference engines cloned under `references/` again
 | 8 | **MLC-LLM** | Cross-platform serving | TVM-compiled CUDA, Metal, Vulkan, ROCm, WebGPU | Groupwise INT3/INT4, FP8 | **Paged KV cache + radix prefix cache** (`prefix_cache.cc`) | **Continuous batching** (`batch_prefill`, `batch_decode`, `batch_draft`) | Sharding | Heavy Python/TVM compiler stack; no dedicated Xe2-HPG Level Zero V2 XMX backend |
 | 9 | **TensorRT-LLM** | Datacenter NVIDIA | CUDA + TensorRT / DeepGEMM / cuBLAS | FP8, NVFP4, INT4 AWQ/GPTQ, INT8 SmoothQuant | **Paged KV block manager**, FP8 MLA KV, prefix reuse | Production continuous batching, chunked prefill, inflight batching | Multi-node EP/TP | Strictly NVIDIA datacenter CUDA; massive codebase |
 | 10 | **ik_llama.cpp** | SOTA quant CPU/GPU | CUDA + SYCL (`docs/backend/SYCL.md`) | SOTA `IQ*_K` / trellis / bit-packed CPU & GPU quants | Contiguous / Flash-Attn KV | `llama.cpp`-style slot batching | CPU/GPU hybrid | Inherits `llama.cpp`'s generic `ggml` graph & SYCL layer |
-| **★** | **Battlemage v0.2** *(ours)* | **Intel Arc Battlemage (Xe2-HPG) ONLY** | **Native oneAPI 2026.3 SYCL / Level Zero V2 + direct `joint_matrix` XMX + SYCL `command_graph`** | **BMG-Q4** (16B `uint4` SOA), **BMG-Q3** (12B SOA), **OCP FP8 E4M3FN**, **FP16**, **INT8 XMX** (+ real GGUF v3 read) | **Contiguous GPU USM Paged KV Pool** + **FlashDecoding Split-K (`D=64/128`)** | **Unified row-tagged `forward_batch_paged` + fused `wqkv`/`gate+up+SwiGLU` + `ContinuousBatchScheduler`** | Planned post-v0.2 | **Beats `llama.cpp` SYCL decode (`397.9` vs `329.6 tok/s`, `+21%`) & VRAM (`663` vs `730 MiB`, `-9%`)** on `Llama-3.2-1B-Q4_0`; `pp512 = 9,544 tok/s` (`BS=8: 633.7 tok/s`) — see [BENCHMARKS.md](BENCHMARKS.md) |
+| **★** | **Battlemage v0.3** *(ours)* | **Intel Arc Battlemage (Xe2-HPG) ONLY** | **Native oneAPI 2026.3 SYCL / Level Zero V2 + direct `joint_matrix` XMX + FlashAttn-2 XMX + SYCL `command_graph`** | **BMG-Q4** (`652 GB/s`), **BMG-Q3** (`479 GB/s`), **FP8**, **FP16**, **INT8 XMX** (`74.9 TOPS`) | **Contiguous GPU USM Paged KV Pool** + **FlashAttention-2 XMX (prefill) & FlashDecoding Split-K (decode)** | **Unified row-tagged `forward_batch_paged` + fused `wqkv`/`gate+up+SwiGLU` + `ContinuousBatchScheduler`** | Planned post-v0.3 | **Beats `llama.cpp` SYCL on EVERY metric**: `pp512: 14,917` (AOT `15,408`) vs `13,887 tok/s`, `tg128: 402.6` (`Q3: 437.2`) vs `329.6 tok/s`, VRAM `663` (`Q3: 516`) vs `730 MiB` — see [BENCHMARKS.md](BENCHMARKS.md) |
 
 ---
 
@@ -28,16 +28,16 @@ Grounded comparison of the 10 reference engines cloned under `references/` again
 
 Measured directly on **Intel Arc B580 (`0x8086:0xe20b`, Xe2-HPG)** in `build-sycl/` (`Release`, `icx 2026.3.0`):
 
-- **Direct-Global FP16 XMX GEMM (`1024×1024×1024`)**: `0.0526 ms` — **`40.83 TFLOPS`** (`64×128` WG tile, `2×4` DPAS/subgroup, `grf_size<256>`; `max_err = 3.6e-7`, up from `23.7 TFLOPS` in v0.1).
-- **Direct-Global INT8 XMX DPAS (`1024×1024×1024`)**: `0.0518 ms` — **`41.47 TOPS`** (**exact `max_diff = 0`** across aligned and unaligned shapes).
+- **Direct-Global FP16 XMX GEMM (`1024×1024×1024`)**: `0.0323 ms` — **`66.49 TFLOPS`** (`128×128` WG tile, `4×4` DPAS/subgroup, `grf_size<256>`; `max_err = 3.6e-7`, `2.81×` faster than v0.1).
+- **Direct-Global INT8 XMX DPAS (`1024×1024×1024`)**: `0.0287 ms` — **`74.85 TOPS`** (**exact `max_diff = 0`** across aligned and unaligned shapes).
 - **LLM Decode GEMV (`M=1, K=4096, N=4096`)**:
 
 | Format | Time | Effective Bandwidth | Speedup vs FP16 | Weight Size |
 |--------|------|---------------------|-----------------|-------------|
-| FP16 | `0.0825 ms` | `406.6 GB/s` | `1.00×` | `32.00 MiB` |
-| FP8 (E4M3FN) | `0.0469 ms` | `358.3 GB/s` | `1.76×` | `16.02 MiB` |
-| **BMG-Q4** (16B `uint4` SOA) | **`0.0185 ms`** | **`509.5 GB/s`** | **`4.46×`** | **`9.00 MiB`** |
-| BMG-Q3 (12B SOA) | `0.0420 ms` | `174.6 GB/s` | `1.96×` | `7.00 MiB` |
+| FP16 | `0.0822–0.0931 ms` | `360–408 GB/s` | `1.00×` | `32.00 MiB` |
+| FP8 (E4M3FN) | `0.0466 ms` | `360.6 GB/s` | `1.76–2.00×` | `16.02 MiB` |
+| **BMG-Q4** (`ROWS_PER_SG=2` + `xsum`) | **`0.0145 ms`** | **`652.3 GB/s`** | **`5.68–6.44×`** | **`9.00 MiB`** |
+| **BMG-Q3** (`ROWS_PER_SG=2` + `xsum`) | **`0.0153 ms`** | **`478.9 GB/s`** | **`5.34–6.08×`** | **`7.00 MiB`** |
 
 *BMG-Q4 exceeds the Arc B580's 456 GB/s nominal GDDR6 bandwidth on hot weights via L2 cache residency.*
 

@@ -267,6 +267,7 @@ struct Runtime::GPUWorkspace {
     Buffer normed_f16;
     Buffer qkv;
     Buffer q;
+    Buffer q_f16;
     Buffer attn_out_f16;
     Buffer attn_proj;
     Buffer ffn_gu;
@@ -323,6 +324,7 @@ struct Runtime::GPUWorkspace {
             normed_f16 = Buffer(rows * embd_dim * sizeof(std::uint16_t));
             qkv = Buffer(rows * qkv_dim * sizeof(float));
             q = Buffer(rows * embd_dim * sizeof(float));
+            q_f16 = Buffer(rows * embd_dim * sizeof(std::uint16_t));
             attn_out_f16 = Buffer(rows * embd_dim * sizeof(std::uint16_t));
             attn_proj = Buffer(rows * embd_dim * sizeof(float));
             ffn_gu = Buffer(rows * 2 * max_ffn_dim * sizeof(float));
@@ -1037,6 +1039,7 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
         auto* normed_f16_p = static_cast<std::uint16_t*>(ws.normed_f16.data());
         auto* qkv_p = static_cast<float*>(ws.qkv.data());
         auto* q_p = static_cast<float*>(ws.q.data());
+        auto* q_f16_p = static_cast<std::uint16_t*>(ws.q_f16.data());
         auto* attn_out_f16_p = static_cast<std::uint16_t*>(ws.attn_out_f16.data());
         auto* attn_proj_p = static_cast<float*>(ws.attn_proj.data());
         auto* ffn_gu_p = static_cast<float*>(ws.ffn_gu.data());
@@ -1071,15 +1074,17 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
                 // 1 fused QKV matmul instead of 3
                 dispatch_linear_gpu(normed_f16_p, lw.wqkv, qkv_p, num_rows);
 
-                // 1 fused RoPE + direct FP16 KV cache write
+                // 1 fused RoPE + direct FP16 KV cache write (also emits q_f16 for XMX prefill)
                 kernel_rope_qkv_and_kv_write_f16(
                     qkv_p, q_p, kv_pool_p, pos_p, spage_p, soff_p,
-                    num_rows, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim, gw.rope_theta);
+                    num_rows, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim,
+                    gw.rope_theta, is_decode_step ? nullptr : q_f16_p);
 
-                // FlashDecoding Split-K / Vectorized PagedAttention writing directly to FP16
+                // FlashAttention-2 XMX (prefill) / FlashDecoding Split-K (decode), direct FP16 output
                 kernel_paged_attention_f16_out(
                     q_p, kv_pool_p, rseq_p, pos_p, bt_p, attn_out_f16_p,
-                    num_rows, bt_stride, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim);
+                    num_rows, bt_stride, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim,
+                    is_decode_step ? nullptr : q_f16_p);
 
                 dispatch_linear_gpu(attn_out_f16_p, lw.wo, attn_proj_p, num_rows);
 

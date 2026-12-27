@@ -144,7 +144,7 @@ void kernel_kv_cache_write_f16(const float* k_in, const float* v_in,
                                std::size_t n_layers, std::size_t page_tokens,
                                std::size_t n_kv_heads, std::size_t head_dim);
 
-// Fused RoPE on packed QKV + direct FP16 KV cache write (writes contiguous q_out)
+// Fused RoPE on packed QKV + direct FP16 KV cache write (writes contiguous q_out and optional q_out_f16)
 void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
                                       std::uint16_t* kv_pool_f16,
                                       const std::int32_t* positions,
@@ -153,7 +153,8 @@ void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
                                       std::size_t num_rows, std::size_t layer,
                                       std::size_t n_layers, std::size_t page_tokens,
                                       std::size_t n_heads, std::size_t n_kv_heads,
-                                      std::size_t head_dim, float rope_theta = 10000.0f);
+                                      std::size_t head_dim, float rope_theta = 10000.0f,
+                                      std::uint16_t* q_out_f16 = nullptr);
 
 // Unified Causal GQA PagedAttention (solo decode, multi-token prefill, mixed continuous batches)
 void kernel_paged_attention_f32(const float* q, const std::uint16_t* kv_pool_f16,
@@ -167,7 +168,9 @@ void kernel_paged_attention_f32(const float* q, const std::uint16_t* kv_pool_f16
                                 std::size_t n_heads, std::size_t n_kv_heads,
                                 std::size_t head_dim);
 
-// Same unified PagedAttention, writing directly to FP16 output (eliminates f32_to_f16 cast launch)
+// Same unified PagedAttention, writing directly to FP16 output (eliminates f32_to_f16 cast launch).
+// When q_f16 is provided on prefill (num_rows >= 32, head_dim in {64,128}, page_tokens % 16 == 0),
+// dispatches hardware Xe2-HPG FlashAttention-2 XMX joint_matrix kernel.
 void kernel_paged_attention_f16_out(const float* q, const std::uint16_t* kv_pool_f16,
                                     const std::int32_t* row_seq_ids,
                                     const std::int32_t* row_positions,
@@ -177,6 +180,7 @@ void kernel_paged_attention_f16_out(const float* q, const std::uint16_t* kv_pool
                                     std::size_t layer, std::size_t n_layers,
                                     std::size_t page_tokens,
                                     std::size_t n_heads, std::size_t n_kv_heads,
-                                    std::size_t head_dim);
+                                    std::size_t head_dim,
+                                    const std::uint16_t* q_f16 = nullptr);
 
 } // namespace battlemage
