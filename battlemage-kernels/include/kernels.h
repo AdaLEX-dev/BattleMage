@@ -319,4 +319,18 @@ void kernel_gdn_prep_f32(const float* qkvz, const float* ba, const float* conv_w
                          int qkv_dim, int z_dim, int conv_channels, int n_k, int n_v,
                          int S, int d_conv, float eps);
 
+// BMG-Q4 MoE expert FFN on device (fast packed INT4 group-32 layout):
+// `desc` has 16 u32 per selected expert:
+//   [0..1] gate_packed byte off (u64 lo,hi), [2..3] gate_scales byte off,
+//   [4..5] up_packed off, [6..7] up_scales off,
+//   [8..9] down_packed off, [10..11] down_scales off,
+//   [12] expert idx, [13] weight (f32 bits), [14..15] pad.
+// Gate/up: [ffn rows x embd cols] BMG-Q4; down: [embd rows x ffn cols] BMG-Q4.
+// x_f16[embd] fp16 activation; y_f32[embd] fp32 output (weighted sum of expert FFNs).
+void kernel_moe_bmg_q4_f16(const std::uint16_t* x_f16,
+                           const std::uint8_t* slot_base,
+                           const std::uint32_t* desc,
+                           float* y_f32,
+                           std::size_t n_exp, std::size_t embd, std::size_t ffn);
+
 } // namespace battlemage

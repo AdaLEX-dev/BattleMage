@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -232,14 +233,13 @@ struct Qwen4GpuBackend::Impl {
     std::unordered_map<std::string, ResidentW> resident;
     std::size_t resident_total = 0;
 
-    // ---- Per-layer raw-quant VRAM expert slot pools ----
+    // ---- Per-layer BMG-Q4 VRAM expert slot pools ----
+    // Each slot holds one expert: gate[B, ffn, embd], up[B, ffn, embd], down[B, embd, ffn],
+    // each stored as BMG-Q4 (packed uint32 + fp16 scales, group-32).
     struct LayerSlots {
-        GGMLType g_type = GGMLType::F32;
-        GGMLType u_type = GGMLType::F32;
-        GGMLType d_type = GGMLType::F32;
-        std::size_t g_rows = 0, g_cols = 0, g_row_bytes = 0, g_bytes = 0, g_off = 0;
-        std::size_t u_rows = 0, u_cols = 0, u_row_bytes = 0, u_bytes = 0, u_off = 0;
-        std::size_t d_rows = 0, d_cols = 0, d_row_bytes = 0, d_bytes = 0, d_off = 0;
+        std::size_t g_rows = 0, g_cols = 0, g_bytes = 0, g_packed_bytes = 0, g_scales_bytes = 0, g_off = 0;
+        std::size_t u_rows = 0, u_cols = 0, u_bytes = 0, u_packed_bytes = 0, u_scales_bytes = 0, u_off = 0;
+        std::size_t d_rows = 0, d_cols = 0, d_bytes = 0, d_packed_bytes = 0, d_scales_bytes = 0, d_off = 0;
         std::size_t slot_size = 0;
         std::uint64_t base_off = 0;
         int n_slots = 0;
@@ -247,13 +247,21 @@ struct Qwen4GpuBackend::Impl {
         std::vector<int> expert_slot; // [n_experts] slot or -1
     };
     std::vector<LayerSlots> layer_slots;
-    std::unique_ptr<Buffer> raw_arena;
+    std::unique_ptr<Buffer> raw_arena;   // now BMG-Q4 expert arena
     std::size_t raw_arena_size = 0;
     std::size_t raw_arena_used = 0;
     std::size_t raw_resident_experts = 0;
     std::size_t expert_budget = 8704ull * 1024ull * 1024ull;
     int n_layers = 0;
     int n_experts = 0;
+    // Source GGUF quant types/geometry for transcoding + CPU-miss fallback (per layer).
+    struct LayerSrcTypes {
+        GGMLType g, u, d;
+        std::size_t g_rows = 0, g_cols = 0, g_row_bytes = 0;
+        std::size_t u_rows = 0, u_cols = 0, u_row_bytes = 0;
+        std::size_t d_rows = 0, d_cols = 0, d_row_bytes = 0;
+    };
+    std::vector<LayerSrcTypes> layer_src_types;
 
     // Usage statistics (persisted across sessions, LocalMaxxer compatible)
     std::vector<float> usage; // [n_layers * n_experts]
@@ -339,7 +347,7 @@ struct Qwen4GpuBackend::Impl {
             y_dev_f32 = Buffer(embd * sizeof(float));
             y_host_f32.resize(embd);
         }
-        const std::size_t desc_bytes = max_experts * 8 * sizeof(std::uint32_t);
+        const std::size_t desc_bytes = max_experts * 16 * sizeof(std::uint32_t);
         if (desc_dev.size() < desc_bytes) {
             desc_dev = Buffer(desc_bytes);
         }
@@ -399,33 +407,120 @@ struct Qwen4GpuBackend::Impl {
         return model->tensor_raw_ptr(tname, off, len);
     }
 
-    // Copy one expert's 3 raw quant slices into slot `slot` of layer `il`.
-    // All 3 copies are enqueued on the in-order SYCL queue (no wait here); the next kernel
-    // launch on that queue is ordered after them. Source must remain mapped/valid (mmap or
-    // caller-managed hold).
+    // Parallel variant: transcodes the 3 matrices of one expert concurrently (used by promoter thread).
+    bool transcode_expert_host_parallel(int il, int ex, std::uint8_t* dst_host) {
+        const LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
+        const LayerSrcTypes& st = layer_src_types[static_cast<std::size_t>(il)];
+        auto raw_geom = [](GGMLType ty, std::size_t rows, std::size_t cols,
+                           std::size_t& bytes) -> bool {
+            const std::size_t bs = GGUFReader::ggml_type_block_size(ty);
+            const std::size_t bb = GGUFReader::ggml_type_block_bytes(ty);
+            if (bs == 0 || (cols % bs) != 0) return false;
+            bytes = rows * (cols / bs) * bb;
+            return true;
+        };
+        std::size_t raw_sz[3];
+        raw_geom(st.g, L.g_rows, L.g_cols, raw_sz[0]);
+        raw_geom(st.u, L.u_rows, L.u_cols, raw_sz[1]);
+        raw_geom(st.d, L.d_rows, L.d_cols, raw_sz[2]);
+        const GGMLType types[3] = {st.g, st.u, st.d};
+        const std::size_t rows[3] = {L.g_rows, L.u_rows, L.d_rows};
+        const std::size_t cols[3] = {L.g_cols, L.u_cols, L.d_cols};
+        const std::uint64_t dst_off[3] = {L.g_off, L.u_off, L.d_off};
+        const std::uint64_t dst_pb[3] = {L.g_packed_bytes, L.u_packed_bytes, L.d_packed_bytes};
+        const std::string tnames[3] = {
+            expert_tensor_name(il, 0), expert_tensor_name(il, 1), expert_tensor_name(il, 2)
+        };
+        const std::uint8_t* rawp[3];
+        for (int k = 0; k < 3; ++k) {
+            rawp[k] = model->tensor_raw_ptr(tnames[k], static_cast<std::uint64_t>(ex) * raw_sz[k], raw_sz[k]);
+            if (!rawp[k]) return false;
+        }
+        std::memset(dst_host, 0, L.slot_size);
+        std::atomic<int> failed{0};
+        if (promo_pool) {
+            promo_pool->parallel_for(3, [&](std::size_t k) {
+                transcode_gguf_to_bmg_q4(
+                    types[k], rawp[k], rows[k], cols[k],
+                    reinterpret_cast<std::uint32_t*>(dst_host + dst_off[k]),
+                    reinterpret_cast<std::uint16_t*>(dst_host + dst_off[k] + dst_pb[k]));
+            });
+        } else {
+            for (int k = 0; k < 3; ++k) {
+                transcode_gguf_to_bmg_q4(
+                    types[k], rawp[k], rows[k], cols[k],
+                    reinterpret_cast<std::uint32_t*>(dst_host + dst_off[k]),
+                    reinterpret_cast<std::uint16_t*>(dst_host + dst_off[k] + dst_pb[k]));
+            }
+        }
+        (void)failed;
+        return true;
+    }
+
+    // Transcode one expert's 3 GGUF quant slices to BMG-Q4 into `dst_host` (L.slot_size bytes).
+    // Thread-safe (reads only immutable model metadata + ram_cache under external serialization;
+    // callers pre-load raw slices or pass cache_ram=false for mmap reads).
+    bool transcode_expert_host(int il, int ex, std::uint8_t* dst_host, bool cache_ram) {
+        const LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
+        const LayerSrcTypes& st = layer_src_types[static_cast<std::size_t>(il)];
+        auto raw_geom = [](GGMLType ty, std::size_t rows, std::size_t cols,
+                           std::size_t& row_bytes, std::size_t& bytes) -> bool {
+            const std::size_t bs = GGUFReader::ggml_type_block_size(ty);
+            const std::size_t bb = GGUFReader::ggml_type_block_bytes(ty);
+            if (bs == 0 || (cols % bs) != 0) return false;
+            row_bytes = (cols / bs) * bb;
+            bytes = rows * row_bytes;
+            return true;
+        };
+        std::size_t raw_rb[3], raw_sz[3];
+        raw_geom(st.g, L.g_rows, L.g_cols, raw_rb[0], raw_sz[0]);
+        raw_geom(st.u, L.u_rows, L.u_cols, raw_rb[1], raw_sz[1]);
+        raw_geom(st.d, L.d_rows, L.d_cols, raw_rb[2], raw_sz[2]);
+        struct Part {
+            int kind;
+            GGMLType src_type;
+            std::size_t rows, cols, raw_bytes;
+            std::uint64_t dst_off, dst_packed_bytes;
+        };
+        const Part parts[3] = {
+            {0, st.g, L.g_rows, L.g_cols, raw_sz[0], L.g_off, L.g_packed_bytes},
+            {1, st.u, L.u_rows, L.u_cols, raw_sz[1], L.u_off, L.u_packed_bytes},
+            {2, st.d, L.d_rows, L.d_cols, raw_sz[2], L.d_off, L.d_packed_bytes},
+        };
+        const std::string tnames[3] = {
+            expert_tensor_name(il, 0), expert_tensor_name(il, 1), expert_tensor_name(il, 2)
+        };
+        const std::uint8_t* rawp[3] = {nullptr, nullptr, nullptr};
+        std::shared_ptr<std::uint8_t[]> holds[3];
+        for (int k = 0; k < 3; ++k) {
+            const std::uint64_t src_off = static_cast<std::uint64_t>(ex) * raw_sz[k];
+            if (cache_ram) {
+                rawp[k] = get_ram_slice(tnames[k], il, ex, k, src_off, raw_sz[k], &holds[k], true);
+            } else {
+                rawp[k] = model->tensor_raw_ptr(tnames[k], src_off, raw_sz[k]);
+                if (!rawp[k]) rawp[k] = get_ram_slice(tnames[k], il, ex, k, src_off, raw_sz[k], &holds[k], true);
+            }
+            if (!rawp[k]) return false;
+        }
+        std::memset(dst_host, 0, L.slot_size);
+        for (int k = 0; k < 3; ++k) {
+            transcode_gguf_to_bmg_q4(
+                parts[k].src_type, rawp[k], parts[k].rows, parts[k].cols,
+                reinterpret_cast<std::uint32_t*>(dst_host + parts[k].dst_off),
+                reinterpret_cast<std::uint16_t*>(dst_host + parts[k].dst_off + parts[k].dst_packed_bytes));
+        }
+        return true;
+    }
+
+    // Transcode one expert's 3 GGUF quant slices to BMG-Q4 and copy into slot `slot` of layer `il`.
     bool copy_expert_to_slot(int il, int ex, int slot, bool cache_ram) {
         LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
         const std::uint64_t slot_base = L.base_off + static_cast<std::uint64_t>(slot) * L.slot_size;
         auto& q = get_sycl_queue();
         std::uint8_t* arena = static_cast<std::uint8_t*>(raw_arena->data());
-        struct Part { int kind; const char* tname; std::size_t rows, row_bytes, bytes, off_in_slot; };
-        const std::string ng = expert_tensor_name(il, 0);
-        const std::string nu = expert_tensor_name(il, 1);
-        const std::string nd = expert_tensor_name(il, 2);
-        const Part parts[3] = {
-            {0, ng.c_str(), L.g_rows, L.g_row_bytes, L.g_bytes, L.g_off},
-            {1, nu.c_str(), L.u_rows, L.u_row_bytes, L.u_bytes, L.u_off},
-            {2, nd.c_str(), L.d_rows, L.d_row_bytes, L.d_bytes, L.d_off},
-        };
-        for (const Part& p : parts) {
-            const std::uint64_t src_off =
-                static_cast<std::uint64_t>(ex) * static_cast<std::uint64_t>(p.rows) *
-                static_cast<std::uint64_t>(p.row_bytes);
-            std::shared_ptr<std::uint8_t[]> hold;
-            const std::uint8_t* src = get_ram_slice(p.tname, il, ex, p.kind, src_off, p.bytes, &hold, cache_ram);
-            if (!src) return false;
-            q.memcpy(arena + slot_base + p.off_in_slot, src, p.bytes);
-        }
+        std::vector<std::uint8_t> host(L.slot_size);
+        if (!transcode_expert_host(il, ex, host.data(), cache_ram)) return false;
+        q.memcpy(arena + slot_base, host.data(), L.slot_size).wait();
         return true;
     }
 
@@ -433,6 +528,126 @@ struct Qwen4GpuBackend::Impl {
         if (il < 0 || il >= n_layers || ex < 0 || ex >= n_experts) return false;
         const LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
         return L.expert_slot[static_cast<std::size_t>(ex)] >= 0;
+    }
+
+    // Background promoter: transcodes missing experts to BMG-Q4 and uploads them to free slots
+    // without blocking the token loop. Main thread only pushes request keys; GPU upload happens
+    // on the main thread (slot allocation + memcpy) after the background transcode completes.
+    struct PromoReq {
+        int il;
+        int ex;
+        float count;
+        std::vector<std::uint8_t> packed;
+        bool ready = false;
+        bool failed = false;
+    };
+    std::mutex promo_mu;
+    std::condition_variable promo_cv;
+    std::deque<PromoReq*> promo_queue;
+    std::vector<std::unique_ptr<PromoReq>> promo_storage;
+    std::thread promo_thread;
+    std::atomic<bool> promo_stop{false};
+    std::atomic<int> promo_pending{0};
+    std::unique_ptr<ExpertPool> promo_pool;
+    std::vector<std::uint8_t> promo_inflight; // main-thread only
+
+    void start_promoter() {
+        promo_stop.store(false);
+        promo_thread = std::thread([this] { promoter_loop(); });
+    }
+    void stop_promoter() {
+        promo_stop.store(true);
+        promo_cv.notify_all();
+        if (promo_thread.joinable()) promo_thread.join();
+    }
+    void promoter_loop() {
+        promo_pool = std::make_unique<ExpertPool>(2);
+        for (;;) {
+            PromoReq* req = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(promo_mu);
+                promo_cv.wait(lk, [&] { return promo_stop.load() || !promo_queue.empty(); });
+                if (promo_stop.load() && promo_queue.empty()) break;
+                req = promo_queue.front();
+                promo_queue.pop_front();
+            }
+            PromoReq r;
+            r.il = req->il;
+            r.ex = req->ex;
+            {
+                const LayerSlots& L = layer_slots[static_cast<std::size_t>(r.il)];
+                r.packed.resize(L.slot_size);
+            }
+            r.failed = !transcode_expert_host(r.il, r.ex, r.packed.data(), false);
+            r.ready = !r.failed;
+            {
+                std::lock_guard<std::mutex> lk(promo_mu);
+                *req = std::move(r);
+            }
+            --promo_pending;
+        }
+        promo_pool.reset();
+    }
+    // Called on main thread: promote any finished background transcodes into VRAM slots.
+    void poll_promotions() {
+        std::lock_guard<std::mutex> lk(promo_mu);
+        for (auto& up : promo_storage) {
+            PromoReq& r = *up;
+            if (!r.ready) continue;
+            r.ready = false;
+            if (r.failed) continue;
+            LayerSlots& L = layer_slots[static_cast<std::size_t>(r.il)];
+            if (L.expert_slot[static_cast<std::size_t>(r.ex)] >= 0) continue;
+            int slot = -1;
+            for (int s = 0; s < L.n_slots; ++s) {
+                if (L.owner[static_cast<std::size_t>(s)] < 0) { slot = s; break; }
+            }
+            if (slot < 0) {
+                // Replace lowest-usage resident if the new expert is clearly hotter.
+                int min_s = -1;
+                float min_c = 1e30f;
+                for (int s = 0; s < L.n_slots; ++s) {
+                    const int e_old = L.owner[static_cast<std::size_t>(s)];
+                    const float c = usage[static_cast<std::size_t>(r.il) * static_cast<std::size_t>(n_experts) +
+                                          static_cast<std::size_t>(e_old)];
+                    if (c < min_c) { min_c = c; min_s = s; }
+                }
+                if (min_s < 0) continue;
+                const int old_e = L.owner[static_cast<std::size_t>(min_s)];
+                if (old_e >= 0) L.expert_slot[static_cast<std::size_t>(old_e)] = -1;
+                L.owner[static_cast<std::size_t>(min_s)] = -1;
+                ++swaps;
+                slot = min_s;
+            }
+            const std::uint64_t slot_base = L.base_off + static_cast<std::uint64_t>(slot) * L.slot_size;
+            auto* arena = static_cast<std::uint8_t*>(raw_arena->data());
+            get_sycl_queue().memcpy(arena + slot_base, r.packed.data(), L.slot_size);
+            L.owner[static_cast<std::size_t>(slot)] = r.ex;
+            L.expert_slot[static_cast<std::size_t>(r.ex)] = slot;
+            ++raw_resident_experts;
+            ++promotes;
+        }
+    }
+    // Queue an expert for background transcoding (dedup per (il, ex) via promo_inflight).
+    void enqueue_promotion(int il, int ex, float count) {
+        const std::size_t idx = static_cast<std::size_t>(il) * static_cast<std::size_t>(n_experts) +
+                                static_cast<std::size_t>(ex);
+        if (promo_inflight.empty()) promo_inflight.assign(
+            static_cast<std::size_t>(n_layers) * static_cast<std::size_t>(n_experts), 0);
+        if (promo_inflight[idx] != 0) return;
+        promo_inflight[idx] = 1;
+        auto req = std::make_unique<PromoReq>();
+        req->il = il;
+        req->ex = ex;
+        req->count = count;
+        PromoReq* p = req.get();
+        promo_storage.push_back(std::move(req));
+        ++promo_pending;
+        {
+            std::lock_guard<std::mutex> lk(promo_mu);
+            promo_queue.push_back(p);
+        }
+        promo_cv.notify_one();
     }
 
     // Try to make expert resident: use free slot, or replace lowest-usage resident if clearly hotter.
@@ -478,6 +693,7 @@ struct Qwen4GpuBackend::Impl {
         if (ne == 0) return true;
         if (!pool) pool = std::make_unique<ExpertPool>(std::max(1u, std::thread::hardware_concurrency()));
         const LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
+        const LayerSrcTypes& ST = layer_src_types[static_cast<std::size_t>(il)];
         const float* urow = usage.data() + static_cast<std::size_t>(il) * static_cast<std::size_t>(n_experts);
 
         struct ExpPtr {
@@ -487,10 +703,10 @@ struct Qwen4GpuBackend::Impl {
             std::shared_ptr<std::uint8_t[]> hg, hu, hd;
         };
         std::vector<ExpPtr> raw(ne);
-        const std::uint64_t ex_src_scale_g = static_cast<std::uint64_t>(L.g_rows) * L.g_row_bytes;
-        const std::uint64_t ex_src_scale_u = static_cast<std::uint64_t>(L.u_rows) * L.u_row_bytes;
-        const std::uint64_t ex_src_scale_d = static_cast<std::uint64_t>(L.d_rows) * L.d_row_bytes;
-        const std::size_t lens_src[3] = {L.g_bytes, L.u_bytes, L.d_bytes};
+        const std::uint64_t ex_src_scale_g = static_cast<std::uint64_t>(ST.g_rows) * ST.g_row_bytes;
+        const std::uint64_t ex_src_scale_u = static_cast<std::uint64_t>(ST.u_rows) * ST.u_row_bytes;
+        const std::uint64_t ex_src_scale_d = static_cast<std::uint64_t>(ST.d_rows) * ST.d_row_bytes;
+        const std::size_t lens_src[3] = {ex_src_scale_g, ex_src_scale_u, ex_src_scale_d};
         const std::uint64_t scale_src[3] = {ex_src_scale_g, ex_src_scale_u, ex_src_scale_d};
         for (std::size_t i = 0; i < ne; ++i) {
             const int ex = experts_idx[i];
@@ -513,7 +729,7 @@ struct Qwen4GpuBackend::Impl {
         }
         (void)urow;
 
-        const bool fast = is_kquant(L.g_type) && is_kquant(L.u_type) && is_kquant(L.d_type) &&
+        const bool fast = is_kquant(ST.g) && is_kquant(ST.u) && is_kquant(ST.d) &&
                           (embd % 256) == 0 && (n_ff % 256) == 0;
         if (!fast) {
             // Generic fallback: per-expert gemv_gguf_quant
@@ -522,16 +738,16 @@ struct Qwen4GpuBackend::Impl {
                 std::vector<float> gate(static_cast<std::size_t>(n_ff));
                 std::vector<float> up(static_cast<std::size_t>(n_ff));
                 std::vector<float> act(static_cast<std::size_t>(n_ff));
-                gemv_gguf_quant(L.g_type, raw[i].g, static_cast<std::size_t>(n_ff),
+                gemv_gguf_quant(ST.g, raw[i].g, static_cast<std::size_t>(n_ff),
                                 static_cast<std::size_t>(embd), x, gate.data(), 1);
-                gemv_gguf_quant(L.u_type, raw[i].u, static_cast<std::size_t>(n_ff),
+                gemv_gguf_quant(ST.u, raw[i].u, static_cast<std::size_t>(n_ff),
                                 static_cast<std::size_t>(embd), x, up.data(), 1);
                 for (int d = 0; d < n_ff; ++d) {
                     const float g = gate[static_cast<std::size_t>(d)];
                     act[static_cast<std::size_t>(d)] =
                         (g / (1.0f + std::exp(-g))) * up[static_cast<std::size_t>(d)];
                 }
-                gemv_gguf_quant(L.d_type, raw[i].d, static_cast<std::size_t>(embd),
+                gemv_gguf_quant(ST.d, raw[i].d, static_cast<std::size_t>(embd),
                                 static_cast<std::size_t>(n_ff), act.data(), down[i].data(), 1);
             });
             for (std::size_t i = 0; i < ne; ++i) {
@@ -555,10 +771,10 @@ struct Qwen4GpuBackend::Impl {
             const int r1 = std::min(r0 + CH1, n_ff);
             float* mid_i = mid.data() + i * static_cast<std::size_t>(n_ff);
             for (int r = r0; r < r1; ++r) {
-                const std::uint8_t* rg = raw[i].g + static_cast<std::size_t>(r) * L.g_row_bytes;
-                const std::uint8_t* ru = raw[i].u + static_cast<std::size_t>(r) * L.u_row_bytes;
-                const float g = dot_gguf_q8k_row(L.g_type, rg, static_cast<std::size_t>(embd), qx);
-                const float u = dot_gguf_q8k_row(L.u_type, ru, static_cast<std::size_t>(embd), qx);
+                const std::uint8_t* rg = raw[i].g + static_cast<std::size_t>(r) * ST.g_row_bytes;
+                const std::uint8_t* ru = raw[i].u + static_cast<std::size_t>(r) * ST.u_row_bytes;
+                const float g = dot_gguf_q8k_row(ST.g, rg, static_cast<std::size_t>(embd), qx);
+                const float u = dot_gguf_q8k_row(ST.u, ru, static_cast<std::size_t>(embd), qx);
                 mid_i[r] = (g / (1.0f + std::exp(-g))) * u;
             }
         });
@@ -577,8 +793,8 @@ struct Qwen4GpuBackend::Impl {
             for (int r = r0; r < r1; ++r) {
                 float acc = 0.0f;
                 for (std::size_t i = 0; i < ne; ++i) {
-                    const std::uint8_t* rd = raw[i].d + static_cast<std::size_t>(r) * L.d_row_bytes;
-                    acc += weights[i] * dot_gguf_q8k_row(L.d_type, rd, static_cast<std::size_t>(n_ff), qm[i]);
+                    const std::uint8_t* rd = raw[i].d + static_cast<std::size_t>(r) * ST.d_row_bytes;
+                    acc += weights[i] * dot_gguf_q8k_row(ST.d, rd, static_cast<std::size_t>(n_ff), qm[i]);
                 }
                 acc_out[r] += acc;
             }
@@ -654,10 +870,15 @@ struct Qwen4GpuBackend::Impl {
     }
 
     void warm_fill_from_usage() {
+        // Synchronous parallel warm-fill at startup: sort experts by usage per layer, transcode
+        // up to each layer's slot capacity in parallel using the CPU pool, then upload per layer.
         if (!raw_arena || usage.empty()) return;
+        if (!pool) pool = std::make_unique<ExpertPool>(std::max(1u, std::thread::hardware_concurrency()));
         const auto t0 = std::chrono::high_resolution_clock::now();
         std::vector<std::pair<float, int>> cand(static_cast<std::size_t>(n_experts));
         std::size_t filled = 0;
+        std::uint8_t* arena = static_cast<std::uint8_t*>(raw_arena->data());
+        auto& q = get_sycl_queue();
         for (int il = 0; il < n_layers; ++il) {
             LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
             if (L.n_slots <= 0) continue;
@@ -667,24 +888,53 @@ struct Qwen4GpuBackend::Impl {
                 if (a.first != b.first) return a.first > b.first;
                 return a.second < b.second;
             });
-            int slot = 0;
+            std::vector<int> picks;
+            picks.reserve(static_cast<std::size_t>(L.n_slots));
             for (const auto& pr : cand) {
-                if (pr.first <= 0.0f || slot >= L.n_slots) break;
-                const int ex = pr.second;
-                if (!copy_expert_to_slot(il, ex, slot, false)) continue;
-                L.owner[static_cast<std::size_t>(slot)] = ex;
-                L.expert_slot[static_cast<std::size_t>(ex)] = slot;
-                ++slot;
+                if (pr.first <= 0.0f || static_cast<int>(picks.size()) >= L.n_slots) break;
+                picks.push_back(pr.second);
+            }
+            if (picks.empty()) continue;
+            std::vector<std::uint8_t> host(picks.size() * L.slot_size);
+            std::vector<int> ok(picks.size(), 1);
+            // Transcode 3 matrices per expert in parallel across the pool.
+            pool->parallel_for(picks.size() * 3, [&](std::size_t t) {
+                const std::size_t pi = t / 3;
+                const int kind = static_cast<int>(t % 3);
+                const int ex = picks[pi];
+                const LayerSrcTypes& st = layer_src_types[static_cast<std::size_t>(il)];
+                GGMLType ty;
+                std::size_t rows, cols;
+                std::uint64_t dst_off, dst_pb;
+                if (kind == 0) { ty = st.g; rows = L.g_rows; cols = L.g_cols; dst_off = L.g_off; dst_pb = L.g_packed_bytes; }
+                else if (kind == 1) { ty = st.u; rows = L.u_rows; cols = L.u_cols; dst_off = L.u_off; dst_pb = L.u_packed_bytes; }
+                else { ty = st.d; rows = L.d_rows; cols = L.d_cols; dst_off = L.d_off; dst_pb = L.d_packed_bytes; }
+                const std::size_t bs = GGUFReader::ggml_type_block_size(ty);
+                const std::size_t bb = GGUFReader::ggml_type_block_bytes(ty);
+                const std::size_t raw_bytes = rows * (cols / bs) * bb;
+                const std::uint8_t* raw = model->tensor_raw_ptr(
+                    expert_tensor_name(il, kind), static_cast<std::uint64_t>(ex) * raw_bytes, raw_bytes);
+                if (!raw) { ok[pi] = 0; return; }
+                std::uint8_t* dst = host.data() + pi * L.slot_size;
+                transcode_gguf_to_bmg_q4(
+                    ty, raw, rows, cols,
+                    reinterpret_cast<std::uint32_t*>(dst + dst_off),
+                    reinterpret_cast<std::uint16_t*>(dst + dst_off + dst_pb));
+            });
+            q.memcpy(arena + L.base_off, host.data(), picks.size() * L.slot_size).wait();
+            for (std::size_t pi = 0; pi < picks.size(); ++pi) {
+                if (!ok[pi]) continue;
+                const int ex = picks[pi];
+                L.owner[pi] = ex;
+                L.expert_slot[static_cast<std::size_t>(ex)] = static_cast<int>(pi);
                 ++filled;
             }
         }
         raw_resident_experts = filled;
-        get_sycl_queue().wait();
         const auto t1 = std::chrono::high_resolution_clock::now();
-        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (verbose) {
             std::cout << "Qwen4GpuBackend: warm-filled " << filled << " experts from usage ("
-                      << ms << " ms)\n";
+                      << std::chrono::duration<double, std::milli>(t1 - t0).count() << " ms)\n";
         }
     }
 };
@@ -692,6 +942,7 @@ struct Qwen4GpuBackend::Impl {
 Qwen4GpuBackend::Qwen4GpuBackend() : impl_(std::make_unique<Impl>()) {}
 Qwen4GpuBackend::~Qwen4GpuBackend() {
     Impl& im = *impl_;
+    im.stop_promoter();
     if (!im.usage_path.empty() && !im.usage.empty() && im.n_layers > 0 && im.n_experts > 0) {
         write_usage_file(im.usage_path, im.n_layers, im.n_experts, im.usage);
     }
@@ -797,39 +1048,48 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
         im.resident.emplace(n, std::move(rw));
     }
 
-    // Compute layer slot geometry.
+    // Compute layer slot geometry (BMG-Q4 layout: packed uint32 + fp16 scales per group-32).
     im.layer_slots.resize(static_cast<std::size_t>(im.n_layers));
+    im.layer_src_types.resize(static_cast<std::size_t>(im.n_layers));
     auto align256 = [](std::size_t v) { return (v + 255u) & ~std::size_t(255u); };
     std::size_t per_layer_budget = im.expert_budget / static_cast<std::size_t>(std::max(1, im.n_layers));
     std::uint64_t arena_cursor = 0;
     std::size_t slots_total = 0;
     for (int il = 0; il < im.n_layers; ++il) {
         Impl::LayerSlots& L = im.layer_slots[static_cast<std::size_t>(il)];
+        Impl::LayerSrcTypes& ST = im.layer_src_types[static_cast<std::size_t>(il)];
         const TensorInfo* tg = model->get_tensor_info(expert_tensor_name(il, 0));
         const TensorInfo* tu = model->get_tensor_info(expert_tensor_name(il, 1));
         const TensorInfo* td = model->get_tensor_info(expert_tensor_name(il, 2));
         L.expert_slot.assign(static_cast<std::size_t>(im.n_experts), -1);
         if (!tg || !tu || !td || tg->dims.size() < 3 || tu->dims.size() < 3 || td->dims.size() < 3) continue;
         auto geom = [](const TensorInfo* ti, GGMLType& ty, std::size_t& rows, std::size_t& cols,
-                       std::size_t& row_bytes, std::size_t& bytes) {
+                       std::size_t& row_bytes, std::size_t& packed_bytes, std::size_t& scales_bytes,
+                       std::size_t& bytes) {
             ty = ti->type;
             rows = static_cast<std::size_t>(ti->dims[ti->dims.size() - 2]);
             cols = static_cast<std::size_t>(ti->dims[ti->dims.size() - 1]);
             const std::size_t bs = GGUFReader::ggml_type_block_size(ty);
             const std::size_t bb = GGUFReader::ggml_type_block_bytes(ty);
-            if (bs == 0 || (cols % bs) != 0) { rows = 0; return; }
-            row_bytes = (cols / bs) * bb;
-            bytes = rows * row_bytes;
+            row_bytes = (bs > 0 && (cols % bs) == 0) ? (cols / bs) * bb : 0;
+            if ((cols % 32) != 0) { rows = 0; return; }
+            const std::size_t groups = cols / 32;
+            const std::size_t raw_pb = rows * groups * 16;
+            packed_bytes = (raw_pb + 255u) & ~std::size_t(255u);
+            scales_bytes = rows * groups * 2;
+            bytes = packed_bytes + scales_bytes;
         };
-        geom(tg, L.g_type, L.g_rows, L.g_cols, L.g_row_bytes, L.g_bytes);
-        geom(tu, L.u_type, L.u_rows, L.u_cols, L.u_row_bytes, L.u_bytes);
-        geom(td, L.d_type, L.d_rows, L.d_cols, L.d_row_bytes, L.d_bytes);
+        geom(tg, ST.g, L.g_rows, L.g_cols, ST.g_row_bytes, L.g_packed_bytes, L.g_scales_bytes, L.g_bytes);
+        geom(tu, ST.u, L.u_rows, L.u_cols, ST.u_row_bytes, L.u_packed_bytes, L.u_scales_bytes, L.u_bytes);
+        geom(td, ST.d, L.d_rows, L.d_cols, ST.d_row_bytes, L.d_packed_bytes, L.d_scales_bytes, L.d_bytes);
+        ST.g_rows = L.g_rows; ST.g_cols = L.g_cols;
+        ST.u_rows = L.u_rows; ST.u_cols = L.u_cols;
+        ST.d_rows = L.d_rows; ST.d_cols = L.d_cols;
         if (L.g_bytes == 0 || L.u_bytes == 0 || L.d_bytes == 0) continue;
         L.g_off = 0;
         L.u_off = align256(L.g_bytes);
         L.d_off = L.u_off + align256(L.u_bytes);
-        L.slot_size = L.d_off + L.d_bytes;
-        L.slot_size = align256(L.slot_size);
+        L.slot_size = align256(L.d_off + L.d_bytes);
         if (per_layer_budget < L.slot_size) continue;
         L.n_slots = static_cast<int>(per_layer_budget / L.slot_size);
         L.base_off = arena_cursor;
@@ -854,7 +1114,15 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
                   << " expert slots); RAM slice cache "
                   << (im.ram_budget / (1024.0 * 1024.0)) << " MiB\n";
     }
+    // Pre-touch all expert tensors' mmap mappings on the main thread (initializes mappings_ once)
+    // so the background promoter thread can read raw pointers safely.
+    for (int il = 0; il < im.n_layers; ++il) {
+        for (int kind = 0; kind < 3; ++kind) {
+            (void)model->tensor_raw_ptr(expert_tensor_name(il, kind), 0, 1);
+        }
+    }
     im.warm_fill_from_usage();
+    im.start_promoter();
     return !im.resident.empty();
 }
 
@@ -1359,7 +1627,7 @@ bool Qwen4GpuBackend::expert_ffn_layer(int il, const std::vector<int>& experts,
         if (ex >= 0 && ex < im.n_experts) urow[ex] += 1.0f;
     }
 
-    struct GpuExp { int ex; float w; std::uint64_t g, u, d; };
+    struct GpuExp { int ex; float w; std::uint64_t gp, gs, up, us, dp, ds; };
     std::vector<GpuExp> gpu_list;
     std::vector<int> cpu_idx;
     std::vector<float> cpu_w;
@@ -1369,25 +1637,22 @@ bool Qwen4GpuBackend::expert_ffn_layer(int il, const std::vector<int>& experts,
     const auto t_layer0 = std::chrono::high_resolution_clock::now();
 
     const bool gpu_kernel_compatible =
-        (L.g_type == L.u_type) &&
-        (L.g_type == GGMLType::Q4_K || L.g_type == GGMLType::Q5_K ||
-         L.g_type == GGMLType::Q6_K || L.g_type == GGMLType::IQ4_XS) &&
-        (L.d_type == GGMLType::Q4_K || L.d_type == GGMLType::Q5_K ||
-         L.d_type == GGMLType::Q6_K || L.d_type == GGMLType::IQ4_XS);
+        (im.layer_src_types[static_cast<std::size_t>(il)].g ==
+         im.layer_src_types[static_cast<std::size_t>(il)].u);
 
     std::uint8_t* arena = im.raw_arena ? static_cast<std::uint8_t*>(im.raw_arena->data()) : nullptr;
+    // Promote any background-transcoded experts that finished since the last layer.
+    im.poll_promotions();
 
     for (std::size_t i = 0; i < n; ++i) {
         const int ex = experts[i];
         const float w = weights[i];
         int slot = L.expert_slot[static_cast<std::size_t>(ex)];
         if (slot < 0 && gpu_kernel_compatible && im.raw_arena) {
-            // Promote once seen twice (or if usage is already high).
+            // Queue background transcode once seen twice (or if usage is already high).
             const float c = urow[ex];
             if (c >= 2.0f) {
-                if (im.try_promote_expert(il, ex, c)) {
-                    slot = L.expert_slot[static_cast<std::size_t>(ex)];
-                }
+                im.enqueue_promotion(il, ex, c);
             }
         }
         if (slot >= 0 && gpu_kernel_compatible && arena) {
@@ -1395,9 +1660,12 @@ bool Qwen4GpuBackend::expert_ffn_layer(int il, const std::vector<int>& experts,
             GpuExp ge;
             ge.ex = ex;
             ge.w = w;
-            ge.g = sbase + L.g_off;
-            ge.u = sbase + L.u_off;
-            ge.d = sbase + L.d_off;
+            ge.gp = sbase + L.g_off;
+            ge.gs = ge.gp + L.g_packed_bytes;
+            ge.up = sbase + L.u_off;
+            ge.us = ge.up + L.u_packed_bytes;
+            ge.dp = sbase + L.d_off;
+            ge.ds = ge.dp + L.d_packed_bytes;
             gpu_list.push_back(ge);
             im.hits += 3;
         } else {
@@ -1413,30 +1681,30 @@ bool Qwen4GpuBackend::expert_ffn_layer(int il, const std::vector<int>& experts,
     const auto tg0 = std::chrono::high_resolution_clock::now();
     if (!gpu_list.empty()) {
         im.ensure_gpu_staging(static_cast<std::size_t>(embd), 8);
-        std::vector<std::uint32_t> desc_vec(gpu_list.size() * 8);
+        std::vector<std::uint32_t> desc_vec(gpu_list.size() * 16, 0);
         for (std::size_t i = 0; i < gpu_list.size(); ++i) {
             const auto& ge = gpu_list[i];
-            desc_vec[i * 8 + 0] = static_cast<std::uint32_t>(ge.g & 0xFFFFFFFFu);
-            desc_vec[i * 8 + 1] = static_cast<std::uint32_t>(ge.g >> 32);
-            desc_vec[i * 8 + 2] = static_cast<std::uint32_t>(ge.u & 0xFFFFFFFFu);
-            desc_vec[i * 8 + 3] = static_cast<std::uint32_t>(ge.u >> 32);
-            desc_vec[i * 8 + 4] = static_cast<std::uint32_t>(ge.d & 0xFFFFFFFFu);
-            desc_vec[i * 8 + 5] = static_cast<std::uint32_t>(ge.d >> 32);
-            desc_vec[i * 8 + 6] = static_cast<std::uint32_t>(ge.ex);
+            auto put64 = [&](int at, std::uint64_t v) {
+                desc_vec[i * 16 + at] = static_cast<std::uint32_t>(v & 0xFFFFFFFFu);
+                desc_vec[i * 16 + at + 1] = static_cast<std::uint32_t>(v >> 32);
+            };
+            put64(0, ge.gp); put64(2, ge.gs);
+            put64(4, ge.up); put64(6, ge.us);
+            put64(8, ge.dp); put64(10, ge.ds);
+            desc_vec[i * 16 + 12] = static_cast<std::uint32_t>(ge.ex);
             float w = ge.w;
-            std::memcpy(&desc_vec[i * 8 + 7], &w, 4);
+            std::memcpy(&desc_vec[i * 16 + 13], &w, 4);
         }
         for (int k = 0; k < embd; ++k) im.x_host_f16[static_cast<std::size_t>(k)] = f32_to_fp16_bits(x[k]);
         auto& q = get_sycl_queue();
         q.memcpy(im.x_dev_f16.data(), im.x_host_f16.data(), static_cast<std::size_t>(embd) * sizeof(std::uint16_t));
-        q.memcpy(im.desc_dev.data(), desc_vec.data(), desc_vec.size() * sizeof(std::uint32_t));
-        kernel_moe_native_f16(
+        q.memcpy(im.desc_dev.data(), desc_vec.data(), desc_vec.size() * sizeof(std::uint32_t)).wait();
+        kernel_moe_bmg_q4_f16(
             static_cast<const std::uint16_t*>(im.x_dev_f16.data()),
             arena,
             static_cast<const std::uint32_t*>(im.desc_dev.data()),
             static_cast<float*>(im.y_dev_f32.data()),
-            gpu_list.size(), static_cast<std::size_t>(embd), static_cast<std::size_t>(n_ff),
-            static_cast<std::uint32_t>(L.g_type), static_cast<std::uint32_t>(L.d_type));
+            gpu_list.size(), static_cast<std::size_t>(embd), static_cast<std::size_t>(n_ff));
         gpu_ok = true;
         ++im.gpu_batches;
         im.gpu_experts_launched += gpu_list.size();

@@ -970,6 +970,15 @@ void kernel_gdn_prep_f32(const float* qkvz, const float* ba, const float* conv_w
     (void)n_k; (void)n_v; (void)S; (void)d_conv; (void)eps;
 }
 
+void kernel_moe_bmg_q4_f16(const std::uint16_t* x_f16,
+                           const std::uint8_t* slot_base,
+                           const std::uint32_t* desc,
+                           float* y_f32,
+                           std::size_t n_exp, std::size_t embd, std::size_t ffn) {
+    (void)x_f16; (void)slot_base; (void)desc; (void)y_f32;
+    (void)n_exp; (void)embd; (void)ffn;
+}
+
 void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max_tok,
                                    const float* q_norm, const float* k_new, const float* v_new,
                                    const float* gate_q, const std::uint8_t* keep_mask,

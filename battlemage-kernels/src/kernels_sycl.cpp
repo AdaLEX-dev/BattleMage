@@ -5055,9 +5055,6 @@ void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max
     const std::size_t total_tok = pos + 1;
     const float scale = 1.0f / sycl::sqrt(static_cast<float>(hd));
     const std::size_t gqa = n_heads / n_kv;
-    // One work-group per head; up to 256 work-items, each accumulating partial scores over tokens.
-    // Two-phase: for each head, compute scores over tokens with a subgroup then softmax and V sum.
-    // Simpler: one subgroup (16 lanes) per head; loops over tokens.
     constexpr std::size_t SG = 16;
     constexpr std::size_t HEADS_PER_WG = 8;
     const std::size_t num_wg = ceil_div(n_heads, HEADS_PER_WG);
@@ -5120,6 +5117,149 @@ void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max
             oh[d] = acc * sig;
         }
     });
+}
+
+namespace {
+
+// BMG-Q4 (excess-8 INT4, group-32, fp16 scale) row dot with fp16 activation shared across
+// multiple rows by a subgroup: lane handles groups g = lane, lane+SG, ...
+inline float bmgq4_row_dot_dev(const std::uint32_t* row_packed, const sycl::half* row_scales,
+                               const sycl::half* xh, std::size_t cols, std::size_t lane,
+                               std::size_t SG) {
+    const std::size_t ng = cols / 32;
+    float sum = 0.0f;
+    for (std::size_t g = lane; g < ng; g += SG) {
+        const float sc = static_cast<float>(row_scales[g]);
+        const auto pw = *reinterpret_cast<const sycl::uint4*>(row_packed + g * 4);
+        const auto* xv = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(xh + g * 32);
+        const std::uint32_t words[4] = {pw.x(), pw.y(), pw.z(), pw.w()};
+        float gdot = 0.0f;
+        float xsum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const std::uint32_t p = words[w];
+            const auto x0 = xv[w * 2];
+            const auto x1 = xv[w * 2 + 1];
+            const float xf0 = static_cast<float>(x0[0]);
+            const float xf1 = static_cast<float>(x0[1]);
+            const float xf2 = static_cast<float>(x0[2]);
+            const float xf3 = static_cast<float>(x0[3]);
+            const float xf4 = static_cast<float>(x1[0]);
+            const float xf5 = static_cast<float>(x1[1]);
+            const float xf6 = static_cast<float>(x1[2]);
+            const float xf7 = static_cast<float>(x1[3]);
+            xsum += xf0 + xf1 + xf2 + xf3 + xf4 + xf5 + xf6 + xf7;
+            gdot += static_cast<float>((p >> 0) & 0xFu) * xf0 +
+                    static_cast<float>((p >> 4) & 0xFu) * xf1 +
+                    static_cast<float>((p >> 8) & 0xFu) * xf2 +
+                    static_cast<float>((p >> 12) & 0xFu) * xf3 +
+                    static_cast<float>((p >> 16) & 0xFu) * xf4 +
+                    static_cast<float>((p >> 20) & 0xFu) * xf5 +
+                    static_cast<float>((p >> 24) & 0xFu) * xf6 +
+                    static_cast<float>((p >> 28) & 0xFu) * xf7;
+        }
+        sum += (gdot - 8.0f * xsum) * sc;
+    }
+    return sum;
+}
+
+} // namespace
+
+void kernel_moe_bmg_q4_f16(const std::uint16_t* x_f16,
+                           const std::uint8_t* slot_base,
+                           const std::uint32_t* desc,
+                           float* y_f32,
+                           std::size_t n_exp, std::size_t embd, std::size_t ffn) {
+    if (n_exp == 0 || embd == 0 || ffn == 0) return;
+    auto& q = get_sycl_queue();
+    const sycl::half* xh = reinterpret_cast<const sycl::half*>(x_f16);
+    const std::size_t ng_e = embd / 32; // groups per gate/up row
+    const std::size_t ng_f = ffn / 32;  // groups per down row
+    float* act = static_cast<float*>(get_sycl_scratch(n_exp * ffn * sizeof(float)));
+
+    // Phase 1: gate + up + SwiGLU per (expert, row)
+    {
+        const std::size_t total_rows = n_exp * ffn;
+        constexpr std::size_t SG = 16;
+        const std::size_t num_wg = ceil_div(total_rows, 8);
+        q.parallel_for(sycl::nd_range<1>(sycl::range<1>(num_wg * SG * 8), sycl::range<1>(SG * 8)),
+                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = item.get_sub_group();
+            const std::size_t lane = sg.get_local_id()[0];
+            const std::size_t row = item.get_group(0) * 8 + sg.get_group_id()[0];
+            if (row >= total_rows) return;
+            const std::size_t ei = row / ffn;
+            const std::size_t r = row % ffn;
+            const std::uint32_t* d = desc + ei * 16;
+            const std::uint64_t pg = static_cast<std::uint64_t>(d[0]) | (static_cast<std::uint64_t>(d[1]) << 32);
+            const std::uint64_t psg = static_cast<std::uint64_t>(d[2]) | (static_cast<std::uint64_t>(d[3]) << 32);
+            const std::uint64_t pu = static_cast<std::uint64_t>(d[4]) | (static_cast<std::uint64_t>(d[5]) << 32);
+            const std::uint64_t psu = static_cast<std::uint64_t>(d[6]) | (static_cast<std::uint64_t>(d[7]) << 32);
+            const auto* gpack = reinterpret_cast<const std::uint32_t*>(slot_base + pg) + r * ng_e * 4;
+            const auto* gsc = reinterpret_cast<const sycl::half*>(slot_base + psg) + r * ng_e;
+            const auto* upack = reinterpret_cast<const std::uint32_t*>(slot_base + pu) + r * ng_e * 4;
+            const auto* usc = reinterpret_cast<const sycl::half*>(slot_base + psu) + r * ng_e;
+            float g = bmgq4_row_dot_dev(gpack, gsc, xh, embd, lane, SG);
+            float u = bmgq4_row_dot_dev(upack, usc, xh, embd, lane, SG);
+            g = sycl::reduce_over_group(sg, g, sycl::plus<float>());
+            u = sycl::reduce_over_group(sg, u, sycl::plus<float>());
+            if (lane == 0) {
+                act[ei * ffn + r] = (g / (1.0f + sycl::exp(-g))) * u;
+            }
+        });
+    }
+
+    // Phase 2: down projection per (expert, row) and accumulate weighted sum into y[embd].
+    // Use atomic-free approach: one subgroup per output row r, loop over experts.
+    {
+        constexpr std::size_t SG = 16;
+        const std::size_t num_wg = ceil_div(embd, 8);
+        q.parallel_for(sycl::nd_range<1>(sycl::range<1>(num_wg * SG * 8), sycl::range<1>(SG * 8)),
+                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = item.get_sub_group();
+            const std::size_t lane = sg.get_local_id()[0];
+            const std::size_t r = item.get_group(0) * 8 + sg.get_group_id()[0];
+            if (r >= embd) return;
+            float acc = 0.0f;
+            for (std::size_t ei = 0; ei < n_exp; ++ei) {
+                const std::uint32_t* d = desc + ei * 16;
+                const std::uint64_t pd = static_cast<std::uint64_t>(d[8]) | (static_cast<std::uint64_t>(d[9]) << 32);
+                const std::uint64_t psd = static_cast<std::uint64_t>(d[10]) | (static_cast<std::uint64_t>(d[11]) << 32);
+                const float w = sycl::bit_cast<float>(d[13]);
+                const auto* dpack = reinterpret_cast<const std::uint32_t*>(slot_base + pd) + r * ng_f * 4;
+                const auto* dsc = reinterpret_cast<const sycl::half*>(slot_base + psd) + r * ng_f;
+                const float* act_e = act + ei * ffn;
+                float part = 0.0f;
+                for (std::size_t g = lane; g < ng_f; g += SG) {
+                    const float sc = static_cast<float>(dsc[g]);
+                    const auto pw = *reinterpret_cast<const sycl::uint4*>(dpack + g * 4);
+                    const std::uint32_t words[4] = {pw.x(), pw.y(), pw.z(), pw.w()};
+                    float gdot = 0.0f;
+                    float xsum = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const std::uint32_t p = words[w];
+                        const float* ab = act_e + g * 32 + w * 8;
+                        const float a0 = ab[0], a1 = ab[1], a2 = ab[2], a3 = ab[3];
+                        const float a4 = ab[4], a5 = ab[5], a6 = ab[6], a7 = ab[7];
+                        xsum += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+                        gdot += static_cast<float>((p >> 0) & 0xFu) * a0 +
+                                static_cast<float>((p >> 4) & 0xFu) * a1 +
+                                static_cast<float>((p >> 8) & 0xFu) * a2 +
+                                static_cast<float>((p >> 12) & 0xFu) * a3 +
+                                static_cast<float>((p >> 16) & 0xFu) * a4 +
+                                static_cast<float>((p >> 20) & 0xFu) * a5 +
+                                static_cast<float>((p >> 24) & 0xFu) * a6 +
+                                static_cast<float>((p >> 28) & 0xFu) * a7;
+                    }
+                    part += (gdot - 8.0f * xsum) * sc;
+                }
+                part = sycl::reduce_over_group(sg, part, sycl::plus<float>());
+                if (lane == 0) acc += w * part;
+            }
+            if (lane == 0) y_f32[r] = acc;
+        });
+    }
 }
 
 } // namespace battlemage
