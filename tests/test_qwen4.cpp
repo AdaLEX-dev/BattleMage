@@ -542,9 +542,11 @@ void test_qwen4_gpu_parity() {
 #ifdef _WIN32
     _putenv_s("BATTLEMAGE_EXPERT_USAGE", "0");
     _putenv_s("BATTLEMAGE_MOE_CBIAS", "0");
+    _putenv_s("BATTLEMAGE_BMG_CACHE", "0");
 #else
     setenv("BATTLEMAGE_EXPERT_USAGE", "0", 1);
     setenv("BATTLEMAGE_MOE_CBIAS", "0", 1);
+    setenv("BATTLEMAGE_BMG_CACHE", "0", 1);
 #endif
     const auto dir = std::filesystem::temp_directory_path();
     const auto path = dir / "battlemage_tiny_qwen4_gpu.gguf";
@@ -573,8 +575,10 @@ void test_qwen4_gpu_parity() {
     rt_gpu.set_use_gpu(true);
     BM_CHECK(rt_gpu.load_model(path.string()));
     std::vector<float> gpu_warm, gpu_logits1, gpu_logits2;
-    BM_CHECK(rt_gpu.forward_tokens(toks, gpu_warm)); // triggers background expert promotion on tiny model
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    BM_CHECK(rt_gpu.forward_tokens(toks, gpu_warm));
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    BM_CHECK(rt_gpu.forward_tokens(toks, gpu_warm));
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
     BM_CHECK(rt_gpu.forward_tokens(toks, gpu_logits1));
     BM_CHECK(rt_gpu.forward_tokens(toks, gpu_logits2)); // verifies GDN hist/state reset at pos==0
 
@@ -618,6 +622,98 @@ void test_qwen4_gpu_parity() {
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }
+
+void test_qwen4_bmg_cache() {
+    std::cout << "=== Test 6: Qwen4 .bmgq4 Resident & Expert Disk Cache Round-Trip ===\n";
+    if (!has_sycl_gpu()) {
+        std::cout << "No SYCL GPU available; skipping.\n";
+        return;
+    }
+    const auto set_env = [](const char* k, const char* v) {
+#ifdef _WIN32
+        _putenv_s(k, v);
+#else
+        setenv(k, v, 1);
+#endif
+    };
+    const auto cache_dir = std::filesystem::temp_directory_path() / "battlemage_cache_test";
+    std::error_code ec;
+    std::filesystem::remove_all(cache_dir, ec);
+    std::filesystem::create_directories(cache_dir, ec);
+    const auto path = cache_dir / "tiny_qwen4_cache.gguf";
+    const auto res_cache = cache_dir / "qwen4-resident.bmgq4";
+    const auto exp_cache = cache_dir / "qwen4-experts.bmgq4";
+
+    TinyDims D;
+    D.embd = 64; D.n_heads = 2; D.n_kv = 1; D.head_dim = 32;
+    D.n_expert = 4; D.n_used = 2; D.n_ff = 32; D.n_ff_sh = 32;
+    D.d_conv = 4; D.hv = 32; D.n_k = 2; D.n_v = 4;
+    D.idx_h = 2; D.idx_dim = 32; D.idx_top_k = 4; D.kpool = 4;
+    D.hc = 2; D.hc_lr = 32; D.rope_dim = 16;
+    D.ple_kernel = 4; D.ple_ngram = 3; D.ple_heads_per_ngram = 2; D.ple_head_dim = 16; D.ple_eos = 2;
+
+    std::vector<KV> kvs;
+    std::vector<TEntry> ts;
+    build_tiny_qwen4(D, kvs, ts);
+    write_gguf(path, kvs, ts);
+
+    const std::vector<std::int32_t> toks = {1, 5, 12, 7, 3, 9, 4, 11, 2, 6};
+    const auto usage_file = cache_dir / "expert-usage.bin";
+    set_env("BATTLEMAGE_BMG_CACHE", "1");
+    set_env("BATTLEMAGE_EXPERT_USAGE", usage_file.string().c_str());
+    set_env("BATTLEMAGE_MOE_CBIAS", "0");
+
+    std::vector<float> logits1, logits2;
+    {
+        Runtime rt1;
+        rt1.set_use_gpu(true);
+        BM_CHECK(rt1.load_model(path.string()));
+        std::vector<float> warm;
+        BM_CHECK(rt1.forward_tokens(toks, warm));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BM_CHECK(rt1.forward_tokens(toks, warm));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BM_CHECK(rt1.forward_tokens(toks, logits1));
+        std::vector<float> logits1b;
+        BM_CHECK(rt1.forward_tokens(toks, logits1b));
+        float rdiff = 0.0f;
+        for (std::size_t i = 0; i < logits1.size(); ++i) rdiff = std::max(rdiff, std::fabs(logits1[i] - logits1b[i]));
+        BM_CHECK(rdiff < 1e-5f);
+    }
+    BM_CHECK(std::filesystem::exists(res_cache) && std::filesystem::file_size(res_cache) > 64);
+    BM_CHECK(std::filesystem::exists(exp_cache) && std::filesystem::file_size(exp_cache) > 64);
+
+    {
+        Runtime rt2;
+        rt2.set_use_gpu(true);
+        BM_CHECK(rt2.load_model(path.string()));
+        BM_CHECK(rt2.forward_tokens(toks, logits2));
+    }
+
+    BM_CHECK(logits1.size() == logits2.size());
+    float max_diff = 0.0f;
+    for (std::size_t i = 0; i < logits1.size(); ++i) {
+        BM_CHECK(std::isfinite(logits2[i]));
+        max_diff = std::max(max_diff, std::fabs(logits1[i] - logits2[i]));
+    }
+    const std::size_t last_off = (toks.size() - 1) * static_cast<std::size_t>(D.vocab);
+    auto argmax_at = [&](const std::vector<float>& v, std::size_t off) {
+        auto b = v.begin() + static_cast<std::ptrdiff_t>(off);
+        return static_cast<int>(std::distance(b, std::max_element(b, b + D.vocab)));
+    };
+    const int a1 = argmax_at(logits1, last_off);
+    const int a2 = argmax_at(logits2, last_off);
+    std::cout << "Qwen4 .bmgq4 cache round-trip: res="
+              << std::filesystem::file_size(res_cache) << "B exp="
+              << std::filesystem::file_size(exp_cache) << "B max_diff=" << max_diff
+              << " argmax(" << a1 << " vs " << a2 << ")\n";
+    BM_CHECK(max_diff < 1e-4f);
+    BM_CHECK(a1 == a2);
+
+    set_env("BATTLEMAGE_BMG_CACHE", "0");
+    set_env("BATTLEMAGE_EXPERT_USAGE", "0");
+    std::filesystem::remove_all(cache_dir, ec);
+}
 #endif
 
 } // namespace
@@ -631,6 +727,7 @@ int main() {
         test_qwen4_tokenizer_chat();
 #ifdef BATTLEMAGE_USE_SYCL
         test_qwen4_gpu_parity();
+        test_qwen4_bmg_cache();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;

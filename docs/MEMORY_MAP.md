@@ -1,6 +1,6 @@
 # Battlemage Memory Map & Binary Formats
 
-> **Status:** Reflects verified `v0.8.0` Arc B580 hardware measurements plus the `v0.9.0` WIP `.bmgq4` disk cache, VRAM scratch ring, and pinned spillover pool layouts currently uncommitted in the working tree.
+> **Status:** Verified `v0.9.0` Arc B580 measurements with `.bmgq4` disk cache, VRAM 8-slot scratch ring, and 16 GB-safe pinned host spillover pool active.
 
 ---
 
@@ -25,7 +25,7 @@ Model: `Qwen4-35B-A3B-UD-Q4_K_M` (2 shards, 35.2 GB on disk: 40 trunk layers = 3
 |---|---:|---|
 | 475 non-expert resident weights (`BMG-Q4`) | **1,241.9 – 1,242.5** | HC mixers, GDN/QSA projections, routers, shared experts, PLE key/value, LM head (`output.weight`). |
 | Routed expert VRAM arena (`raw_arena`) | **8,910.0** | `5,280` slots (`132/layer × 40 layers × 1.6875 MiB`). Budget `8,960 MiB`. |
-| VRAM scratch ring *(v0.9.0 WIP)* | **13.5** | `8` slots × `1.6875 MiB` appended inside `raw_arena`. Fits inside the 50 MiB budget slack — **0 resident slots lost** (`8,923.5 MiB` total arena). |
+| VRAM scratch ring (`v0.9.0`) | **13.5** | `8` slots × `1.6875 MiB` appended inside `raw_arena`. Fits inside the 50 MiB budget slack — **0 resident slots lost** (`8,923.5 MiB` total arena). |
 | GDN recurrent state (30 layers, FP32) | **60.0** | `30 × 32 heads × 128 × 128 × 4 B` (`62,914,560 B`). |
 | GDN `conv1d` history (30 layers, FP32) | **~0.7** | `(d_conv - 1) × conv_channels × 4 B` per recurrent layer. |
 | QSA KV cache (10 layers, FP32) | **10 – 640+** | Scales linearly with context (see table below). |
@@ -46,7 +46,7 @@ Model: `Qwen4-35B-A3B-UD-Q4_K_M` (2 shards, 35.2 GB on disk: 40 trunk layers = 3
 
 ## 3. 16 GiB Windows 11 Host RAM Budget
 
-| Region | `v0.8.0` (verified) | `v0.9.0` WIP (coded locally) |
+| Region | `v0.8.0` (verified) | `v0.9.0` (verified) |
 |---|---:|---:|
 | CPU FP32 copies of GPU-resident weights | **~5.0 GiB** *(wasted on token 0!)* | **~0 GiB** *(skipped via `need_mat` in `load_layer`)* |
 | Pinned `BMG-Q4` spillover pool (`sycl::malloc_host`) | `0` | Adaptive **`<= 2.5 GiB`** (`min(2560 MB, 30% avail, 20% total)`) |
@@ -81,7 +81,7 @@ Each selected expert occupies `16 × uint32_t` (64 bytes) in `desc_dev`, referen
 
 ---
 
-## 5. `.bmgq4` Disk Cache Binary Specs (`v0.9.0` WIP)
+## 5. `.bmgq4` Disk Cache Binary Specs (`v0.9.0`)
 
 Both files live alongside the GGUF model directory (gitignored via `*.bmgq4`) and are validated against a deterministic 64-bit FNV-1a `model_fingerprint` hashing layout version `0x5157343000000001`, Qwen4 dims, tensor count, GGUF file size, and key tensor shapes/types. On Windows, I/O uses a custom Win32 `LargeBinaryFile` (`CreateFileA` + `SetFilePointerEx`) to handle files **> 4 GiB** safely.
 

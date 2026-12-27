@@ -6,7 +6,7 @@
 #include <string>
 
 int main(int argc, char** argv) {
-    std::cout << "Battlemage LLM Inference Engine v0.8.0 (Intel Arc Battlemage Xe2-HPG)\n";
+    std::cout << "Battlemage LLM Inference Engine v0.9.0 (Intel Arc Battlemage Xe2-HPG)\n";
     std::cout << "--------------------------------------------------------\n";
 
     std::string model_path = "models/example.gguf";

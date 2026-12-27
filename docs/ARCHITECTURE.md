@@ -1,6 +1,6 @@
 # Battlemage Architecture Reference
 
-> **Status:** `v0.8.0` is verified and committed on `experimental` (`bf7e149`). `v0.9.0` changes (zero-waste CPU layer load, `.bmgq4` disk caches, VRAM scratch ring, and pinned host spillover pool) are **in-progress uncommitted WIP** in the local working tree — see [`HANDOFF.MD`](../HANDOFF.MD) for exact continuation steps.
+> **Status:** `v0.9.0` is verified and committed on `experimental`. Includes zero-waste CPU layer load, parallel `.bmgq4` disk caches (`BMGR0001`/`BMGE0001`), VRAM 8-slot scratch ring inside `raw_arena`, 16 GB-safe pinned host spillover pool, and 4-tier MoE expert streaming. See [`HANDOFF.MD`](../HANDOFF.MD) for verified benchmarks and next steps.
 
 Battlemage is a from-scratch C++20 LLM inference engine targeting **Intel Arc Battlemage (`bmg-g21`, Xe2-HPG)** discrete GPUs via oneAPI Level Zero / SYCL and ESIMD XMX kernels.
 

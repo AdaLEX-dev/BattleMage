@@ -335,45 +335,63 @@ void Qwen4CpuEngine::reset_sequence(int seq_id) {
     seqs_.erase(seq_id);
 }
 
+void Qwen4CpuEngine::set_linear_backend(Qwen4LinearBackend* backend) {
+    if (backend_ != backend) {
+        backend_ = backend;
+        for (auto& lw : layers_) lw.reset();
+        if (cfg_.valid && cfg_.n_layers > 0 &&
+            layers_.size() != static_cast<std::size_t>(cfg_.n_layers)) {
+            layers_.resize(static_cast<std::size_t>(cfg_.n_layers));
+        }
+        head_hc_loaded_ = false;
+    }
+}
+
 bool Qwen4CpuEngine::load_layer(int il, LayerWeights& lw, bool verbose) const {
     const std::string p = "blk." + std::to_string(il) + ".";
-    auto need = [&](const std::string& name, std::vector<float>& out) -> bool {
+    auto need_vec = [&](const std::string& name, std::vector<float>& out) -> bool {
         if (!load_f32(model_, p + name, out)) {
             std::cerr << "Qwen4CpuEngine: missing/failed tensor " << p + name << "\n";
             return false;
         }
         return true;
     };
+    auto need_mat = [&](const std::string& name, std::vector<float>& out) -> bool {
+        if (backend_ && backend_->has_weight(p + name)) {
+            return true;
+        }
+        return need_vec(name, out);
+    };
 
-    if (!need("hc_attn_norm.weight", lw.hc_attn_norm)) return false;
-    if (!need("hc_attn_up.weight", lw.hc_attn_up)) return false;
-    if (!need("hc_attn_down_inject.weight", lw.hc_attn_down_inject)) return false;
-    if (!need("hc_ffn_norm.weight", lw.hc_ffn_norm)) return false;
-    if (!need("hc_ffn_up.weight", lw.hc_ffn_up)) return false;
-    if (!need("hc_ffn_down_inject.weight", lw.hc_ffn_down_inject)) return false;
+    if (!need_vec("hc_attn_norm.weight", lw.hc_attn_norm)) return false;
+    if (!need_mat("hc_attn_up.weight", lw.hc_attn_up)) return false;
+    if (!need_mat("hc_attn_down_inject.weight", lw.hc_attn_down_inject)) return false;
+    if (!need_vec("hc_ffn_norm.weight", lw.hc_ffn_norm)) return false;
+    if (!need_mat("hc_ffn_up.weight", lw.hc_ffn_up)) return false;
+    if (!need_mat("hc_ffn_down_inject.weight", lw.hc_ffn_down_inject)) return false;
 
     lw.is_recurrent = (il < static_cast<int>(cfg_.is_recurrent.size())) && cfg_.is_recurrent[static_cast<std::size_t>(il)] != 0;
 
     if (lw.is_recurrent) {
-        if (!need("attn_qkv_gate.weight", lw.wqkv_gate)) return false;
-        if (!need("ssm_conv1d.weight", lw.ssm_conv1d)) return false;
-        if (!need("ssm_dt.bias", lw.ssm_dt)) return false;
-        if (!need("ssm_a", lw.ssm_a)) return false;
-        if (!need("ssm_beta_alpha.weight", lw.ssm_ba)) return false;
-        if (!need("ssm_norm.weight", lw.ssm_norm)) return false;
-        if (!need("ssm_out.weight", lw.ssm_out)) return false;
+        if (!need_mat("attn_qkv_gate.weight", lw.wqkv_gate)) return false;
+        if (!need_vec("ssm_conv1d.weight", lw.ssm_conv1d)) return false;
+        if (!need_vec("ssm_dt.bias", lw.ssm_dt)) return false;
+        if (!need_vec("ssm_a", lw.ssm_a)) return false;
+        if (!need_mat("ssm_beta_alpha.weight", lw.ssm_ba)) return false;
+        if (!need_vec("ssm_norm.weight", lw.ssm_norm)) return false;
+        if (!need_mat("ssm_out.weight", lw.ssm_out)) return false;
     } else {
-        if (!need("attn_q.weight", lw.wq)) return false;
-        if (!need("attn_k.weight", lw.wk)) return false;
-        if (!need("attn_v.weight", lw.wv)) return false;
-        if (!need("attn_output.weight", lw.wo)) return false;
-        if (!need("attn_q_norm.weight", lw.attn_q_norm)) return false;
-        if (!need("attn_k_norm.weight", lw.attn_k_norm)) return false;
+        if (!need_mat("attn_q.weight", lw.wq)) return false;
+        if (!need_mat("attn_k.weight", lw.wk)) return false;
+        if (!need_mat("attn_v.weight", lw.wv)) return false;
+        if (!need_mat("attn_output.weight", lw.wo)) return false;
+        if (!need_vec("attn_q_norm.weight", lw.attn_q_norm)) return false;
+        if (!need_vec("attn_k_norm.weight", lw.attn_k_norm)) return false;
         if (cfg_.indexer_n_head > 0) {
-            if (!need("indexer.q_proj.weight", lw.idx_q_proj)) return false;
-            if (!need("indexer.k_proj.weight", lw.idx_k_proj)) return false;
-            if (!need("indexer.q_norm.weight", lw.idx_q_norm)) return false;
-            if (!need("indexer.k_norm.weight", lw.idx_k_norm)) return false;
+            if (!need_mat("indexer.q_proj.weight", lw.idx_q_proj)) return false;
+            if (!need_mat("indexer.k_proj.weight", lw.idx_k_proj)) return false;
+            if (!need_vec("indexer.q_norm.weight", lw.idx_q_norm)) return false;
+            if (!need_vec("indexer.k_norm.weight", lw.idx_k_norm)) return false;
         }
     }
 
@@ -382,19 +400,19 @@ bool Qwen4CpuEngine::load_layer(int il, LayerWeights& lw, bool verbose) const {
         if (pl == il) lw.is_ple = true;
     }
     if (lw.is_ple) {
-        if (!need("ple_key.weight", lw.ple_key)) return false;
-        if (!need("ple_value.weight", lw.ple_value)) return false;
-        if (!need("ple_norm_key.weight", lw.ple_norm_key)) return false;
-        if (!need("ple_norm_query.weight", lw.ple_norm_query)) return false;
-        if (!need("ple_norm_conv.weight", lw.ple_norm_conv)) return false;
-        if (!need("ple_conv1d.weight", lw.ple_conv1d)) return false;
+        if (!need_mat("ple_key.weight", lw.ple_key)) return false;
+        if (!need_mat("ple_value.weight", lw.ple_value)) return false;
+        if (!need_vec("ple_norm_key.weight", lw.ple_norm_key)) return false;
+        if (!need_vec("ple_norm_query.weight", lw.ple_norm_query)) return false;
+        if (!need_vec("ple_norm_conv.weight", lw.ple_norm_conv)) return false;
+        if (!need_vec("ple_conv1d.weight", lw.ple_conv1d)) return false;
     }
 
-    if (!need("ffn_gate_inp.weight", lw.ffn_gate_inp)) return false;
-    if (!need("ffn_gate_inp_shexp.weight", lw.ffn_gate_inp_shexp)) return false;
-    if (!need("ffn_gate_shexp.weight", lw.ffn_gate_shexp)) return false;
-    if (!need("ffn_up_shexp.weight", lw.ffn_up_shexp)) return false;
-    if (!need("ffn_down_shexp.weight", lw.ffn_down_shexp)) return false;
+    if (!need_mat("ffn_gate_inp.weight", lw.ffn_gate_inp)) return false;
+    if (!need_vec("ffn_gate_inp_shexp.weight", lw.ffn_gate_inp_shexp)) return false;
+    if (!need_mat("ffn_gate_shexp.weight", lw.ffn_gate_shexp)) return false;
+    if (!need_mat("ffn_up_shexp.weight", lw.ffn_up_shexp)) return false;
+    if (!need_mat("ffn_down_shexp.weight", lw.ffn_down_shexp)) return false;
 
     if (verbose) {
         std::cout << "  loaded layer " << il << (lw.is_recurrent ? " [GDN]" : " [QSA]")
@@ -1409,7 +1427,8 @@ void Qwen4CpuEngine::moe_ffn_layer(const LayerWeights& lw, int il, const float* 
         }
     }
 
-    if (!lw.ffn_gate_shexp.empty()) {
+    if (!lw.ffn_gate_shexp.empty() ||
+        (backend_ && backend_->has_weight(lpfx + "ffn_gate_shexp.weight"))) {
         std::vector<float> gate(static_cast<std::size_t>(n_ff_sh));
         std::vector<float> up(static_cast<std::size_t>(n_ff_sh));
         std::vector<float> act(static_cast<std::size_t>(n_ff_sh));
@@ -1728,9 +1747,11 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
     const double t_lm_start = now_ms();
 
     if (!head_hc_loaded_) {
+        const bool need_up = !(backend_ && backend_->has_weight("output_hc_up.weight"));
+        const bool need_down = !(backend_ && backend_->has_weight("output_hc_down.weight"));
         if (!load_f32(model_, "output_hc_norm.weight", head_hc_norm_) ||
-            !load_f32(model_, "output_hc_up.weight", head_hc_up_) ||
-            !load_f32(model_, "output_hc_down.weight", head_hc_down_)) {
+            (need_up && !load_f32(model_, "output_hc_up.weight", head_hc_up_)) ||
+            (need_down && !load_f32(model_, "output_hc_down.weight", head_hc_down_))) {
             std::cerr << "Qwen4CpuEngine: missing output HC mixer weights\n";
             return false;
         }

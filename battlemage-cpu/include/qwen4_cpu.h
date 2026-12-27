@@ -150,7 +150,7 @@ public:
                  bool verbose = false);
 
     const Qwen4Config& config() const { return cfg_; }
-    void set_linear_backend(Qwen4LinearBackend* backend) { backend_ = backend; }
+    void set_linear_backend(Qwen4LinearBackend* backend);
     bool has_backend() const { return backend_ != nullptr; }
 
 private:

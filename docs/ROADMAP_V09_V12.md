@@ -1,6 +1,6 @@
 # Battlemage Master Roadmap: `v0.9.0 → v1.2.0` (Qwen4-35B-A3B Focus)
 
-> **Status at pause:** `v0.8.0` is verified and pushed on `experimental` (`bf7e149`). **Phase 1 (`v0.9.0`) is ~95% coded locally** (uncommitted WIP — 8/8 CPU tests pass, 9/10 SYCL AOT tests pass; 1 cache round-trip diff left to isolate before benchmarking). Phases 2–6 are planned.
+> **Status:** `v0.9.0` is verified and pushed on `experimental`. Phases 2–6 (`v0.9.5 → v1.2.0`) are next.
 
 ---
 
@@ -23,7 +23,7 @@
 |---|---:|---:|---|
 | **Battlemage `v0.8.0`** *(Arc B580, verified)* | **58.0 tok/s avg / 85.5–95.0 tok/s peak** | 17.4–26.1 tok/s | 5,280 VRAM slots, 475 resident, `hc=0 ms`, `gpu_batch=1/tok`, ~53 syncs/tok |
 | **LocalMaxxer** *(user target benchmark)* | ~41 tok/s *(surpassed!)* | — | Usage-weighted residency bias inspired `BATTLEMAGE_MOE_CBIAS` |
-| **Battlemage `v0.9.0`** *(WIP locally)* | target **85–95+ tok/s sustained** | target **55–85+ tok/s** | Startup `~42 s → ~2.5 s`, TTFT `12 s → ~0.15 s`, `-5 GB RAM`, 4-tier spillover |
+| **Battlemage `v0.9.0`** *(verified, Arc B580)* | **96.2 tok/s peak / 54.2 warm 40t / 47.0 long 96t** | **10.8–33.0 tok/s** | Startup `~42 s → ~7.3–10.8 s` (cache); TTFT `12 s → 188–209 ms`; `-5 GB RAM`; 4-tier spillover + `.bmgq4` caches; 8/8 CPU & 10/10 SYCL tests |
 | **Battlemage `v0.9.5`** *(planned)* | target **135–165 tok/s** | — | Zero-sync decode + `command_graph` + `ROWS_PER_SG=2` MoE |
 | **Battlemage `v1.0.5`** *(planned)* | target **200–300+ tok/s** | — | Native `blk.40` MTP + suffix n-gram + W4A8 verify |
 
@@ -33,13 +33,12 @@
 
 ## 3. Six-Phase Master Plan
 
-### Phase 1 — `v0.9.0`: Instant Boot, Zero-Waste TTFT & Pinned Spillover *(WIP ~95% coded)*
+### Phase 1 — `v0.9.0`: Instant Boot, Zero-Waste TTFT & Pinned Spillover *(COMPLETE & VERIFIED)*
 - [x] Update `.gitignore` for `*.bmgq4`.
 - [x] **Zero-waste CPU layer load** (`qwen4_cpu.h/.cpp`): skip FP32 dequant for GPU-resident 2D matrices, fix `moe_ffn_layer` shared-expert guard, clear cached layers on backend swap. *(Verified: CPU **8/8** `-Werror` pass!)*
-- [x] **Parallel resident transcode + `.bmgq4` disk caches + 8-slot VRAM scratch ring + 16 GB-safe pinned spillover pool** (`qwen4_gpu.cpp`): Win32 64-bit `LargeBinaryFile`, `BMGR0001` & `BMGE0001` caches, FNV-1a fingerprint, adaptive `<=2.5 GiB` `PinnedBuf` LRU pool, 4-tier `moe_hc_dev_step`, destructor stats. *(Compiled cleanly; 9/10 SYCL AOT tests pass; `test_qwen4_gpu_parity` `cos_sim=0.92424`, `reset_diff=0`!)*
-- [ ] **Finish debugging** `test_qwen4_bmg_cache` (`max_diff=1.30728`, `argmax 53==53` — diagnostic already wired in `tests/test_qwen4.cpp`).
-- [ ] Run full test suites (CPU 8/8, SYCL AOT 10/10) and 5 real Arc B580 Qwen4-35B-A3B benchmarks; record measured numbers here and in `index.html`.
-- [ ] Commit & push `v0.9.0` to HQ `experimental`.
+- [x] **Parallel resident transcode + `.bmgq4` disk caches + 8-slot VRAM scratch ring + 16 GB-safe pinned spillover pool** (`qwen4_gpu.cpp`): Win32 64-bit `LargeBinaryFile`, `BMGR0001` & `BMGE0001` caches, FNV-1a fingerprint, adaptive `<=2.5 GiB` `PinnedBuf` LRU pool, 4-tier `moe_hc_dev_step`, destructor stats. Fixed latent `hc_cap_*` reallocation bug in `ensure_hc_buffers`. *(Verified: CPU **8/8**, SYCL AOT **10/10**; `test_qwen4_gpu_parity` `cos_sim=0.92424`, `reset_diff=0`; `test_qwen4_bmg_cache` `max_diff=0` exact.)*
+- [x] **Real Arc B580 `Qwen4-35B-A3B-UD-Q4_K_M` benchmarks**: TTFT `11.5–15 s → 188–209 ms`; resident cache `618 ms` (10× faster); `6,170/10,240` experts cached (`10.4 GiB`); 4-tier spill hits active; 96-tok apples-to-apples `15.0 s → 545 ms` TTFT and `17.4 → 47.0 tok/s` decode; warm peak `96.2 tok/s`.
+- [x] Commit & push `v0.9.0` to HQ `experimental`.
 
 ### Phase 2 — `v0.9.5`: Zero-Sync Decode Pipeline *(Target: 135–165 tok/s warm)*
 - [ ] **GPU-side MoE router + device pointer table** (eliminates **~40 host syncs/token** — the single largest remaining latency bottleneck).
