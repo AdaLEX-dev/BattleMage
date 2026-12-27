@@ -192,7 +192,10 @@ Runtime::Runtime() : device_(select_best_device()) {}
 Runtime::~Runtime() = default;
 
 void Runtime::set_use_gpu(bool enable) {
-    use_gpu_ = enable;
+    if (use_gpu_ != enable) {
+        use_gpu_ = enable;
+        reset_kv_cache();
+    }
 }
 
 bool Runtime::using_gpu() const {
@@ -218,8 +221,77 @@ std::size_t Runtime::gpu_weight_bytes() const {
 #endif
 }
 
+void Runtime::reset_kv_cache() {
+    sequences_.clear();
+    kv_cache_.reset();
+}
+
+bool Runtime::init_kv_cache(std::size_t max_pages, std::size_t page_tokens) {
+    if (!model_ || !model_loaded_ || max_pages == 0 || page_tokens == 0) {
+        return false;
+    }
+    const std::int64_t embd_dim = model_->embedding_dim();
+    const std::int64_t n_layers = model_->n_layers();
+    const std::int64_t n_heads = model_->n_heads();
+    const std::int64_t n_kv_heads = model_->n_kv_heads() > 0 ? model_->n_kv_heads() : n_heads;
+    const std::int64_t head_dim = embd_dim / n_heads;
+    const std::size_t kv_dim = static_cast<std::size_t>(n_kv_heads * head_dim);
+
+    // Pool layout: [max_pages, n_layers, 2 (K,V), page_tokens, kv_dim] in FP16
+    const std::size_t page_bytes =
+        static_cast<std::size_t>(n_layers) * 2u * page_tokens * kv_dim * sizeof(std::uint16_t);
+    const std::size_t total_bytes = max_pages * page_bytes;
+
+    sequences_.clear();
+    kv_page_tokens_ = page_tokens;
+    kv_cache_ = std::make_unique<KVCache>(total_bytes, page_bytes);
+    return true;
+}
+
+bool Runtime::ensure_kv_cache() {
+    if (kv_cache_) return true;
+    return init_kv_cache(256, 16);
+}
+
+int Runtime::create_sequence() {
+    if (!ensure_kv_cache()) return -1;
+    int id = next_seq_id_++;
+    sequences_[id] = SequenceState{};
+    return id;
+}
+
+void Runtime::free_sequence(int seq_id) {
+    auto it = sequences_.find(seq_id);
+    if (it == sequences_.end()) return;
+    if (kv_cache_) {
+        for (std::int32_t phys : it->second.page_table) {
+            kv_cache_->free_page(phys);
+        }
+    }
+    sequences_.erase(it);
+}
+
+std::size_t Runtime::sequence_length(int seq_id) const {
+    auto it = sequences_.find(seq_id);
+    if (it == sequences_.end()) return 0;
+    return it->second.num_cached_tokens;
+}
+
+std::size_t Runtime::kv_free_pages() const {
+    return kv_cache_ ? kv_cache_->free_pages() : 0;
+}
+
+std::size_t Runtime::kv_total_pages() const {
+    return kv_cache_ ? kv_cache_->num_pages() : 0;
+}
+
+std::size_t Runtime::kv_page_tokens() const {
+    return kv_page_tokens_;
+}
+
 bool Runtime::load_model(const std::string& path) {
     gpu_weights_.reset();
+    reset_kv_cache();
     model_ = std::make_unique<Model>();
     if (!model_->load_from_gguf(path)) {
         std::cerr << "Runtime: failed to load model " << path << "\n";
@@ -616,6 +688,405 @@ bool Runtime::forward_cpu(const std::vector<std::int32_t>& tokens, std::vector<f
     return true;
 }
 
+bool Runtime::forward_batch_paged(const BatchStepInput& batch,
+                                  std::vector<std::vector<float>>& last_logits_per_seq) {
+    if (!model_ || !model_loaded_) return false;
+    const std::size_t B = batch.seq_ids.size();
+    if (B == 0 || B != batch.token_chunks.size()) return false;
+    if (!ensure_kv_cache()) return false;
+
+    const std::size_t page_tokens = kv_page_tokens_;
+
+    // Pre-validate sequences and compute total additional KV pages required BEFORE mutating state
+    std::size_t needed_pages = 0;
+    std::size_t num_rows = 0;
+    std::size_t max_pages_per_seq = 1;
+
+    for (std::size_t s = 0; s < B; ++s) {
+        auto it = sequences_.find(batch.seq_ids[s]);
+        if (it == sequences_.end() || batch.token_chunks[s].empty()) {
+            return false;
+        }
+        const std::size_t old_len = it->second.num_cached_tokens;
+        const std::size_t new_len = old_len + batch.token_chunks[s].size();
+        const std::size_t total_pages_needed = (new_len + page_tokens - 1) / page_tokens;
+        if (total_pages_needed > it->second.page_table.size()) {
+            needed_pages += total_pages_needed - it->second.page_table.size();
+        }
+        if (total_pages_needed > max_pages_per_seq) {
+            max_pages_per_seq = total_pages_needed;
+        }
+        num_rows += batch.token_chunks[s].size();
+    }
+
+    if (needed_pages > kv_cache_->free_pages()) {
+        return false;
+    }
+
+    // Allocate required pages and build flat row-tagged metadata
+    std::vector<std::int32_t> flat_tokens;
+    std::vector<std::int32_t> flat_positions;
+    std::vector<std::int32_t> flat_row_seq_ids;
+    std::vector<std::int32_t> flat_slot_pages;
+    std::vector<std::int32_t> flat_slot_offsets;
+    std::vector<std::size_t> last_row_index(B, 0);
+    std::vector<std::int32_t> block_tables(B * max_pages_per_seq, 0);
+
+    flat_tokens.reserve(num_rows);
+    flat_positions.reserve(num_rows);
+    flat_row_seq_ids.reserve(num_rows);
+    flat_slot_pages.reserve(num_rows);
+    flat_slot_offsets.reserve(num_rows);
+
+    for (std::size_t s = 0; s < B; ++s) {
+        auto& seq = sequences_.at(batch.seq_ids[s]);
+        const auto& chunk = batch.token_chunks[s];
+        const std::size_t old_len = seq.num_cached_tokens;
+        const std::size_t new_len = old_len + chunk.size();
+        const std::size_t total_pages_needed = (new_len + page_tokens - 1) / page_tokens;
+
+        while (seq.page_table.size() < total_pages_needed) {
+            int p = kv_cache_->allocate_page();
+            if (p < 0) return false;
+            seq.page_table.push_back(p);
+        }
+        for (std::size_t lp = 0; lp < seq.page_table.size(); ++lp) {
+            block_tables[s * max_pages_per_seq + lp] = seq.page_table[lp];
+        }
+        for (std::size_t i = 0; i < chunk.size(); ++i) {
+            const std::size_t pos = old_len + i;
+            flat_tokens.push_back(chunk[i]);
+            flat_positions.push_back(static_cast<std::int32_t>(pos));
+            flat_row_seq_ids.push_back(static_cast<std::int32_t>(s));
+            flat_slot_pages.push_back(seq.page_table[pos / page_tokens]);
+            flat_slot_offsets.push_back(static_cast<std::int32_t>(pos % page_tokens));
+        }
+        last_row_index[s] = flat_tokens.size() - 1;
+    }
+
+#ifdef BATTLEMAGE_USE_SYCL
+    if (using_gpu() && kv_cache_->is_device()) {
+        if (!ensure_gpu_weights()) return false;
+        const auto& gw = *gpu_weights_;
+        const std::size_t embd_dim = static_cast<std::size_t>(gw.embd_dim);
+        const std::size_t n_layers = gw.layers.size();
+        const std::size_t n_heads = static_cast<std::size_t>(gw.n_heads);
+        const std::size_t n_kv_heads = static_cast<std::size_t>(gw.n_kv_heads);
+        const std::size_t head_dim = static_cast<std::size_t>(gw.head_dim);
+        const std::size_t kv_dim = n_kv_heads * head_dim;
+        const std::size_t vocab_size = static_cast<std::size_t>(gw.vocab_size);
+
+        std::size_t max_ffn_dim = embd_dim;
+        for (const auto& lw : gw.layers) {
+            if (lw.has_ffn && static_cast<std::size_t>(lw.ffn_dim) > max_ffn_dim) {
+                max_ffn_dim = static_cast<std::size_t>(lw.ffn_dim);
+            }
+        }
+
+        Buffer tok_buf(num_rows * sizeof(std::int32_t));
+        Buffer pos_buf(num_rows * sizeof(std::int32_t));
+        Buffer rseq_buf(num_rows * sizeof(std::int32_t));
+        Buffer spage_buf(num_rows * sizeof(std::int32_t));
+        Buffer soff_buf(num_rows * sizeof(std::int32_t));
+        Buffer bt_buf(block_tables.size() * sizeof(std::int32_t));
+
+        tok_buf.host_to_device(flat_tokens.data(), tok_buf.size());
+        pos_buf.host_to_device(flat_positions.data(), pos_buf.size());
+        rseq_buf.host_to_device(flat_row_seq_ids.data(), rseq_buf.size());
+        spage_buf.host_to_device(flat_slot_pages.data(), spage_buf.size());
+        soff_buf.host_to_device(flat_slot_offsets.data(), soff_buf.size());
+        bt_buf.host_to_device(block_tables.data(), bt_buf.size());
+
+        Buffer hidden(num_rows * embd_dim * sizeof(float));
+        Buffer normed(num_rows * embd_dim * sizeof(float));
+        Buffer normed_f16(num_rows * embd_dim * sizeof(std::uint16_t));
+        Buffer q_buf(num_rows * embd_dim * sizeof(float));
+        Buffer k_buf(num_rows * kv_dim * sizeof(float));
+        Buffer v_buf(num_rows * kv_dim * sizeof(float));
+        Buffer attn_out(num_rows * embd_dim * sizeof(float));
+        Buffer attn_out_f16(num_rows * embd_dim * sizeof(std::uint16_t));
+        Buffer attn_proj(num_rows * embd_dim * sizeof(float));
+
+        Buffer ffn_gate(num_rows * max_ffn_dim * sizeof(float));
+        Buffer ffn_up(num_rows * max_ffn_dim * sizeof(float));
+        Buffer ffn_act(num_rows * max_ffn_dim * sizeof(float));
+        Buffer ffn_act_f16(num_rows * max_ffn_dim * sizeof(std::uint16_t));
+        Buffer ffn_down(num_rows * embd_dim * sizeof(float));
+        Buffer logits_buf(num_rows * vocab_size * sizeof(float));
+
+        auto* hidden_p = static_cast<float*>(hidden.data());
+        auto* normed_p = static_cast<float*>(normed.data());
+        auto* normed_f16_p = static_cast<std::uint16_t*>(normed_f16.data());
+        auto* q_p = static_cast<float*>(q_buf.data());
+        auto* k_p = static_cast<float*>(k_buf.data());
+        auto* v_p = static_cast<float*>(v_buf.data());
+        auto* attn_out_p = static_cast<float*>(attn_out.data());
+        auto* attn_out_f16_p = static_cast<std::uint16_t*>(attn_out_f16.data());
+        auto* attn_proj_p = static_cast<float*>(attn_proj.data());
+        auto* ffn_gate_p = static_cast<float*>(ffn_gate.data());
+        auto* ffn_up_p = static_cast<float*>(ffn_up.data());
+        auto* ffn_act_p = static_cast<float*>(ffn_act.data());
+        auto* ffn_act_f16_p = static_cast<std::uint16_t*>(ffn_act_f16.data());
+        auto* ffn_down_p = static_cast<float*>(ffn_down.data());
+        auto* logits_p = static_cast<float*>(logits_buf.data());
+        auto* kv_pool_p = static_cast<std::uint16_t*>(kv_cache_->pool_base());
+
+        kernel_embedding_f32(
+            static_cast<const std::int32_t*>(tok_buf.data()),
+            static_cast<const float*>(gw.token_embd_f32.data()),
+            hidden_p, num_rows, embd_dim, vocab_size);
+
+        for (std::size_t layer = 0; layer < n_layers; ++layer) {
+            const auto& lw = gw.layers[layer];
+            const float* an_p = lw.attn_norm.data()
+                ? static_cast<const float*>(lw.attn_norm.data()) : nullptr;
+            kernel_rms_norm_f32(hidden_p, normed_p, an_p, num_rows, embd_dim, 1e-5f);
+            kernel_f32_to_f16(normed_p, normed_f16_p, num_rows * embd_dim);
+
+            dispatch_linear_gpu(normed_f16_p, lw.wq, q_p, num_rows);
+            dispatch_linear_gpu(normed_f16_p, lw.wk, k_p, num_rows);
+            dispatch_linear_gpu(normed_f16_p, lw.wv, v_p, num_rows);
+
+            kernel_rope_batched_f32(
+                q_p, k_p, static_cast<const std::int32_t*>(pos_buf.data()),
+                num_rows, n_heads, n_kv_heads, head_dim, gw.rope_theta);
+
+            kernel_kv_cache_write_f16(
+                k_p, v_p, kv_pool_p,
+                static_cast<const std::int32_t*>(spage_buf.data()),
+                static_cast<const std::int32_t*>(soff_buf.data()),
+                num_rows, layer, n_layers, page_tokens, n_kv_heads, head_dim);
+
+            kernel_paged_attention_f32(
+                q_p, kv_pool_p,
+                static_cast<const std::int32_t*>(rseq_buf.data()),
+                static_cast<const std::int32_t*>(pos_buf.data()),
+                static_cast<const std::int32_t*>(bt_buf.data()),
+                attn_out_p, num_rows, max_pages_per_seq,
+                layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim);
+
+            kernel_f32_to_f16(attn_out_p, attn_out_f16_p, num_rows * embd_dim);
+            dispatch_linear_gpu(attn_out_f16_p, lw.wo, attn_proj_p, num_rows);
+            kernel_add_f32(hidden_p, attn_proj_p, num_rows * embd_dim);
+
+            if (!lw.has_ffn) continue;
+
+            const std::size_t ffn_dim = static_cast<std::size_t>(lw.ffn_dim);
+            const float* fn_p = lw.ffn_norm.data()
+                ? static_cast<const float*>(lw.ffn_norm.data()) : nullptr;
+            kernel_rms_norm_f32(hidden_p, normed_p, fn_p, num_rows, embd_dim, 1e-5f);
+            kernel_f32_to_f16(normed_p, normed_f16_p, num_rows * embd_dim);
+
+            dispatch_linear_gpu(normed_f16_p, lw.w_gate, ffn_gate_p, num_rows);
+            dispatch_linear_gpu(normed_f16_p, lw.w_up, ffn_up_p, num_rows);
+            kernel_swiglu_f32(ffn_gate_p, ffn_up_p, ffn_act_p, num_rows * ffn_dim);
+            kernel_f32_to_f16(ffn_act_p, ffn_act_f16_p, num_rows * ffn_dim);
+            dispatch_linear_gpu(ffn_act_f16_p, lw.w_down, ffn_down_p, num_rows);
+            kernel_add_f32(hidden_p, ffn_down_p, num_rows * embd_dim);
+        }
+
+        const float* out_n_p = gw.output_norm_f32.data()
+            ? static_cast<const float*>(gw.output_norm_f32.data()) : nullptr;
+        kernel_rms_norm_f32(hidden_p, normed_p, out_n_p, num_rows, embd_dim, 1e-5f);
+        kernel_f32_to_f16(normed_p, normed_f16_p, num_rows * embd_dim);
+        dispatch_linear_gpu(normed_f16_p, gw.lm_head, logits_p, num_rows);
+
+        device_synchronize();
+
+        std::vector<float> all_logits(num_rows * vocab_size);
+        logits_buf.device_to_host(all_logits.data(), all_logits.size() * sizeof(float));
+
+        last_logits_per_seq.resize(B);
+        for (std::size_t s = 0; s < B; ++s) {
+            const std::size_t r = last_row_index[s];
+            last_logits_per_seq[s].assign(
+                all_logits.begin() + static_cast<std::ptrdiff_t>(r * vocab_size),
+                all_logits.begin() + static_cast<std::ptrdiff_t>((r + 1) * vocab_size));
+            sequences_.at(batch.seq_ids[s]).num_cached_tokens += batch.token_chunks[s].size();
+        }
+        return true;
+    }
+#endif
+
+    // CPU reference paged KV path (identical layout & semantics)
+    const std::size_t embd_dim = static_cast<std::size_t>(model_->embedding_dim());
+    const std::size_t n_layers = static_cast<std::size_t>(model_->n_layers());
+    const std::size_t n_heads = static_cast<std::size_t>(model_->n_heads());
+    const std::size_t n_kv_heads = static_cast<std::size_t>(
+        model_->n_kv_heads() > 0 ? model_->n_kv_heads() : model_->n_heads());
+    const std::size_t head_dim = embd_dim / n_heads;
+    const std::size_t kv_dim = n_kv_heads * head_dim;
+    const std::size_t kv_half_stride = page_tokens * kv_dim;
+    const std::size_t layer_stride = 2 * kv_half_stride;
+    const std::size_t page_stride = n_layers * layer_stride;
+    const std::size_t gqa_group = n_heads / n_kv_heads;
+
+    const auto* embd_t = model_->get_tensor("token_embd.weight");
+    const float* embd = tensor_as_f32(embd_t);
+    if (!embd) return false;
+    const std::size_t vocab_size = static_cast<std::size_t>(embd_t->shape()[0]);
+
+    auto* kv_pool_u16 = static_cast<std::uint16_t*>(kv_cache_->pool_base());
+
+    std::vector<float> hidden(num_rows * embd_dim, 0.0f);
+    for (std::size_t r = 0; r < num_rows; ++r) {
+        std::int32_t tok = flat_tokens[r];
+        if (tok >= 0 && static_cast<std::size_t>(tok) < vocab_size) {
+            std::memcpy(&hidden[r * embd_dim], embd + static_cast<std::size_t>(tok) * embd_dim,
+                        embd_dim * sizeof(float));
+        }
+    }
+
+    for (std::size_t layer = 0; layer < n_layers; ++layer) {
+        std::vector<float> normed(num_rows * embd_dim, 0.0f);
+        const float* attn_norm_w = tensor_as_f32(
+            find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "attn_norm.weight", "attention_norm.weight"));
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            CPUKernels::rms_norm_f32(&hidden[r * embd_dim], &normed[r * embd_dim], attn_norm_w, embd_dim, 1e-5f);
+        }
+
+        const float* wq = tensor_as_f32(find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "attn_q.weight", "attention_wq.weight"));
+        const float* wk = tensor_as_f32(find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "attn_k.weight", "attention_wk.weight"));
+        const float* wv = tensor_as_f32(find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "attn_v.weight", "attention_wv.weight"));
+        const float* wo = tensor_as_f32(find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "attn_output.weight", "attention_wo.weight"));
+        if (!wq || !wk || !wv || !wo) return false;
+
+        std::vector<float> q(num_rows * embd_dim, 0.0f);
+        std::vector<float> k(num_rows * kv_dim, 0.0f);
+        std::vector<float> v(num_rows * kv_dim, 0.0f);
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            CPUKernels::linear_f32(&normed[r * embd_dim], wq, nullptr, &q[r * embd_dim], embd_dim, embd_dim);
+            CPUKernels::linear_f32(&normed[r * embd_dim], wk, nullptr, &k[r * kv_dim], embd_dim, kv_dim);
+            CPUKernels::linear_f32(&normed[r * embd_dim], wv, nullptr, &v[r * kv_dim], embd_dim, kv_dim);
+        }
+
+        // Batched RoPE
+        const std::size_t half = head_dim / 2;
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            const float pos = static_cast<float>(flat_positions[r]);
+            for (std::size_t i = 0; i < half; ++i) {
+                const float theta = pos / std::pow(model_->rope_theta(), (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+                const float cos_t = std::cos(theta);
+                const float sin_t = std::sin(theta);
+                for (std::size_t h = 0; h < n_heads; ++h) {
+                    float* qr = &q[r * embd_dim + h * head_dim];
+                    float q0 = qr[i], q1 = qr[i + half];
+                    qr[i] = q0 * cos_t - q1 * sin_t;
+                    qr[i + half] = q0 * sin_t + q1 * cos_t;
+                }
+                for (std::size_t h = 0; h < n_kv_heads; ++h) {
+                    float* kr = &k[r * kv_dim + h * head_dim];
+                    float k0 = kr[i], k1 = kr[i + half];
+                    kr[i] = k0 * cos_t - k1 * sin_t;
+                    kr[i + half] = k0 * sin_t + k1 * cos_t;
+                }
+            }
+        }
+
+        // Write K/V to paged FP16 pool
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            const std::size_t phys_page = static_cast<std::size_t>(flat_slot_pages[r]);
+            const std::size_t offset = static_cast<std::size_t>(flat_slot_offsets[r]);
+            const std::size_t base = phys_page * page_stride + layer * layer_stride + offset * kv_dim;
+            for (std::size_t d = 0; d < kv_dim; ++d) {
+                kv_pool_u16[base + d] = f32_to_fp16_bits(k[r * kv_dim + d]);
+                kv_pool_u16[base + kv_half_stride + d] = f32_to_fp16_bits(v[r * kv_dim + d]);
+            }
+        }
+
+        // Paged causal GQA attention
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        std::vector<float> attn_out(num_rows * embd_dim, 0.0f);
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            const std::size_t seq_id = static_cast<std::size_t>(flat_row_seq_ids[r]);
+            const std::size_t q_pos = static_cast<std::size_t>(flat_positions[r]);
+            const std::int32_t* bt = block_tables.data() + seq_id * max_pages_per_seq;
+            std::vector<float> scores(q_pos + 1);
+            for (std::size_t h = 0; h < n_heads; ++h) {
+                const std::size_t kv_h = h / gqa_group;
+                const float* qv = &q[r * embd_dim + h * head_dim];
+                float max_s = -1e30f;
+                for (std::size_t kp = 0; kp <= q_pos; ++kp) {
+                    const std::size_t phys = static_cast<std::size_t>(bt[kp / page_tokens]);
+                    const std::size_t off = kp % page_tokens;
+                    const std::size_t base = phys * page_stride + layer * layer_stride + off * kv_dim + kv_h * head_dim;
+                    float dot = 0.0f;
+                    for (std::size_t d = 0; d < head_dim; ++d) {
+                        dot += qv[d] * fp16_bits_to_f32(kv_pool_u16[base + d]);
+                    }
+                    float sc = dot * scale;
+                    scores[kp] = sc;
+                    if (sc > max_s) max_s = sc;
+                }
+                float sum = 0.0f;
+                for (std::size_t kp = 0; kp <= q_pos; ++kp) {
+                    scores[kp] = std::exp(scores[kp] - max_s);
+                    sum += scores[kp];
+                }
+                float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+                float* ov = &attn_out[r * embd_dim + h * head_dim];
+                for (std::size_t d = 0; d < head_dim; ++d) {
+                    float acc = 0.0f;
+                    for (std::size_t kp = 0; kp <= q_pos; ++kp) {
+                        const std::size_t phys = static_cast<std::size_t>(bt[kp / page_tokens]);
+                        const std::size_t off = kp % page_tokens;
+                        const std::size_t vb = phys * page_stride + layer * layer_stride + kv_half_stride + off * kv_dim + kv_h * head_dim;
+                        acc += scores[kp] * fp16_bits_to_f32(kv_pool_u16[vb + d]);
+                    }
+                    ov[d] = acc * inv;
+                }
+            }
+        }
+
+        std::vector<float> attn_proj(num_rows * embd_dim, 0.0f);
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            CPUKernels::linear_f32(&attn_out[r * embd_dim], wo, nullptr, &attn_proj[r * embd_dim], embd_dim, embd_dim);
+        }
+        for (std::size_t i = 0; i < num_rows * embd_dim; ++i) hidden[i] += attn_proj[i];
+
+        std::fill(normed.begin(), normed.end(), 0.0f);
+        const float* ffn_norm_w = tensor_as_f32(
+            find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "ffn_norm.weight", "ffn_norm.weight"));
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            CPUKernels::rms_norm_f32(&hidden[r * embd_dim], &normed[r * embd_dim], ffn_norm_w, embd_dim, 1e-5f);
+        }
+
+        const auto* w_up_t = find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "ffn_up.weight", "feed_forward_w1.weight");
+        const auto* w_gate_t = find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "ffn_gate.weight", "feed_forward_w2.weight");
+        const auto* w_down_t = find_layer_tensor(*model_, static_cast<std::int64_t>(layer), "ffn_down.weight", "feed_forward_w3.weight");
+        const float* w_up = tensor_as_f32(w_up_t);
+        const float* w_gate = tensor_as_f32(w_gate_t);
+        const float* w_down = tensor_as_f32(w_down_t);
+        if (!w_up || !w_gate || !w_down) continue;
+
+        const std::size_t ffn_dim = static_cast<std::size_t>(w_up_t->shape()[0]);
+        std::vector<float> ffn_up(ffn_dim), ffn_gate(ffn_dim), ffn_act(ffn_dim), ffn_down(embd_dim);
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            CPUKernels::linear_f32(&normed[r * embd_dim], w_up, nullptr, ffn_up.data(), embd_dim, ffn_dim);
+            CPUKernels::linear_f32(&normed[r * embd_dim], w_gate, nullptr, ffn_gate.data(), embd_dim, ffn_dim);
+            for (std::size_t d = 0; d < ffn_dim; ++d) {
+                float g = ffn_gate[d];
+                ffn_act[d] = (g / (1.0f + std::exp(-g))) * ffn_up[d];
+            }
+            CPUKernels::linear_f32(ffn_act.data(), w_down, nullptr, ffn_down.data(), ffn_dim, embd_dim);
+            for (std::size_t d = 0; d < embd_dim; ++d) hidden[r * embd_dim + d] += ffn_down[d];
+        }
+    }
+
+    const float* final_norm_w = tensor_as_f32(find_norm_tensor(*model_));
+    const float* lm_head = tensor_as_f32(find_lm_head_tensor(*model_));
+    last_logits_per_seq.resize(B);
+    std::vector<float> fn(embd_dim);
+    for (std::size_t s = 0; s < B; ++s) {
+        const std::size_t r = last_row_index[s];
+        CPUKernels::rms_norm_f32(&hidden[r * embd_dim], fn.data(), final_norm_w, embd_dim, 1e-5f);
+        last_logits_per_seq[s].assign(vocab_size, 0.0f);
+        CPUKernels::linear_f32(fn.data(), lm_head, nullptr, last_logits_per_seq[s].data(), embd_dim, vocab_size);
+        sequences_.at(batch.seq_ids[s]).num_cached_tokens += batch.token_chunks[s].size();
+    }
+    return true;
+}
+
 bool Runtime::forward_tokens(const std::vector<std::int32_t>& tokens, std::vector<float>& logits) {
     if (using_gpu()) {
         return forward_gpu(tokens, logits);
@@ -667,27 +1138,39 @@ std::string Runtime::generate(const std::string& prompt, int max_new_tokens,
     }
 
     auto tokens = tokenizer_->encode(prompt);
-    std::vector<std::int32_t> generated = tokens;
+    if (tokens.empty() || max_new_tokens <= 0) {
+        return prompt;
+    }
+
+    int seq_id = create_sequence();
+    if (seq_id < 0) {
+        std::cerr << "Runtime: failed to allocate KV sequence\n";
+        return prompt;
+    }
 
     std::string result = prompt;
+    std::vector<std::int32_t> step_tokens = tokens;
 
     for (int i = 0; i < max_new_tokens; ++i) {
-        std::vector<float> logits;
-        if (!forward_tokens(generated, logits)) {
-            std::cerr << "Runtime: forward failed at step " << i << "\n";
+        BatchStepInput batch;
+        batch.seq_ids.push_back(seq_id);
+        batch.token_chunks.push_back(step_tokens);
+
+        std::vector<std::vector<float>> logits_per_seq;
+        if (!forward_batch_paged(batch, logits_per_seq) || logits_per_seq.empty()) {
+            std::cerr << "Runtime: paged forward failed at step " << i << "\n";
             break;
         }
 
-        int vocab_size = static_cast<int>(logits.size() / generated.size());
-        const float* last_logits = &logits[(generated.size() - 1) * vocab_size];
-        int next_token = sample_token(last_logits, vocab_size, params);
-
+        const auto& last_logits = logits_per_seq[0];
+        int next_token = sample_token(last_logits.data(), static_cast<int>(last_logits.size()), params);
         if (next_token == tokenizer_->eos_id()) break;
 
-        generated.push_back(next_token);
         result += tokenizer_->id_to_token_str(next_token);
+        step_tokens = {next_token};
     }
 
+    free_sequence(seq_id);
     return result;
 }
 

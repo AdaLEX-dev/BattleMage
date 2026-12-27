@@ -85,4 +85,34 @@ void kernel_linear_fp8_f16_f32(const std::uint16_t* x, const std::uint8_t* w_fp8
                                const float* w_row_scales, const float* bias, float* y,
                                std::size_t m, std::size_t in_features, std::size_t out_features);
 
+// ----- M5 Paged KV Cache & Continuous Batching kernels -----
+
+// Batched strided RoPE with per-row absolute positions[num_rows]
+void kernel_rope_batched_f32(float* q, float* k, const std::int32_t* positions,
+                             std::size_t num_rows, std::size_t n_heads,
+                             std::size_t n_kv_heads, std::size_t head_dim,
+                             float rope_theta = 10000.0f);
+
+// Append K/V rows into paged FP16 KV pool:
+// Pool layout: [num_pages, n_layers, 2 (K=0, V=1), page_tokens, n_kv_heads, head_dim]
+void kernel_kv_cache_write_f16(const float* k_in, const float* v_in,
+                               std::uint16_t* kv_pool_f16,
+                               const std::int32_t* slot_pages,
+                               const std::int32_t* slot_offsets,
+                               std::size_t num_rows, std::size_t layer,
+                               std::size_t n_layers, std::size_t page_tokens,
+                               std::size_t n_kv_heads, std::size_t head_dim);
+
+// Unified Causal GQA PagedAttention (solo decode, multi-token prefill, mixed continuous batches)
+void kernel_paged_attention_f32(const float* q, const std::uint16_t* kv_pool_f16,
+                                const std::int32_t* row_seq_ids,
+                                const std::int32_t* row_positions,
+                                const std::int32_t* block_tables,
+                                float* out,
+                                std::size_t num_rows, std::size_t max_pages_per_seq,
+                                std::size_t layer, std::size_t n_layers,
+                                std::size_t page_tokens,
+                                std::size_t n_heads, std::size_t n_kv_heads,
+                                std::size_t head_dim);
+
 } // namespace battlemage

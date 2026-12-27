@@ -82,3 +82,21 @@ target_include_directories(battlemage-test-gpu-inference PRIVATE
     ${CMAKE_SOURCE_DIR}/battlemage-kernels/include
 )
 add_test(NAME battlemage-test-gpu-inference COMMAND battlemage-test-gpu-inference)
+
+add_executable(battlemage-test-paged-kv
+    test_paged_kv.cpp
+)
+target_link_libraries(battlemage-test-paged-kv PRIVATE
+    battlemage-core
+    battlemage-runtime
+    battlemage-gguf
+    battlemage-cpu
+    battlemage-kernels
+)
+target_include_directories(battlemage-test-paged-kv PRIVATE
+    ${CMAKE_SOURCE_DIR}/battlemage-runtime/include
+    ${CMAKE_SOURCE_DIR}/battlemage-cpu/include
+    ${CMAKE_SOURCE_DIR}/battlemage-gguf/include
+    ${CMAKE_SOURCE_DIR}/battlemage-kernels/include
+)
+add_test(NAME battlemage-test-paged-kv COMMAND battlemage-test-paged-kv)

@@ -126,30 +126,30 @@ void Buffer::device_to_host(void* dst, std::size_t bytes) const {
     std::memcpy(dst, ptr_, bytes);
 }
 
-// ----- KVCache -----
+// ----- KVCache (contiguous GPU USM pool when SYCL GPU is active) -----
 
 KVCache::KVCache(std::size_t total_bytes, std::size_t page_bytes)
     : page_bytes_(page_bytes), free_count_(0) {
+    if (page_bytes == 0) throw std::runtime_error("KVCache: page_bytes must be > 0");
     std::size_t num_pages = total_bytes / page_bytes;
     if (num_pages == 0) throw std::runtime_error("KVCache: total_bytes < page_bytes");
+
+    pool_ = Buffer(num_pages * page_bytes_);
+    auto* base = static_cast<std::uint8_t*>(pool_.data());
 
     pages_.reserve(num_pages);
     for (std::size_t i = 0; i < num_pages; ++i) {
         Page p;
         p.size = page_bytes_;
-        p.ptr = std::malloc(page_bytes_);
-        if (!p.ptr) throw std::runtime_error("KVCache: failed to allocate page");
+        p.ptr = base + i * page_bytes_;
         p.free = true;
+        p.ref_count = 0;
         pages_.push_back(std::move(p));
         ++free_count_;
     }
 }
 
-KVCache::~KVCache() {
-    for (auto& p : pages_) {
-        if (p.ptr) std::free(p.ptr);
-    }
-}
+KVCache::~KVCache() = default;
 
 int KVCache::allocate_page() {
     for (std::size_t i = 0; i < pages_.size(); ++i) {
@@ -163,6 +163,14 @@ int KVCache::allocate_page() {
     return -1; // no free pages
 }
 
+void KVCache::retain_page(int index) {
+    if (index < 0 || index >= static_cast<int>(pages_.size())) return;
+    auto& p = pages_[index];
+    if (!p.free) {
+        ++p.ref_count;
+    }
+}
+
 void KVCache::free_page(int index) {
     if (index < 0 || index >= static_cast<int>(pages_.size())) return;
     auto& p = pages_[index];
@@ -173,6 +181,13 @@ void KVCache::free_page(int index) {
 }
 
 KVCache::Page& KVCache::page_at(int index) {
+    if (index < 0 || index >= static_cast<int>(pages_.size())) {
+        throw std::runtime_error("KVCache: page index out of range");
+    }
+    return pages_[index];
+}
+
+const KVCache::Page& KVCache::page_at(int index) const {
     if (index < 0 || index >= static_cast<int>(pages_.size())) {
         throw std::runtime_error("KVCache: page index out of range");
     }

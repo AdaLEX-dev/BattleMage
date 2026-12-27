@@ -1098,4 +1098,183 @@ void kernel_linear_fp8_f16_f32(const std::uint16_t* x, const std::uint8_t* w_fp8
     }
 }
 
+// =========================================================================
+// M5: Paged KV Cache & Continuous Batching Kernels
+// =========================================================================
+
+void kernel_rope_batched_f32(float* q_ptr, float* k_ptr, const std::int32_t* positions,
+                             std::size_t num_rows, std::size_t n_heads,
+                             std::size_t n_kv_heads, std::size_t head_dim,
+                             float rope_theta) {
+    const std::size_t half = head_dim / 2;
+    const std::size_t max_h = std::max(n_heads, n_kv_heads);
+    const std::size_t total = num_rows * max_h * half;
+    if (total == 0) return;
+
+    auto& q = get_sycl_queue();
+    const std::size_t q_stride = n_heads * head_dim;
+    const std::size_t k_stride = n_kv_heads * head_dim;
+
+    q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx_id) {
+        const std::size_t idx = idx_id[0];
+        const std::size_t i = idx % half;
+        const std::size_t tmp = idx / half;
+        const std::size_t h = tmp % max_h;
+        const std::size_t row = tmp / max_h;
+
+        const float pos = static_cast<float>(positions[row]);
+        const float freq = sycl::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+        const float theta = pos / freq;
+        const float cos_t = sycl::cos(theta);
+        const float sin_t = sycl::sin(theta);
+
+        if (h < n_heads) {
+            float* qr = q_ptr + row * q_stride + h * head_dim;
+            const float q0 = qr[i];
+            const float q1 = qr[i + half];
+            qr[i] = q0 * cos_t - q1 * sin_t;
+            qr[i + half] = q0 * sin_t + q1 * cos_t;
+        }
+        if (h < n_kv_heads) {
+            float* kr = k_ptr + row * k_stride + h * head_dim;
+            const float k0 = kr[i];
+            const float k1 = kr[i + half];
+            kr[i] = k0 * cos_t - k1 * sin_t;
+            kr[i + half] = k0 * sin_t + k1 * cos_t;
+        }
+    });
+}
+
+void kernel_kv_cache_write_f16(const float* k_in, const float* v_in,
+                               std::uint16_t* kv_pool_f16,
+                               const std::int32_t* slot_pages,
+                               const std::int32_t* slot_offsets,
+                               std::size_t num_rows, std::size_t layer,
+                               std::size_t n_layers, std::size_t page_tokens,
+                               std::size_t n_kv_heads, std::size_t head_dim) {
+    const std::size_t kv_dim = n_kv_heads * head_dim;
+    const std::size_t total = num_rows * kv_dim;
+    if (total == 0) return;
+
+    auto& q = get_sycl_queue();
+    auto* pool_h = reinterpret_cast<sycl::half*>(kv_pool_f16);
+    const std::size_t kv_half_stride = page_tokens * kv_dim;
+    const std::size_t layer_stride = 2 * kv_half_stride;
+    const std::size_t page_stride = n_layers * layer_stride;
+
+    q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx_id) {
+        const std::size_t idx = idx_id[0];
+        const std::size_t row = idx / kv_dim;
+        const std::size_t d = idx % kv_dim;
+        const std::size_t phys_page = static_cast<std::size_t>(slot_pages[row]);
+        const std::size_t offset = static_cast<std::size_t>(slot_offsets[row]);
+        const std::size_t base = phys_page * page_stride + layer * layer_stride + offset * kv_dim + d;
+        pool_h[base] = static_cast<sycl::half>(k_in[idx]);
+        pool_h[base + kv_half_stride] = static_cast<sycl::half>(v_in[idx]);
+    });
+}
+
+void kernel_paged_attention_f32(const float* q_ptr, const std::uint16_t* kv_pool_f16,
+                                const std::int32_t* row_seq_ids,
+                                const std::int32_t* row_positions,
+                                const std::int32_t* block_tables,
+                                float* out,
+                                std::size_t num_rows, std::size_t max_pages_per_seq,
+                                std::size_t layer, std::size_t n_layers,
+                                std::size_t page_tokens,
+                                std::size_t n_heads, std::size_t n_kv_heads,
+                                std::size_t head_dim) {
+    if (num_rows == 0 || n_heads == 0 || n_kv_heads == 0 || head_dim == 0) return;
+    if (head_dim > 256) {
+        throw std::runtime_error("kernel_paged_attention_f32: head_dim > 256 not yet supported");
+    }
+
+    auto& q = get_sycl_queue();
+    const auto* pool_h = reinterpret_cast<const sycl::half*>(kv_pool_f16);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const std::size_t q_stride = n_heads * head_dim;
+    const std::size_t kv_dim = n_kv_heads * head_dim;
+    const std::size_t kv_half_stride = page_tokens * kv_dim;
+    const std::size_t layer_stride = 2 * kv_half_stride;
+    const std::size_t page_stride = n_layers * layer_stride;
+    const std::size_t gqa_group = n_heads / n_kv_heads;
+    const std::size_t total_pairs = num_rows * n_heads;
+
+    constexpr std::size_t SG_SIZE = 16;
+    constexpr std::size_t PAIRS_PER_WG = 8;
+    constexpr std::size_t LOCAL_SIZE = SG_SIZE * PAIRS_PER_WG;
+    constexpr std::size_t MAX_R = 16;
+    const std::size_t num_wg = ceil_div(total_pairs, PAIRS_PER_WG);
+
+    sycl::nd_range<1> range(sycl::range<1>(num_wg * LOCAL_SIZE), sycl::range<1>(LOCAL_SIZE));
+
+    q.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+        auto sg = item.get_sub_group();
+        const std::size_t sg_id = sg.get_group_id()[0];
+        const std::size_t lane = sg.get_local_id()[0];
+        const std::size_t pair_idx = item.get_group(0) * PAIRS_PER_WG + sg_id;
+        if (pair_idx >= total_pairs) return;
+
+        const std::size_t row = pair_idx / n_heads;
+        const std::size_t h = pair_idx % n_heads;
+        const std::size_t kv_h = h / gqa_group;
+        const std::size_t seq_id = static_cast<std::size_t>(row_seq_ids[row]);
+        const std::size_t q_pos = static_cast<std::size_t>(row_positions[row]);
+
+        const float* q_vec = q_ptr + row * q_stride + h * head_dim;
+        float q_reg[MAX_R];
+        float acc[MAX_R];
+        for (std::size_t r = 0; r < MAX_R; ++r) {
+            const std::size_t d = r * SG_SIZE + lane;
+            q_reg[r] = (d < head_dim) ? q_vec[d] : 0.0f;
+            acc[r] = 0.0f;
+        }
+
+        const std::int32_t* bt = block_tables + seq_id * max_pages_per_seq;
+        float m_i = -std::numeric_limits<float>::infinity();
+        float l_i = 0.0f;
+
+        for (std::size_t k_pos = 0; k_pos <= q_pos; ++k_pos) {
+            const std::size_t logical_page = k_pos / page_tokens;
+            const std::size_t in_page = k_pos % page_tokens;
+            const std::size_t phys_page = static_cast<std::size_t>(bt[logical_page]);
+            const std::size_t kv_base = phys_page * page_stride + layer * layer_stride +
+                                        in_page * kv_dim + kv_h * head_dim;
+            const sycl::half* k_vec = pool_h + kv_base;
+            const sycl::half* v_vec = k_vec + kv_half_stride;
+
+            float partial = 0.0f;
+            for (std::size_t r = 0; r < MAX_R; ++r) {
+                const std::size_t d = r * SG_SIZE + lane;
+                if (d < head_dim) {
+                    partial += q_reg[r] * static_cast<float>(k_vec[d]);
+                }
+            }
+            const float dot = sycl::reduce_over_group(sg, partial, sycl::plus<float>()) * scale;
+
+            const float m_new = sycl::fmax(m_i, dot);
+            const float alpha = sycl::exp(m_i - m_new);
+            const float p = sycl::exp(dot - m_new);
+            l_i = l_i * alpha + p;
+            m_i = m_new;
+
+            for (std::size_t r = 0; r < MAX_R; ++r) {
+                const std::size_t d = r * SG_SIZE + lane;
+                if (d < head_dim) {
+                    acc[r] = acc[r] * alpha + p * static_cast<float>(v_vec[d]);
+                }
+            }
+        }
+
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        float* out_vec = out + row * q_stride + h * head_dim;
+        for (std::size_t r = 0; r < MAX_R; ++r) {
+            const std::size_t d = r * SG_SIZE + lane;
+            if (d < head_dim) {
+                out_vec[d] = acc[r] * inv_l;
+            }
+        }
+    });
+}
+
 } // namespace battlemage

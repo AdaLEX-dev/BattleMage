@@ -49,16 +49,24 @@ public:
 
     KVCache(std::size_t total_bytes, std::size_t page_bytes);
     ~KVCache();
+    KVCache(const KVCache&) = delete;
+    KVCache& operator=(const KVCache&) = delete;
 
     int allocate_page();
+    void retain_page(int index);
     void free_page(int index);
 
     Page& page_at(int index);
+    const Page& page_at(int index) const;
     std::size_t page_size() const { return page_bytes_; }
     std::size_t num_pages() const { return pages_.size(); }
     std::size_t free_pages() const { return free_count_; }
+    void* pool_base() { return pool_.data(); }
+    const void* pool_base() const { return pool_.data(); }
+    bool is_device() const { return pool_.is_device(); }
 
 private:
+    Buffer pool_;
     std::vector<Page> pages_;
     std::size_t page_bytes_;
     std::size_t free_count_;

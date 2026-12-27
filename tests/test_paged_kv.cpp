@@ -1,0 +1,360 @@
+#include <battlemage/device.h>
+#include <battlemage/memory.h>
+#include "batch_scheduler.h"
+#include "gguf_reader.h"
+#include "runtime.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace battlemage;
+
+#define BM_CHECK(cond)                                                                             \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::cerr << "CHECK FAILED: " #cond " (" << __FILE__ << ":" << __LINE__ << ")\n";      \
+            std::exit(1);                                                                          \
+        }                                                                                          \
+    } while (0)
+
+namespace {
+
+struct KVEntry {
+    std::string key;
+    GGUFValueType type;
+    std::uint32_t u32 = 0;
+    float f32 = 0.0f;
+};
+
+struct TensorEntry {
+    std::string name;
+    std::vector<std::int64_t> dims;
+    std::vector<float> data;
+    std::uint64_t offset = 0;
+};
+
+std::uint64_t align32(std::uint64_t v) { return (v + 31u) & ~31u; }
+
+void write_pad32(std::ofstream& os) {
+    auto pos = static_cast<std::uint64_t>(os.tellp());
+    auto aligned = align32(pos);
+    for (std::uint64_t i = pos; i < aligned; ++i) {
+        char z = 0;
+        os.write(&z, 1);
+    }
+}
+
+void write_tiny_gguf(const std::filesystem::path& path,
+                     int vocab_size, int embd_dim, int n_layers,
+                     int n_heads, int n_kv_heads, int ffn_dim, int ctx_len) {
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> wdist(-0.08f, 0.08f);
+    std::uniform_real_distribution<float> ndist(0.8f, 1.2f);
+    auto make_rand = [&](std::size_t n, bool is_norm = false) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = is_norm ? ndist(rng) : wdist(rng);
+        return v;
+    };
+
+    std::vector<KVEntry> kvs = {
+        {"llama.context_length", GGUFValueType::UINT32, static_cast<std::uint32_t>(ctx_len), 0.0f},
+        {"llama.embedding_length", GGUFValueType::UINT32, static_cast<std::uint32_t>(embd_dim), 0.0f},
+        {"llama.block_count", GGUFValueType::UINT32, static_cast<std::uint32_t>(n_layers), 0.0f},
+        {"llama.attention.head_count", GGUFValueType::UINT32, static_cast<std::uint32_t>(n_heads), 0.0f},
+        {"llama.attention.head_count_kv", GGUFValueType::UINT32, static_cast<std::uint32_t>(n_kv_heads), 0.0f},
+        {"llama.feed_forward_length", GGUFValueType::UINT32, static_cast<std::uint32_t>(ffn_dim), 0.0f},
+        {"llama.rope.freq_base", GGUFValueType::FLOAT32, 0u, 10000.0f},
+    };
+
+    const int head_dim = embd_dim / n_heads;
+    const int kv_dim = n_kv_heads * head_dim;
+
+    std::vector<TensorEntry> tensors;
+    tensors.push_back({"token_embd.weight", {vocab_size, embd_dim}, make_rand(vocab_size * embd_dim), 0});
+    for (int l = 0; l < n_layers; ++l) {
+        std::string p = "blk." + std::to_string(l) + ".";
+        tensors.push_back({p + "attn_norm.weight", {embd_dim}, make_rand(embd_dim, true), 0});
+        tensors.push_back({p + "attn_q.weight", {embd_dim, embd_dim}, make_rand(embd_dim * embd_dim), 0});
+        tensors.push_back({p + "attn_k.weight", {kv_dim, embd_dim}, make_rand(kv_dim * embd_dim), 0});
+        tensors.push_back({p + "attn_v.weight", {kv_dim, embd_dim}, make_rand(kv_dim * embd_dim), 0});
+        tensors.push_back({p + "attn_output.weight", {embd_dim, embd_dim}, make_rand(embd_dim * embd_dim), 0});
+        tensors.push_back({p + "ffn_norm.weight", {embd_dim}, make_rand(embd_dim, true), 0});
+        tensors.push_back({p + "ffn_gate.weight", {ffn_dim, embd_dim}, make_rand(ffn_dim * embd_dim), 0});
+        tensors.push_back({p + "ffn_up.weight", {ffn_dim, embd_dim}, make_rand(ffn_dim * embd_dim), 0});
+        tensors.push_back({p + "ffn_down.weight", {embd_dim, ffn_dim}, make_rand(embd_dim * ffn_dim), 0});
+    }
+    tensors.push_back({"output_norm.weight", {embd_dim}, make_rand(embd_dim, true), 0});
+    tensors.push_back({"output.weight", {vocab_size, embd_dim}, make_rand(vocab_size * embd_dim), 0});
+
+    std::uint64_t offset = 0;
+    for (auto& t : tensors) {
+        t.offset = offset;
+        offset += t.data.size() * sizeof(float);
+        offset = align32(offset);
+    }
+
+    std::ofstream os(path, std::ios::binary);
+    BM_CHECK(os.is_open());
+    GGUFHeader hdr{0x46554747, 3, tensors.size(), kvs.size()};
+    os.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    for (const auto& kv : kvs) {
+        auto rt = static_cast<std::uint8_t>(kv.type);
+        os.write(reinterpret_cast<const char*>(&rt), 1);
+        auto klen = static_cast<std::uint32_t>(kv.key.size());
+        os.write(reinterpret_cast<const char*>(&klen), 4);
+        os.write(kv.key.data(), klen);
+        if (kv.type == GGUFValueType::UINT32) os.write(reinterpret_cast<const char*>(&kv.u32), 4);
+        else os.write(reinterpret_cast<const char*>(&kv.f32), 4);
+    }
+    write_pad32(os);
+    for (const auto& t : tensors) {
+        auto nlen = static_cast<std::uint32_t>(t.name.size());
+        os.write(reinterpret_cast<const char*>(&nlen), 4);
+        os.write(t.name.data(), nlen);
+        auto ndims = static_cast<std::uint32_t>(t.dims.size());
+        os.write(reinterpret_cast<const char*>(&ndims), 4);
+        for (auto d : t.dims) os.write(reinterpret_cast<const char*>(&d), 8);
+        auto rt = static_cast<std::uint32_t>(GGMLType::F32);
+        os.write(reinterpret_cast<const char*>(&rt), 4);
+        os.write(reinterpret_cast<const char*>(&t.offset), 8);
+    }
+    write_pad32(os);
+    for (const auto& t : tensors) {
+        os.write(reinterpret_cast<const char*>(t.data.data()),
+                 static_cast<std::streamsize>(t.data.size() * sizeof(float)));
+        write_pad32(os);
+    }
+}
+
+int argmax(const std::vector<float>& v) {
+    auto it = std::max_element(v.begin(), v.end());
+    return static_cast<int>(std::distance(v.begin(), it));
+}
+
+float max_abs_err(const std::vector<float>& a, const std::vector<float>& b) {
+    BM_CHECK(a.size() == b.size());
+    float e = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        BM_CHECK(std::isfinite(a[i]) && std::isfinite(b[i]));
+        e = std::max(e, std::fabs(a[i] - b[i]));
+    }
+    return e;
+}
+
+void test_incremental_paged_exactness(Runtime& rt, int vocab_size) {
+    std::cout << "=== Test 1: Incremental Paged KV Decode Exactness (page_tokens=2) ===\n";
+    BM_CHECK(rt.init_kv_cache(16, 2));
+
+    const std::vector<std::int32_t> full_tokens = {1, 5, 12, 7, 3, 9};
+    std::vector<float> full_logits;
+    BM_CHECK(rt.forward_tokens(full_tokens, full_logits));
+    std::vector<float> full_last(
+        full_logits.end() - vocab_size, full_logits.end());
+
+    int seq = rt.create_sequence();
+    BM_CHECK(seq >= 0);
+    std::vector<std::vector<float>> out;
+    BM_CHECK(rt.forward_batch_paged({{seq}, {{1, 5, 12, 7}}}, out));
+    BM_CHECK(rt.sequence_length(seq) == 4);
+    BM_CHECK(rt.forward_batch_paged({{seq}, {{3}}}, out));
+    BM_CHECK(rt.sequence_length(seq) == 5);
+    BM_CHECK(rt.forward_batch_paged({{seq}, {{9}}}, out));
+    BM_CHECK(rt.sequence_length(seq) == 6);
+
+    float err = max_abs_err(full_last, out[0]);
+    int ref_tok = argmax(full_last);
+    int paged_tok = argmax(out[0]);
+    std::cout << "Incremental paged vs full-prefix: max_err=" << err
+              << " argmax=" << paged_tok << "/" << ref_tok << "\n";
+    BM_CHECK(err < 2e-2f);
+    BM_CHECK(paged_tok == ref_tok);
+
+    rt.free_sequence(seq);
+    BM_CHECK(rt.kv_free_pages() == rt.kv_total_pages());
+}
+
+void test_solo_vs_batch_conformance(Runtime& rt) {
+    std::cout << "=== Test 2: Basalt-Style Solo vs Batch Conformance ===\n";
+    BM_CHECK(rt.init_kv_cache(32, 2));
+
+    const std::vector<std::vector<std::int32_t>> prompts = {
+        {1, 5, 12},
+        {2, 8},
+        {7, 3, 9, 4, 11},
+        {6},
+    };
+    const int decode_steps = 3;
+    const std::size_t B = prompts.size();
+
+    // Solo runs
+    std::vector<std::vector<std::vector<float>>> solo_logits(B);
+    std::vector<std::vector<std::int32_t>> solo_tokens(B);
+    for (std::size_t s = 0; s < B; ++s) {
+        int id = rt.create_sequence();
+        std::vector<std::int32_t> chunk = prompts[s];
+        for (int step = 0; step <= decode_steps; ++step) {
+            std::vector<std::vector<float>> out;
+            BM_CHECK(rt.forward_batch_paged({{id}, {chunk}}, out));
+            solo_logits[s].push_back(out[0]);
+            std::int32_t tok = argmax(out[0]);
+            solo_tokens[s].push_back(tok);
+            chunk = {tok};
+        }
+        rt.free_sequence(id);
+    }
+    BM_CHECK(rt.kv_free_pages() == rt.kv_total_pages());
+
+    // Simultaneous batched run
+    std::vector<int> ids(B);
+    std::vector<std::vector<std::int32_t>> chunks = prompts;
+    float worst_err = 0.0f;
+
+    for (std::size_t s = 0; s < B; ++s) ids[s] = rt.create_sequence();
+    for (int step = 0; step <= decode_steps; ++step) {
+        std::vector<std::vector<float>> out;
+        BM_CHECK(rt.forward_batch_paged({ids, chunks}, out));
+        for (std::size_t s = 0; s < B; ++s) {
+            float e = max_abs_err(solo_logits[s][step], out[s]);
+            if (e > worst_err) worst_err = e;
+            std::int32_t tok = argmax(out[s]);
+            BM_CHECK(tok == solo_tokens[s][step]);
+            chunks[s] = {tok};
+        }
+    }
+    for (int id : ids) rt.free_sequence(id);
+    BM_CHECK(rt.kv_free_pages() == rt.kv_total_pages());
+
+    std::cout << "Solo vs Batch conformance OK: worst_err=" << worst_err
+              << " (all 4 sequences x 4 steps identical tokens!)\n";
+    BM_CHECK(worst_err < 1e-3f);
+}
+
+void test_continuous_batch_scheduler(Runtime& rt) {
+    std::cout << "=== Test 3: ContinuousBatchScheduler Admission & Zero-Leak ===\n";
+    BM_CHECK(rt.init_kv_cache(16, 2)); // tight pool
+    ContinuousBatchScheduler sched(rt, 3, 999);
+
+    struct Spec { std::vector<std::int32_t> prompt; int max_new; };
+    const Spec specs[] = {
+        {{1, 5, 12}, 2},
+        {{2, 8}, 4},
+        {{7, 3, 9}, 3},
+        {{6, 4}, 5},
+        {{10, 11}, 2},
+        {{13, 14, 15}, 3},
+    };
+
+    std::vector<int> req_ids;
+    for (const auto& sp : specs) {
+        InferenceRequest r;
+        r.input_tokens = sp.prompt;
+        r.max_tokens = sp.max_new;
+        r.temperature = 0.0f; // deterministic greedy
+        req_ids.push_back(sched.submit(r));
+    }
+    BM_CHECK(sched.pending_requests() == 6);
+
+    int ticks = 0;
+    while (sched.completed_requests() < 6 && ticks < 50) {
+        sched.tick();
+        BM_CHECK(sched.active_requests() <= 3);
+        ++ticks;
+    }
+
+    BM_CHECK(sched.completed_requests() == 6);
+    BM_CHECK(sched.pending_requests() == 0);
+    BM_CHECK(sched.active_requests() == 0);
+    BM_CHECK(rt.kv_free_pages() == rt.kv_total_pages());
+
+    for (std::size_t i = 0; i < req_ids.size(); ++i) {
+        BM_CHECK(sched.is_complete(req_ids[i]));
+        auto resp = sched.take_response(req_ids[i]);
+        BM_CHECK(static_cast<int>(resp.output_tokens.size()) == specs[i].max_new);
+    }
+
+    std::cout << "ContinuousBatchScheduler OK: 6/6 completed in " << ticks
+              << " ticks, KV pages reclaimed " << rt.kv_free_pages() << "/" << rt.kv_total_pages() << "\n";
+}
+
+#ifdef BATTLEMAGE_USE_SYCL
+void bench_batch_decode(Runtime& rt) {
+    std::cout << "=== Test 4: Continuous Batching Decode Throughput (Arc B580) ===\n";
+    constexpr int STEPS = 32;
+
+    for (QuantMode mode : {QuantMode::FP16, QuantMode::Q4}) {
+        rt.set_quant_mode(mode);
+        BM_CHECK(rt.init_kv_cache(128, 16));
+
+        auto run_bs = [&](std::size_t bs) {
+            std::vector<int> ids(bs);
+            std::vector<std::vector<std::int32_t>> chunks(bs, {1, 5, 12, 7});
+            std::vector<std::vector<float>> out;
+            for (std::size_t s = 0; s < bs; ++s) ids[s] = rt.create_sequence();
+            // Prefill + warmup
+            BM_CHECK(rt.forward_batch_paged({ids, chunks}, out));
+            for (std::size_t s = 0; s < bs; ++s) chunks[s] = {argmax(out[s])};
+
+            auto t0 = std::chrono::high_resolution_clock::now();
+            for (int step = 0; step < STEPS; ++step) {
+                BM_CHECK(rt.forward_batch_paged({ids, chunks}, out));
+                for (std::size_t s = 0; s < bs; ++s) chunks[s] = {3};
+            }
+            auto t1 = std::chrono::high_resolution_clock::now();
+            for (int id : ids) rt.free_sequence(id);
+            double sec = std::chrono::duration<double>(t1 - t0).count();
+            return static_cast<double>(bs * STEPS) / sec;
+        };
+
+        double tps1 = run_bs(1);
+        double tps8 = run_bs(8);
+        std::cout << std::left << std::setw(24) << quant_mode_name(mode)
+                  << "BS=1: " << std::fixed << std::setprecision(1) << tps1 << " tok/s | "
+                  << "BS=8: " << tps8 << " tok/s | "
+                  << "speedup: " << std::setprecision(2) << (tps8 / tps1) << "x\n";
+    }
+}
+#endif
+
+} // namespace
+
+int main() {
+    std::cout << std::unitbuf;
+    try {
+        constexpr int vocab_size = 64;
+        auto tmp_path = std::filesystem::temp_directory_path() / "battlemage_m5_paged_test.gguf";
+        write_tiny_gguf(tmp_path, vocab_size, 64, 2, 4, 2, 128, 128);
+
+        Runtime rt;
+        BM_CHECK(rt.load_model(tmp_path.string()));
+#ifdef BATTLEMAGE_USE_SYCL
+        rt.set_use_gpu(true);
+        BM_CHECK(rt.using_gpu());
+#else
+        rt.set_use_gpu(false);
+#endif
+        test_incremental_paged_exactness(rt, vocab_size);
+        test_solo_vs_batch_conformance(rt);
+        test_continuous_batch_scheduler(rt);
+#ifdef BATTLEMAGE_USE_SYCL
+        bench_batch_decode(rt);
+#endif
+
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        std::cout << "\nAll M5 paged KV & continuous batching tests passed!\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "EXCEPTION: " << e.what() << "\n";
+        return 1;
+    }
+}

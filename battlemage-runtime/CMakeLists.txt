@@ -3,6 +3,7 @@
 
 add_library(battlemage-runtime STATIC
     src/runtime.cpp
+    src/batch_scheduler.cpp
 )
 
 target_include_directories(battlemage-runtime PRIVATE

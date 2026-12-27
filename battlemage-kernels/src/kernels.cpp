@@ -344,6 +344,122 @@ void kernel_linear_fp8_f16_f32(const std::uint16_t* x, const std::uint8_t* w_fp8
     kernel_linear_xmx_f16_f32(x, wf16.data(), bias, y, m, in_features, out_features);
 }
 
+void kernel_rope_batched_f32(float* q, float* k, const std::int32_t* positions,
+                             std::size_t num_rows, std::size_t n_heads,
+                             std::size_t n_kv_heads, std::size_t head_dim,
+                             float rope_theta) {
+    const std::size_t half = head_dim / 2;
+    const std::size_t q_stride = n_heads * head_dim;
+    const std::size_t k_stride = n_kv_heads * head_dim;
+    for (std::size_t row = 0; row < num_rows; ++row) {
+        const float pos = static_cast<float>(positions[row]);
+        for (std::size_t i = 0; i < half; ++i) {
+            const float theta = pos / std::pow(rope_theta, (2.0f * static_cast<float>(i)) / static_cast<float>(head_dim));
+            const float cos_t = std::cos(theta);
+            const float sin_t = std::sin(theta);
+            for (std::size_t h = 0; h < n_heads; ++h) {
+                float* qr = q + row * q_stride + h * head_dim;
+                float q0 = qr[i], q1 = qr[i + half];
+                qr[i] = q0 * cos_t - q1 * sin_t;
+                qr[i + half] = q0 * sin_t + q1 * cos_t;
+            }
+            for (std::size_t h = 0; h < n_kv_heads; ++h) {
+                float* kr = k + row * k_stride + h * head_dim;
+                float k0 = kr[i], k1 = kr[i + half];
+                kr[i] = k0 * cos_t - k1 * sin_t;
+                kr[i + half] = k0 * sin_t + k1 * cos_t;
+            }
+        }
+    }
+}
+
+void kernel_kv_cache_write_f16(const float* k_in, const float* v_in,
+                               std::uint16_t* kv_pool_f16,
+                               const std::int32_t* slot_pages,
+                               const std::int32_t* slot_offsets,
+                               std::size_t num_rows, std::size_t layer,
+                               std::size_t n_layers, std::size_t page_tokens,
+                               std::size_t n_kv_heads, std::size_t head_dim) {
+    const std::size_t kv_dim = n_kv_heads * head_dim;
+    const std::size_t kv_half_stride = page_tokens * kv_dim;
+    const std::size_t layer_stride = 2 * kv_half_stride;
+    const std::size_t page_stride = n_layers * layer_stride;
+    for (std::size_t row = 0; row < num_rows; ++row) {
+        const std::size_t phys_page = static_cast<std::size_t>(slot_pages[row]);
+        const std::size_t offset = static_cast<std::size_t>(slot_offsets[row]);
+        const std::size_t base = phys_page * page_stride + layer * layer_stride + offset * kv_dim;
+        for (std::size_t d = 0; d < kv_dim; ++d) {
+            kv_pool_f16[base + d] = f32_to_f16_bits(k_in[row * kv_dim + d]);
+            kv_pool_f16[base + kv_half_stride + d] = f32_to_f16_bits(v_in[row * kv_dim + d]);
+        }
+    }
+}
+
+void kernel_paged_attention_f32(const float* q, const std::uint16_t* kv_pool_f16,
+                                const std::int32_t* row_seq_ids,
+                                const std::int32_t* row_positions,
+                                const std::int32_t* block_tables,
+                                float* out,
+                                std::size_t num_rows, std::size_t max_pages_per_seq,
+                                std::size_t layer, std::size_t n_layers,
+                                std::size_t page_tokens,
+                                std::size_t n_heads, std::size_t n_kv_heads,
+                                std::size_t head_dim) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const std::size_t q_stride = n_heads * head_dim;
+    const std::size_t kv_dim = n_kv_heads * head_dim;
+    const std::size_t kv_half_stride = page_tokens * kv_dim;
+    const std::size_t layer_stride = 2 * kv_half_stride;
+    const std::size_t page_stride = n_layers * layer_stride;
+    const std::size_t gqa_group = n_heads / n_kv_heads;
+
+    for (std::size_t row = 0; row < num_rows; ++row) {
+        const std::size_t seq_id = static_cast<std::size_t>(row_seq_ids[row]);
+        const std::size_t q_pos = static_cast<std::size_t>(row_positions[row]);
+        const std::int32_t* bt = block_tables + seq_id * max_pages_per_seq;
+        std::vector<float> scores(q_pos + 1);
+
+        for (std::size_t h = 0; h < n_heads; ++h) {
+            const std::size_t kv_h = h / gqa_group;
+            const float* q_vec = q + row * q_stride + h * head_dim;
+            float max_s = -std::numeric_limits<float>::infinity();
+
+            for (std::size_t k_pos = 0; k_pos <= q_pos; ++k_pos) {
+                const std::size_t phys_page = static_cast<std::size_t>(bt[k_pos / page_tokens]);
+                const std::size_t in_page = k_pos % page_tokens;
+                const std::size_t base = phys_page * page_stride + layer * layer_stride +
+                                         in_page * kv_dim + kv_h * head_dim;
+                float dot = 0.0f;
+                for (std::size_t d = 0; d < head_dim; ++d) {
+                    dot += q_vec[d] * f16_bits_to_f32(kv_pool_f16[base + d]);
+                }
+                float s = dot * scale;
+                scores[k_pos] = s;
+                if (s > max_s) max_s = s;
+            }
+
+            float sum = 0.0f;
+            for (std::size_t k_pos = 0; k_pos <= q_pos; ++k_pos) {
+                scores[k_pos] = std::exp(scores[k_pos] - max_s);
+                sum += scores[k_pos];
+            }
+            float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+            float* out_vec = out + row * q_stride + h * head_dim;
+            for (std::size_t d = 0; d < head_dim; ++d) {
+                float acc = 0.0f;
+                for (std::size_t k_pos = 0; k_pos <= q_pos; ++k_pos) {
+                    const std::size_t phys_page = static_cast<std::size_t>(bt[k_pos / page_tokens]);
+                    const std::size_t in_page = k_pos % page_tokens;
+                    const std::size_t v_base = phys_page * page_stride + layer * layer_stride +
+                                               kv_half_stride + in_page * kv_dim + kv_h * head_dim;
+                    acc += scores[k_pos] * f16_bits_to_f32(kv_pool_f16[v_base + d]);
+                }
+                out_vec[d] = acc * inv;
+            }
+        }
+    }
+}
+
 } // namespace battlemage
 
 #endif // BATTLEMAGE_USE_SYCL

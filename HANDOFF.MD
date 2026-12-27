@@ -259,9 +259,38 @@ See `F:\ProgrammingToolsLocal\README.MD` for the full reference and `F:\Programm
 | M1 | Repo scaffolding, CMake, clean build, `.gitignore` | ✅ Complete |
 | M2 | GGUF loader + CPU reference inference (baseline correctness) | ✅ Complete |
 | M3 | Battlemage kernel port (Xe2-HPG XMX) + GPU inference | ✅ Complete (committed `17f62dc`) |
-| M4 | Quantization (INT4/INT3/FP8/INT8 XMX) on Battlemage | ✅ Complete (8/8 SYCL tests, 6/6 CPU tests) |
-| M5 | Paged KV cache + continuous batching | ⏸️ Next |
-| M6 | Benchmark vs llama.cpp on Battlemage hardware | ⏸️ Not started |
+| M4 | Quantization (INT4/INT3/FP8/INT8 XMX) on Battlemage | ✅ Complete (committed `fe957b5`) |
+| M5 | Paged KV cache + incremental decode + continuous batching | ✅ Complete (9/9 SYCL tests, 7/7 CPU tests) |
+| M6 | Benchmark vs llama.cpp on Battlemage hardware | ⏸️ Next |
+
+---
+
+## Frontier 10-Engine Comparison
+
+See [FRONTIER_COMPARISON.md](FRONTIER_COMPARISON.md) for the full matrix comparing Battlemage (and our measured Arc B580 numbers) against all 10 cloned engines under `references/` (`llama.cpp`, `ggml`, `Strata`, `Basalt`, `ExLlamaV2`, `ExLlamaV3`, `KTransformers`, `MLC-LLM`, `TensorRT-LLM`, `ik_llama.cpp`).
+
+---
+
+## M5 — GPU-Resident Paged KV Cache & Continuous Batching (COMPLETE)
+
+**What was built:**
+- `include/battlemage/memory.h` + `battlemage-core/src/memory.cpp`: Upgraded `KVCache` to a single contiguous **GPU device USM pool** (when SYCL GPU is active), keeping existing API backward-compatible and adding `retain_page()`, `pool_base()`, `is_device()`.
+- `battlemage-kernels/include/kernels.h` + `src/kernels_sycl.cpp` + `src/kernels.cpp`:
+  - `kernel_rope_batched_f32`: per-row absolute `positions[num_rows]` strided RoPE.
+  - `kernel_kv_cache_write_f16`: appends K/V into `[num_pages, n_layers, 2, page_tokens, n_kv_heads, head_dim]` FP16 paged pool.
+  - `kernel_paged_attention_f32`: unified causal GQA online-softmax PagedAttention supporting solo decode, multi-token prefill, and mixed continuous batches in one kernel.
+- `battlemage-runtime/include/runtime.h` + `src/runtime.cpp`: Added `init_kv_cache()`, `create_sequence()`, `free_sequence()`, `sequence_length()`, `kv_free_pages()`, `kv_total_pages()`, `kv_page_tokens()`, and unified row-tagged `forward_batch_paged()` (GPU + CPU identical layout). Upgraded `generate()` to use incremental paged decode.
+- `battlemage-runtime/include/batch_scheduler.h` + `src/batch_scheduler.cpp`: Implemented `ContinuousBatchScheduler : Scheduler` with KV-page admission control (reserving growth pages for decode slots at page boundaries), mixed prefill+decode steps, deterministic greedy `temperature == 0.0f` support, and immediate KV page reclamation on EOS/`max_tokens`.
+- `tests/test_paged_kv.cpp`: Incremental paged decode exactness, Basalt-style solo-vs-batch conformance, scheduler admission & zero-leak test, and Arc B580 batch decode throughput benchmark.
+
+**Verified Arc B580 M5 Results (`build-sycl/`, Release, `icx 2026.3.0`):**
+- Incremental paged KV decode (`page_tokens=2`) vs full-prefix: **`max_err = 0.00`**, argmax `31/31`.
+- Basalt-style solo vs batch conformance (4 variable-length seqs × 4 steps): **`worst_err = 0.00`**, 100% identical tokens.
+- `ContinuousBatchScheduler`: `6/6` completed in `7` ticks (`active <= 3`), **`16/16` KV pages reclaimed (zero leaks)**.
+- Continuous batching throughput (`2-layer tiny Llama`, `32` decode steps):
+  - `FP16`: `BS=1: 2467.7 tok/s` → **`BS=8: 21220.9 tok/s (8.60× speedup)`**
+  - `BMG-Q4`: `BS=1: 2546.4 tok/s` → `BS=8: 15089.4 tok/s (5.93× speedup)`
+- **All tests**: `9/9` passed (`build-sycl/`, `3.82s`); `7/7` passed (`build/` CPU LLVM-MinGW `-Werror`, `0.75s`).
 
 ---
 
@@ -345,9 +374,10 @@ See `F:\ProgrammingToolsLocal\README.MD` for the full reference and `F:\Programm
 
 ## Immediate Next Steps (in order)
 
-1. **M5 — Paged KV cache + continuous batching**: Move `KVCache` onto device USM pages, add incremental decode with `pos_offset` so decode is O(seq_len) instead of recomputing the full prefix, and support continuous batching across sequences.
-2. **M6 — Real model test & benchmark vs llama.cpp**: Load a real quantized GGUF model (e.g., Llama/Qwen) and benchmark prefill & decode tok/s against llama.cpp on the Arc B580.
-3. **Optional kernel optimizations**: Switch BMG-Q3 to SOA bit-planes (16-byte coalesced loads to approach ~500 GB/s), explore native B580 `M=32, N=64, K=32` / `M=1, N=64, K=32` `matrix_combinations`, and test `-DBATTLEMAGE_SYCL_AOT_BMG=ON`.
+1. **M6 — Real model test & benchmark vs `llama.cpp` SYCL**: Load a real quantized GGUF model (e.g., Llama-3.2-1B / Qwen2.5-1.5B or 7B) and benchmark prefill & decode tok/s against `llama.cpp` SYCL on the exact same Arc B580.
+2. **BMG-Q3 SOA bit-planes & fused multi-row W4A16**: Move BMG-Q3 to 16-byte coalesced SOA bit-planes (targeting ~500 GB/s like BMG-Q4), and add a fused multi-row W4A16 kernel for small batches (`M = 2..16`) so `BS=8` BMG-Q4 beats FP16 even on small dimensions.
+3. **Native Xe2-HPG XMX tuning & AOT**: Exploit `M=32, N=64, K=32` / `M=1, N=64, K=32` `matrix_combinations` and test `-DBATTLEMAGE_SYCL_AOT_BMG=ON`.
+4. **Post-M6 frontier features** (from [FRONTIER_COMPARISON.md](FRONTIER_COMPARISON.md)): FP8/Q4 quantized KV cache (ExLlamaV2/V3), MoE hot-expert VRAM pool + RAM overflow (Strata/KTransformers), and speculative verify windows (Basalt).
 
 ---
 
