@@ -8,6 +8,21 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace battlemage {
 
 namespace {
@@ -595,6 +610,78 @@ bool GGUFReader::load_tensor_raw_range(std::size_t tensor_idx, std::uint64_t byt
         return false;
     }
     return true;
+}
+
+namespace {
+
+} // namespace
+
+GGUFReader::MappedShard::~MappedShard() { close(); }
+
+void GGUFReader::MappedShard::close() {
+#ifdef _WIN32
+    if (map_handle) { UnmapViewOfFile(map_handle); map_handle = nullptr; }
+    if (file_handle) { CloseHandle(file_handle); file_handle = nullptr; }
+#else
+    if (data && size) { munmap(const_cast<std::uint8_t*>(data), size); }
+    if (fd >= 0) { ::close(fd); fd = -1; }
+#endif
+    data = nullptr;
+    size = 0;
+}
+
+bool GGUFReader::MappedShard::open(const std::string& path, std::size_t expect_size) {
+    close();
+    size = expect_size;
+#ifdef _WIN32
+    HANDLE fh = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) return false;
+    file_handle = fh;
+    if (size == 0) return false;
+    HANDLE mh = CreateFileMappingA(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mh) { close(); return false; }
+    map_handle = mh;
+    void* p = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+    if (!p) { close(); return false; }
+    data = static_cast<const std::uint8_t*>(p);
+    return true;
+#else
+    fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    if (size == 0) return false;
+    void* p = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) { close(); return false; }
+#ifdef MADV_RANDOM
+    ::madvise(p, size, MADV_RANDOM);
+#endif
+    data = static_cast<const std::uint8_t*>(p);
+    return true;
+#endif
+}
+
+GGUFReader::~GGUFReader() = default;
+
+const std::uint8_t* GGUFReader::tensor_raw_ptr(std::size_t tensor_idx, std::uint64_t byte_offset,
+                                               std::size_t len) const {
+    if (tensor_idx >= meta_.tensors.size()) return nullptr;
+    const auto& ti = meta_.tensors[tensor_idx];
+    if (byte_offset > ti.size_bytes || len > ti.size_bytes - byte_offset) return nullptr;
+    if (ti.shard >= shards_.size()) return nullptr;
+    // Lazily memory-map all shards on first use
+    if (mappings_.size() != shards_.size()) {
+        mappings_.clear();
+        mappings_.resize(shards_.size());
+        for (std::size_t i = 0; i < shards_.size(); ++i) {
+            mappings_[i] = std::make_unique<MappedShard>();
+            mappings_[i]->open(shards_[i].path, shards_[i].file_size);
+        }
+    }
+    const auto& m = mappings_[ti.shard];
+    if (!m || !m->data) return nullptr;
+    const std::uint64_t off = shards_[ti.shard].tensor_data_start + ti.offset + byte_offset;
+    if (off + len > m->size) return nullptr;
+    return m->data + off;
 }
 
 } // namespace battlemage

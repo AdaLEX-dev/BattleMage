@@ -12,12 +12,15 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <list>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -89,6 +92,84 @@ bool build_resident_from_tensor(const Model* model, const std::string& name,
 
 } // namespace
 
+namespace {
+
+// Lightweight persistent thread pool for expert micro-batching (avoids per-layer thread spawn).
+class ExpertPool {
+public:
+    explicit ExpertPool(unsigned n_threads) : n_(std::max(1u, n_threads)) {
+        for (unsigned i = 0; i < n_ - 1; ++i) {
+            workers_.emplace_back([this] { worker_loop(); });
+        }
+    }
+    ~ExpertPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+            next_ = 0;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) if (t.joinable()) t.join();
+    }
+    // Run fn(task_idx) for task_idx in [0, n). Blocks until all complete.
+    void parallel_for(std::size_t n, const std::function<void(std::size_t)>& fn) {
+        if (n == 0) return;
+        if (n_ <= 1 || n == 1) {
+            for (std::size_t i = 0; i < n; ++i) fn(i);
+            return;
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        fn_ = &fn;
+        total_ = n;
+        next_.store(0);
+        done_ = 0;
+        ++gen_;
+        lk.unlock();
+        cv_.notify_all();
+        // Main thread participates
+        run_tasks();
+        lk.lock();
+        const std::size_t n_workers = static_cast<std::size_t>(n_ - 1);
+        done_cv_.wait(lk, [&] { return done_ == n_workers; });
+    }
+private:
+    void run_tasks() {
+        const auto* fn = fn_;
+        const std::size_t total = total_;
+        for (;;) {
+            const std::size_t i = next_.fetch_add(1);
+            if (i >= total) break;
+            (*fn)(i);
+        }
+    }
+    void worker_loop() {
+        std::uint64_t seen_gen = 0;
+        for (;;) {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&] { return stop_ || gen_ != seen_gen; });
+            if (stop_) return;
+            seen_gen = gen_;
+            lk.unlock();
+            run_tasks();
+            lk.lock();
+            if (++done_ == static_cast<std::size_t>(n_ - 1)) done_cv_.notify_one();
+        }
+    }
+    unsigned n_;
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_, done_cv_;
+    const std::function<void(std::size_t)>* fn_ = nullptr;
+    std::size_t total_ = 0;
+    std::atomic<std::size_t> next_{0};
+    std::size_t done_ = 0;
+    std::uint64_t gen_ = 0;
+    bool stop_ = false;
+};
+
+} // namespace
+
 struct Qwen4GpuBackend::Impl {
     struct ExpertEntry {
         ResidentW w;
@@ -105,6 +186,12 @@ struct Qwen4GpuBackend::Impl {
     std::size_t resident_total = 0;
     std::size_t hits = 0, misses = 0;
     std::size_t cpu_path_calls = 0;
+    std::unique_ptr<ExpertPool> pool;
+    std::unordered_map<std::uint64_t, int> expert_seen; // (il, expert) -> times seen
+
+    static std::uint64_t exp_seen_key(int il, int ex) {
+        return (static_cast<std::uint64_t>(il) << 16) | static_cast<std::uint64_t>(ex);
+    }
 
     // Staging buffers (device + host)
     Buffer x_dev;       // fp16 activations pool
@@ -266,11 +353,12 @@ struct Qwen4GpuBackend::Impl {
     struct RawExpertSlice {
         GGMLType type = GGMLType::F32;
         std::size_t rows = 0, cols = 0;
-        std::vector<std::uint8_t> raw;
+        const std::uint8_t* ptr = nullptr; // zero-copy mmap pointer (or buf->data())
+        std::vector<std::uint8_t> buf;     // fallback buffer if not mapped
         bool loaded = false;
     };
 
-    bool load_raw_expert_slice(const Model* model, int il, int ex, int kind, RawExpertSlice& s) const {
+    bool load_raw_expert_slice(const Model* model, int il, int ex, int kind, RawExpertSlice& s) {
         if (s.loaded) return true;
         const std::string tname = expert_tensor_name(il, kind);
         const TensorInfo* ti = model->get_tensor_info(tname);
@@ -282,97 +370,69 @@ struct Qwen4GpuBackend::Impl {
         if ((cols % bs) != 0) return false;
         const std::uint64_t row_bytes = (cols / bs) * bb;
         const std::uint64_t off = static_cast<std::uint64_t>(ex) * rows * row_bytes;
+        const std::size_t len = static_cast<std::size_t>(rows * row_bytes);
         s.type = ti->type;
         s.rows = rows;
         s.cols = cols;
-        s.raw.clear();
-        if (!model->load_tensor_raw_range(tname, off,
-                                          static_cast<std::size_t>(rows * row_bytes), s.raw)) {
-            return false;
+        // Hot path: zero-copy memory-mapped pointer
+        if (const std::uint8_t* p = model->tensor_raw_ptr(tname, off, len)) {
+            s.ptr = p;
+            s.loaded = true;
+            return true;
         }
+        if (!model->load_tensor_raw_range(tname, off, len, s.buf)) return false;
+        s.ptr = s.buf.data();
         s.loaded = true;
         return true;
     }
 
-    // CPU fallback for non-cached experts: parallel across (expert × matrix) with single-thread GEMV per task.
+    // CPU fallback for non-cached experts: persistent pool, one fused task per expert (gate+up+SwiGLU+down).
     bool run_expert_layer_cpu(const Model* model, int il, const std::vector<int>& experts_idx,
                               const std::vector<float>& weights, const float* x,
                               float* acc_out, int embd, int n_ff) {
         const std::size_t ne = experts_idx.size();
         if (ne == 0) return true;
 
+        if (!pool) pool = std::make_unique<ExpertPool>(std::max(1u, std::thread::hardware_concurrency()));
+
         const bool trace = (std::getenv("BATTLEMAGE_QWEN4_TRACE") && std::getenv("BATTLEMAGE_QWEN4_TRACE")[0] == '1');
         ++cpu_path_calls;
         const auto tload0 = std::chrono::high_resolution_clock::now();
-        // Load raw slices for all requested experts in parallel (page-cache/NVMe reads).
         struct ExpRaw { RawExpertSlice sg, su, sd; };
         std::vector<ExpRaw> raw(ne);
         {
-            const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-            const std::size_t nt = std::min<std::size_t>(hw, ne * 3);
             std::vector<std::atomic<int>> failed(1);
             failed[0].store(0);
-            auto loader = [&](std::size_t t) {
-                for (std::size_t k = t; k < ne * 3; k += nt) {
-                    const std::size_t i = k / 3;
-                    const int kind = static_cast<int>(k % 3);
-                    RawExpertSlice& dst = (kind == 0) ? raw[i].sg : (kind == 1) ? raw[i].su : raw[i].sd;
-                    if (!load_raw_expert_slice(model, il, experts_idx[i], kind, dst)) {
-                        failed[0].store(1);
-                    }
+            pool->parallel_for(ne * 3, [&](std::size_t k) {
+                const std::size_t i = k / 3;
+                const int kind = static_cast<int>(k % 3);
+                RawExpertSlice& dst = (kind == 0) ? raw[i].sg : (kind == 1) ? raw[i].su : raw[i].sd;
+                if (!load_raw_expert_slice(model, il, experts_idx[i], kind, dst)) {
+                    failed[0].store(1);
                 }
-            };
-            std::vector<std::thread> pool;
-            for (std::size_t t = 0; t < nt; ++t) pool.emplace_back(loader, t);
-            for (auto& th : pool) th.join();
+            });
             if (failed[0].load()) return false;
         }
         const auto tload1 = std::chrono::high_resolution_clock::now();
 
-        std::vector<std::vector<float>> gate(ne, std::vector<float>(static_cast<std::size_t>(n_ff)));
-        std::vector<std::vector<float>> up(ne, std::vector<float>(static_cast<std::size_t>(n_ff)));
-        std::vector<std::vector<float>> act(ne, std::vector<float>(static_cast<std::size_t>(n_ff)));
         std::vector<std::vector<float>> down(ne, std::vector<float>(static_cast<std::size_t>(embd)));
-
-        // Phase 1: gate + up (2*ne independent single-thread GEMVs) across a thread pool.
-        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-        const std::size_t n_tasks1 = ne * 2;
-        const std::size_t n_threads = std::min<std::size_t>(hw, n_tasks1);
-        auto phase1 = [&](std::size_t t) {
-            for (std::size_t k = t; k < n_tasks1; k += n_threads) {
-                const std::size_t i = k / 2;
-                const int is_up = static_cast<int>(k % 2);
-                const RawExpertSlice& s = is_up ? raw[i].su : raw[i].sg;
-                float* dst = is_up ? up[i].data() : gate[i].data();
-                gemv_gguf_quant(s.type, s.raw.data(), s.rows, s.cols, x, dst, 1);
-            }
-        };
-        {
-            std::vector<std::thread> pool;
-            for (std::size_t t = 0; t < n_threads; ++t) pool.emplace_back(phase1, t);
-            for (auto& th : pool) th.join();
-        }
-        // SwiGLU
-        for (std::size_t i = 0; i < ne; ++i) {
+        pool->parallel_for(ne, [&](std::size_t i) {
+            const RawExpertSlice& sg = raw[i].sg;
+            const RawExpertSlice& su = raw[i].su;
+            const RawExpertSlice& sd = raw[i].sd;
+            std::vector<float> gate(static_cast<std::size_t>(n_ff));
+            std::vector<float> up(static_cast<std::size_t>(n_ff));
+            std::vector<float> act(static_cast<std::size_t>(n_ff));
+            gemv_gguf_quant(sg.type, sg.ptr, sg.rows, sg.cols, x, gate.data(), 1);
+            gemv_gguf_quant(su.type, su.ptr, su.rows, su.cols, x, up.data(), 1);
             for (int d = 0; d < n_ff; ++d) {
-                const float g = gate[i][static_cast<std::size_t>(d)];
-                act[i][static_cast<std::size_t>(d)] =
-                    (g / (1.0f + std::exp(-g))) * up[i][static_cast<std::size_t>(d)];
+                const float g = gate[static_cast<std::size_t>(d)];
+                act[static_cast<std::size_t>(d)] =
+                    (g / (1.0f + std::exp(-g))) * up[static_cast<std::size_t>(d)];
             }
-        }
-        // Phase 2: down projections (ne tasks)
-        const std::size_t n_threads2 = std::min<std::size_t>(hw, ne);
-        auto phase2 = [&](std::size_t t) {
-            for (std::size_t i = t; i < ne; i += n_threads2) {
-                const RawExpertSlice& s = raw[i].sd;
-                gemv_gguf_quant(s.type, s.raw.data(), s.rows, s.cols, act[i].data(), down[i].data(), 1);
-            }
-        };
-        {
-            std::vector<std::thread> pool;
-            for (std::size_t t = 0; t < n_threads2; ++t) pool.emplace_back(phase2, t);
-            for (auto& th : pool) th.join();
-        }
+            gemv_gguf_quant(sd.type, sd.ptr, sd.rows, sd.cols, act.data(), down[i].data(), 1);
+        });
+
         for (std::size_t i = 0; i < ne; ++i) {
             const float w = weights[i];
             for (int d = 0; d < embd; ++d) {
@@ -573,24 +633,29 @@ bool Qwen4GpuBackend::expert_ffn_layer(int il, const std::vector<int>& experts,
             impl->hits += 3;
         } else {
             cpu_idx.push_back(static_cast<int>(i));
-            // Try to promote into VRAM cache if there's room (no eviction of hot experts yet).
-            const std::size_t need = static_cast<std::size_t>(3 - kinds_hit);
-            (void)need;
-            // Only cache up to ~95% of budget; avoid evicting on every miss.
-            if (impl->expert_bytes + 3 * 600 * 1024 < impl->expert_budget) {
+            // Promote to VRAM only after being seen a 2nd time (hot experts), to avoid
+            // paying transcode+upload on one-off experts that would be faster on AVX2 CPU.
+            const int seen = ++impl->expert_seen[Impl::exp_seen_key(il, ex)];
+            const std::size_t per_expert_bytes = 3 * 600 * 1024; // ~1.77 MB budget per expert
+            if (seen >= 2 && impl->expert_bytes + per_expert_bytes < impl->expert_budget) {
+                bool loaded_ok = true;
                 for (int k = 0; k < 3; ++k) {
                     if (impl->experts.find(expert_key(il, ex, k)) == impl->experts.end()) {
                         const ResidentW* dummy = nullptr;
-                        impl->get_or_load_expert(impl->model, il, ex, k, dummy);
+                        if (!impl->get_or_load_expert(impl->model, il, ex, k, dummy)) {
+                            loaded_ok = false;
+                            break;
+                        }
                     }
                 }
-                // If all three are now cached, run this expert on GPU in the batched phase.
-                if (impl->has_all_slices(il, ex)) {
+                if (loaded_ok && impl->has_all_slices(il, ex)) {
                     gpu_idx.push_back(static_cast<int>(i));
                     wg[i] = &impl->experts.at(expert_key(il, ex, 0)).w;
                     wu[i] = &impl->experts.at(expert_key(il, ex, 1)).w;
                     wd[i] = &impl->experts.at(expert_key(il, ex, 2)).w;
                     cpu_idx.pop_back();
+                } else {
+                    impl->misses += 3;
                 }
             } else {
                 impl->misses += 3;

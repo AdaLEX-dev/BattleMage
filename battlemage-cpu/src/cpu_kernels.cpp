@@ -443,7 +443,20 @@ bool Model::load_tensor_raw_range(const std::string& name, std::uint64_t byte_of
     if (!reader_) return false;
     const int idx = reader_->find_tensor(name);
     if (idx < 0) return false;
+    // Prefer zero-copy memory-mapped pointer (no file open per call)
+    if (const std::uint8_t* p = reader_->tensor_raw_ptr(static_cast<std::size_t>(idx), byte_offset, len)) {
+        raw.assign(p, p + len);
+        return true;
+    }
     return reader_->load_tensor_raw_range(static_cast<std::size_t>(idx), byte_offset, len, raw);
+}
+
+const std::uint8_t* Model::tensor_raw_ptr(const std::string& name, std::uint64_t byte_offset,
+                                          std::size_t len) const {
+    if (!reader_) return nullptr;
+    const int idx = reader_->find_tensor(name);
+    if (idx < 0) return nullptr;
+    return reader_->tensor_raw_ptr(static_cast<std::size_t>(idx), byte_offset, len);
 }
 
 bool Model::load_tensor_f32_rows(const std::string& name, std::uint64_t row_start,

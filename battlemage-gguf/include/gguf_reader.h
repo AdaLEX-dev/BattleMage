@@ -105,10 +105,13 @@ struct GGUFMeta {
 };
 
 // Full GGUF v2/v3 reader - parses header, metadata (including nested arrays), and tensor table
+// GGUFReader must be non-copyable because it holds OS memory-mapping handles.
 class GGUFReader {
 public:
     GGUFReader() = default;
-    ~GGUFReader() = default;
+    ~GGUFReader();
+    GGUFReader(const GGUFReader&) = delete;
+    GGUFReader& operator=(const GGUFReader&) = delete;
 
     bool load(const std::string& path);
     // Load one or more split GGUF shards explicitly (shard 0 first for metadata precedence).
@@ -117,6 +120,10 @@ public:
     bool load_tensor_raw(std::size_t tensor_idx, std::vector<std::uint8_t>& out_bytes) const;
     bool load_tensor_raw_range(std::size_t tensor_idx, std::uint64_t byte_offset,
                                std::size_t len, std::vector<std::uint8_t>& out_bytes) const;
+    // Zero-copy raw pointer into a memory-mapped shard (falls back to nullptr if mmap fails).
+    // Valid for the lifetime of this GGUFReader.
+    const std::uint8_t* tensor_raw_ptr(std::size_t tensor_idx, std::uint64_t byte_offset,
+                                       std::size_t len) const;
 
     const GGUFMeta& meta() const { return meta_; }
     const std::vector<GGUFShardInfo>& shards() const { return shards_; }
@@ -128,8 +135,23 @@ public:
     static std::size_t ggml_type_block_bytes(GGMLType type);
 
 private:
+    struct MappedShard {
+        const std::uint8_t* data = nullptr;
+        std::size_t size = 0;
+#ifdef _WIN32
+        void* file_handle = nullptr;
+        void* map_handle = nullptr;
+#else
+        int fd = -1;
+#endif
+        MappedShard() = default;
+        ~MappedShard();
+        void close();
+        bool open(const std::string& path, std::size_t expect_size);
+    };
     GGUFMeta meta_;
     std::vector<GGUFShardInfo> shards_;
+    mutable std::vector<std::unique_ptr<MappedShard>> mappings_;
     std::size_t file_size_ = 0;
     std::uint64_t alignment_ = 32;
     std::streampos tensor_data_start_ = 0;

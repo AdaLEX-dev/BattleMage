@@ -152,7 +152,10 @@ public:
 
     // Range read: raw quantized bytes / dequantized F32 rows for any tensor (incl. huge paged PLE table)
     bool load_tensor_raw_range(const std::string& name, std::uint64_t byte_offset,
-                               std::size_t len, std::vector<std::uint8_t>& raw) const;
+                               std::size_t len, std::vector<std::uint8_t>& out) const;
+    // Zero-copy pointer to memory-mapped raw tensor bytes (valid for the Model lifetime).
+    const std::uint8_t* tensor_raw_ptr(const std::string& name, std::uint64_t byte_offset,
+                                       std::size_t len) const;
     bool load_tensor_f32_rows(const std::string& name, std::uint64_t row_start,
                               std::uint64_t row_count, std::vector<float>& out) const;
 
