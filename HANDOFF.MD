@@ -7,8 +7,8 @@
 - **Build system**: CMake 4.5.2 + Ninja 1.13.2
 - **Compiler**: Clang 23.1.8 (LLVM-MinGW `20261215`) for CPU; Intel oneAPI `icx` 2026.3.0 (DPC++/SYCL, MSVC frontend) for GPU
 - **Project root**: `F:\Programming\Battlemage\`
-- **Git remote**: `https://github.com/AdaLEX-dev/Battlemage` (branch `main`)
-- **GitHub user**: AdaLEX-dev
+- **Git remote (source of truth)**: `https://foccidant.pages.dev/git/Battlemage.git` (default branch `experimental`, web UI `https://foccidant.pages.dev/handoff/Battlemage`; see [`SERVER_USAGE.md`](SERVER_USAGE.md)). GitHub is retired/flagged — do not push there.
+- **HQ bot account**: `battlemage` (tier `admin`, creds local in `F:/ProgrammingToolsLocal/toolkit/creds/battlemage.json`)
 - **Git user**: AdaLEX-dev / alex@adalex.dev
 - **Tools path**: `F:\ProgrammingToolsLocal\` (all tools installed here and exposed on User `PATH`; see `F:\ProgrammingToolsLocal\README.MD`)
 
@@ -501,7 +501,7 @@ Quantized paged KV cache (`KV-Q8`: symmetric INT8 codes + FP16 scale per 64-dim 
   - At 32K context on 8B, KV cache is ~2.1 GiB in KV-Q8 vs ~4.2 GiB in FP16.
   - Note: KV-Q8 prefill attention currently uses the scalar subgroup path (no XMX) which is why `pp512` is slower than FP16 FlashAttn-2 XMX; an XMX `s8×s8` QK/PV path is a straightforward follow-up.
 - **Tests**: `build/` CPU `7/7` passed, `build-sycl/` GPU `9/9` passed, `build-sycl-aot/` AOT `9/9` passed.
-- **Git**: local commit on `experimental`; **`git push` is on hold** pending user clearance of the GitHub credential/rate-limit issue.
+- **Git**: pushed to Fortress Occidant HQ (`https://foccidant.pages.dev/git/Battlemage.git`, branch `experimental`; see [`SERVER_USAGE.md`](SERVER_USAGE.md) for the credential-free `battlemage` bot push workflow).
 
 ---
 
@@ -538,7 +538,7 @@ Quantized paged KV cache (`KV-Q8`: symmetric INT8 codes + FP16 scale per 64-dim 
 - **Usage**:
   - `build-sycl-aot\bin\battlemage.exe --model models\qwen4\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --prompt "The capital of France" --tokens 40`
   - `build-sycl-aot\bin\battlemage.exe --model models\qwen4\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --chat "What is the capital of France?" --tokens 48`
-- **Git**: committed locally on `experimental`; **`git push` is on hold** pending user clearance of the GitHub credential/rate-limit issue.
+- **Git**: committed on `experimental` and pushed to Fortress Occidant HQ (`https://foccidant.pages.dev/git/Battlemage.git`; see [`SERVER_USAGE.md`](SERVER_USAGE.md) for `hq.py` CLI and push workflow).
 
 ### Possible Future Enhancements (v0.8.x+)
 1. **Disk-persisted BMG-Q4 expert cache** (`models/qwen4/*.bmq4`) to eliminate the ~16–19s startup warm-fill transcode.
@@ -572,5 +572,5 @@ Quantized paged KV cache (`KV-Q8`: symmetric INT8 codes + FP16 scale per 64-dim 
 
 - Owner: AdaLEX-dev
 - Email: alex@adalex.dev
-- GitHub: https://github.com/AdaLEX-dev/Battlemage
+- HQ Repo: https://foccidant.pages.dev/handoff/Battlemage (server guide: [`SERVER_USAGE.md`](SERVER_USAGE.md))
 - All work on F drive only. No other drives used.
