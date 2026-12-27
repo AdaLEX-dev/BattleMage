@@ -45,6 +45,8 @@ public:
                      float* mixed, float* inject) override;
     bool ple_forward_step(int il, const std::int64_t* rows, int n_heads, int head_dim,
                           int hc_dim, int embd, float* emb, float* key, float* value) override;
+    bool moe_layer_step(int il, const float* cur, int embd, int n_ff, int n_ff_sh,
+                        float lam, int prot, float* out) override;
     double take_batch_ms() override;
     std::size_t take_batch_calls() override;
     double take_moe_ms() override;

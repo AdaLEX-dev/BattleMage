@@ -5275,4 +5275,43 @@ void kernel_moe_bmg_q4_f16(const std::uint16_t* x_f16,
     }
 }
 
+void kernel_moe_shexp_swiglu_f16(const float* gate, const float* up,
+                                 std::uint16_t* act_f16, std::size_t n_ff) {
+    if (n_ff == 0) return;
+    auto& q = get_sycl_queue();
+    auto* out = reinterpret_cast<sycl::half*>(act_f16);
+    q.parallel_for(sycl::range<1>(n_ff), [=](sycl::id<1> idx) {
+        const std::size_t i = idx[0];
+        const float g = gate[i];
+        const float s = g / (1.0f + sycl::exp(-g));
+        out[i] = static_cast<sycl::half>(s * up[i]);
+    });
+}
+
+void kernel_moe_shexp_combine_f32(const float* down, float share, float* out, std::size_t embd) {
+    if (embd == 0) return;
+    auto& q = get_sycl_queue();
+    q.parallel_for(sycl::range<1>(embd), [=](sycl::id<1> idx) {
+        out[idx[0]] = down[idx[0]] * share;
+    });
+}
+
+void kernel_add_inplace_f32(float* out, const float* a, std::size_t n) {
+    if (n == 0) return;
+    auto& q = get_sycl_queue();
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
+        out[idx[0]] += a[idx[0]];
+    });
+}
+
+void kernel_moe_combine_f32(const float* routed, const float* shexp_down, float share,
+                            float* out, std::size_t embd) {
+    if (embd == 0) return;
+    auto& q = get_sycl_queue();
+    q.parallel_for(sycl::range<1>(embd), [=](sycl::id<1> idx) {
+        const std::size_t i = idx[0];
+        out[i] = routed[i] + share * shexp_down[i];
+    });
+}
+
 } // namespace battlemage

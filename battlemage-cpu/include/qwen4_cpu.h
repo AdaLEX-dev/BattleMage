@@ -86,6 +86,12 @@ public:
                                   float* /*emb*/, float* /*key*/, float* /*value*/) {
         return false;
     }
+    // Optional fused MoE layer step: computes router logits, routing bias, expert FFN (BMG-Q4 on
+    // GPU), shared expert FFN and gate, and gates both into out[embd]. On device: one sync total.
+    // Returns false to fall back to the per-step path.
+    virtual bool moe_layer_step(int /*il*/, const float* /*cur*/, int /*embd*/, int /*n_ff*/,
+                                int /*n_ff_sh*/, float /*lam*/, int /*prot*/,
+                                float* /*out*/) { return false; }
 };
 
 // Complete CPU reference implementation for Qwen4 (qwen4exp) inference:

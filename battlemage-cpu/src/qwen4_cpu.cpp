@@ -1262,6 +1262,20 @@ void Qwen4CpuEngine::moe_ffn_layer(const LayerWeights& lw, int il, const float* 
     const int n_ff_sh = static_cast<int>(cfg_.ffn_shexp_dim);
 
     const std::string lpfx = "blk." + std::to_string(il) + ".";
+    // Fast path: fully fused MoE layer on the GPU (router + experts + shared expert, ~2 syncs).
+    {
+        float lam = 0.2f;
+        int prot = 5;
+        if (const char* e = std::getenv("BATTLEMAGE_MOE_CBIAS")) lam = std::max(0.0f, std::strtof(e, nullptr));
+        if (const char* e = std::getenv("BATTLEMAGE_MOE_CPROT")) prot = std::max(0, std::atoi(e));
+        if (backend_ && backend_->has_experts()) {
+            out.assign(static_cast<std::size_t>(embd), 0.0f);
+            auto* mbe = const_cast<Qwen4LinearBackend*>(backend_);
+            if (mbe->moe_layer_step(il, cur, embd, n_ff, n_ff_sh, lam, prot, out.data())) {
+                return;
+            }
+        }
+    }
     std::vector<float> raw_router(static_cast<std::size_t>(n_exp));
     linear_named(backend_, lpfx + "ffn_gate_inp.weight", cur, lw.ffn_gate_inp.data(), raw_router.data(),
                  static_cast<std::size_t>(embd), static_cast<std::size_t>(n_exp));

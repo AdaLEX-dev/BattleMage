@@ -985,6 +985,24 @@ void kernel_moe_bmg_q4_f16(const std::uint16_t* x_f16,
     (void)n_exp; (void)embd; (void)ffn;
 }
 
+void kernel_moe_shexp_swiglu_f16(const float* gate, const float* up,
+                                 std::uint16_t* act_f16, std::size_t n_ff) {
+    (void)gate; (void)up; (void)act_f16; (void)n_ff;
+}
+
+void kernel_moe_shexp_combine_f32(const float* down, float share, float* out, std::size_t embd) {
+    (void)down; (void)share; (void)out; (void)embd;
+}
+
+void kernel_add_inplace_f32(float* out, const float* a, std::size_t n) {
+    (void)out; (void)a; (void)n;
+}
+
+void kernel_moe_combine_f32(const float* routed, const float* shexp_down, float share,
+                            float* out, std::size_t embd) {
+    (void)routed; (void)shexp_down; (void)share; (void)out; (void)embd;
+}
+
 void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max_tok,
                                    const float* q_norm, const float* k_new, const float* v_new,
                                    const float* gate_q, const std::uint8_t* keep_mask,

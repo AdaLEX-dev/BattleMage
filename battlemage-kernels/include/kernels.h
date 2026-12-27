@@ -340,4 +340,20 @@ void kernel_moe_bmg_q4_f16(const std::uint16_t* x_f16,
                            float* y_f32,
                            std::size_t n_exp, std::size_t embd, std::size_t ffn);
 
+// Shared-expert post-processing on device: given gate_f32[n_ff] and up_f32[n_ff] (from
+// BMG-Q4), computes act_f16 = fp16(silu(gate) * up) for the down projection.
+void kernel_moe_shexp_swiglu_f16(const float* gate, const float* up,
+                                 std::uint16_t* act_f16, std::size_t n_ff);
+
+// Weighted combine: out[i] += share * shexp_down[i] + share_routed_scale.
+// Simply: out[i] = share * down[i], where down[i] is the shared expert's down output.
+void kernel_moe_shexp_combine_f32(const float* down, float share, float* out, std::size_t embd);
+
+// Add a second vector scaled by 1.0: out[i] += a[i].
+void kernel_add_inplace_f32(float* out, const float* a, std::size_t n);
+
+// out[i] = routed[i] + share * shexp_down[i].
+void kernel_moe_combine_f32(const float* routed, const float* shexp_down, float share,
+                            float* out, std::size_t embd);
+
 } // namespace battlemage

@@ -330,6 +330,23 @@ struct Qwen4GpuBackend::Impl {
     struct HcWeights { const ResidentW* down = nullptr; const ResidentW* up = nullptr; };
     std::unordered_map<std::string, HcWeights> hc_cache;
 
+    // Fused MoE layer staging buffers.
+    struct MoeStatic {
+        const ResidentW* router = nullptr;
+        const ResidentW* sh_gate = nullptr;
+        const ResidentW* sh_up = nullptr;
+        const ResidentW* sh_down = nullptr;
+        const ResidentW* rot = nullptr; // unused placeholder
+        std::unique_ptr<Buffer> gate_inp_shexp_dev;
+        bool resolved = false;
+    };
+    std::vector<MoeStatic> moe_static;
+    Buffer moe_cur_f16, moe_router_dev, moe_router_host_buf, moe_sh_gate_dev, moe_sh_up_dev,
+           moe_sh_act_f16, moe_sh_down_dev, moe_routed_dev, moe_out_dev, moe_share_dev,
+           moe_gate_shexp_bias_dev;
+    std::size_t moe_sh_cap = 0, moe_router_cap = 0;
+    std::vector<float> moe_router_host, moe_out_host;
+
     std::unique_ptr<ExpertPool> pool;
 
     // GPU staging
@@ -1784,6 +1801,230 @@ bool Qwen4GpuBackend::expert_ffn_layer(int il, const std::vector<int>& experts,
         im.layer_misses_last = cpu_idx.size();
         im.layer_ms_last = std::chrono::duration<double, std::milli>(t_layer1 - t_layer0).count();
     }
+    return true;
+}
+
+bool Qwen4GpuBackend::moe_layer_step(int il, const float* cur, int embd, int n_ff,
+                                     int n_ff_sh, float lam, int prot, float* out) {
+    Impl& im = *impl_;
+    if (il < 0 || il >= im.n_layers || embd <= 0 || n_ff <= 0) return false;
+    // Resolve per-layer weights once.
+    if (im.moe_static.size() < static_cast<std::size_t>(im.n_layers)) {
+        im.moe_static.resize(static_cast<std::size_t>(im.n_layers));
+    }
+    auto& ms = im.moe_static[static_cast<std::size_t>(il)];
+    if (!ms.resolved) {
+        const std::string lpfx = "blk." + std::to_string(il) + ".";
+        auto R = [&](const std::string& n) -> const ResidentW* {
+            auto it = im.resident.find(lpfx + n);
+            return it == im.resident.end() ? nullptr : &it->second;
+        };
+        ms.router = R("ffn_gate_inp.weight");
+        ms.sh_gate = R("ffn_gate_shexp.weight");
+        ms.sh_up = R("ffn_up_shexp.weight");
+        ms.sh_down = R("ffn_down_shexp.weight");
+        if (!ms.router || !ms.sh_gate || !ms.sh_up || !ms.sh_down) return false;
+        ms.resolved = true;
+    }
+    const ResidentW& wr = *ms.router;
+    const ResidentW& wsg = *ms.sh_gate;
+    const ResidentW& wsu = *ms.sh_up;
+    const ResidentW& wsd = *ms.sh_down;
+    const std::size_t embd_z = static_cast<std::size_t>(embd);
+    const std::size_t ffn_z = static_cast<std::size_t>(n_ff);
+    const std::size_t fsh_z = static_cast<std::size_t>(n_ff_sh);
+
+    // Ensure staging buffers.
+    if (im.moe_cur_f16.size() < embd_z * sizeof(std::uint16_t)) {
+        im.moe_cur_f16 = Buffer(embd_z * sizeof(std::uint16_t));
+    }
+    if (im.moe_router_cap < wr.rows) {
+        im.moe_router_dev = Buffer(wr.rows * sizeof(float));
+        im.moe_router_host.resize(wr.rows);
+        im.moe_router_cap = wr.rows;
+    }
+    if (im.moe_sh_cap < fsh_z) {
+        im.moe_sh_gate_dev = Buffer(fsh_z * sizeof(float));
+        im.moe_sh_up_dev = Buffer(fsh_z * sizeof(float));
+        im.moe_sh_act_f16 = Buffer(fsh_z * sizeof(std::uint16_t));
+        im.moe_sh_down_dev = Buffer(embd_z * sizeof(float));
+        im.moe_out_host.resize(embd_z);
+        im.moe_sh_cap = fsh_z;
+    }
+    if (im.moe_routed_dev.size() < embd_z * sizeof(float)) {
+        im.moe_routed_dev = Buffer(embd_z * sizeof(float));
+    }
+    if (im.moe_out_dev.size() < embd_z * sizeof(float)) {
+        im.moe_out_dev = Buffer(embd_z * sizeof(float));
+    }
+    // Pack cur→fp16 on host.
+    if (im.x_host_f16.size() < embd_z) {
+        im.x_host_f16.resize(embd_z);
+        im.x_dev_f16 = Buffer(embd_z * sizeof(std::uint16_t));
+    }
+    for (int k = 0; k < embd; ++k) im.x_host_f16[static_cast<std::size_t>(k)] = f32_to_fp16_bits(cur[k]);
+    // Also compute shexp gate scalar share = sigmoid(dot(cur, ffn_gate_inp_shexp)) on host.
+    // Load the bias vector once per layer.
+    float share = 1.0f;
+    {
+        const std::string sn = "blk." + std::to_string(il) + ".ffn_gate_inp_shexp.weight";
+        if (im.model && im.model->has_tensor(sn)) {
+            // Cache the ffn_gate_inp_shexp host vector per layer in a small map.
+            static thread_local std::unordered_map<int, std::vector<float>> cache;
+            auto it = cache.find(il);
+            if (it == cache.end()) {
+                std::vector<float> v;
+                if (im.model->load_tensor_f32_rows(sn, 0, 1, v) && v.size() == embd_z) {
+                    it = cache.emplace(il, std::move(v)).first;
+                }
+            }
+            if (it != cache.end()) {
+                double sg = 0.0;
+                for (int i = 0; i < embd; ++i) sg += static_cast<double>(cur[i]) * it->second[static_cast<std::size_t>(i)];
+                share = 1.0f / (1.0f + std::exp(-static_cast<float>(sg)));
+            }
+        }
+    }
+
+    auto& q = get_sycl_queue();
+    const auto* cur16 = static_cast<const std::uint16_t*>(im.moe_cur_f16.data());
+    q.memcpy(im.moe_cur_f16.data(), im.x_host_f16.data(), embd_z * sizeof(std::uint16_t)).wait();
+
+    // Phase A: enqueue router + shared expert chain; get event on router D2H copy.
+    auto* router_dev = static_cast<float*>(im.moe_router_dev.data());
+    kernel_linear_q4_f16_f32(
+        cur16, static_cast<const std::uint32_t*>(wr.packed.data()),
+        static_cast<const std::uint16_t*>(wr.scales.data()),
+        nullptr, router_dev, 1, wr.cols, wr.rows);
+    auto ev_router = q.memcpy(im.moe_router_host.data(), router_dev,
+                              wr.rows * sizeof(float));
+    // Shared expert: gate + up → swiglu → down (all on device, overlap with host routing).
+    kernel_linear_q4_f16_f32(
+        cur16, static_cast<const std::uint32_t*>(wsg.packed.data()),
+        static_cast<const std::uint16_t*>(wsg.scales.data()),
+        nullptr, static_cast<float*>(im.moe_sh_gate_dev.data()), 1, wsg.cols, wsg.rows);
+    kernel_linear_q4_f16_f32(
+        cur16, static_cast<const std::uint32_t*>(wsu.packed.data()),
+        static_cast<const std::uint16_t*>(wsu.scales.data()),
+        nullptr, static_cast<float*>(im.moe_sh_up_dev.data()), 1, wsu.cols, wsu.rows);
+    kernel_moe_shexp_swiglu_f16(
+        static_cast<const float*>(im.moe_sh_gate_dev.data()),
+        static_cast<const float*>(im.moe_sh_up_dev.data()),
+        static_cast<std::uint16_t*>(im.moe_sh_act_f16.data()), fsh_z);
+    kernel_linear_q4_f16_f32(
+        static_cast<const std::uint16_t*>(im.moe_sh_act_f16.data()),
+        static_cast<const std::uint32_t*>(wsd.packed.data()),
+        static_cast<const std::uint16_t*>(wsd.scales.data()),
+        nullptr, static_cast<float*>(im.moe_sh_down_dev.data()), 1, wsd.cols, wsd.rows);
+
+    // Wait only for router results (shared expert runs in parallel on GPU).
+    ev_router.wait();
+
+    // Phase B: routing on host (softmax + LocalMaxxer bias toward resident experts).
+    const int n_exp = static_cast<int>(wr.rows);
+    const int n_used = static_cast<int>(im.model->qwen4_config().n_expert_used);
+    std::vector<float> raw_p(static_cast<std::size_t>(n_exp));
+    std::vector<float> router_p(static_cast<std::size_t>(n_exp));
+    float mx = -1e30f;
+    for (int e = 0; e < n_exp; ++e) mx = std::max(mx, im.moe_router_host[static_cast<std::size_t>(e)]);
+    double se = 0.0;
+    for (int e = 0; e < n_exp; ++e) {
+        const float pv = std::exp(im.moe_router_host[static_cast<std::size_t>(e)] - mx);
+        raw_p[static_cast<std::size_t>(e)] = pv;
+        router_p[static_cast<std::size_t>(e)] = pv;
+        se += pv;
+    }
+    const float inv_se = se > 0.0 ? static_cast<float>(1.0 / se) : 0.0f;
+    for (float& r : router_p) r *= inv_se;
+    std::vector<int> order(static_cast<std::size_t>(n_exp));
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const float ra = raw_p[static_cast<std::size_t>(a)];
+        const float rb = raw_p[static_cast<std::size_t>(b)];
+        if (ra != rb) return ra > rb;
+        return a < b;
+    });
+    if (lam > 0.0f && n_used > 1 && prot < n_used) {
+        float lo = raw_p[0], hi = raw_p[0];
+        for (float v : raw_p) { lo = std::min(lo, v); hi = std::max(hi, v); }
+        const float bias = lam * (hi - lo);
+        const int keep = std::max(0, prot);
+        if (bias > 0.0f) {
+            std::vector<std::uint8_t> resident(static_cast<std::size_t>(n_exp), 0);
+            for (int e = 0; e < n_exp; ++e) resident[static_cast<std::size_t>(e)] = im.is_expert_resident(il, e) ? 1 : 0;
+            auto score = [&](int e) {
+                const float s = raw_p[static_cast<std::size_t>(e)];
+                return resident[static_cast<std::size_t>(e)] ? (s + bias) : s;
+            };
+            std::sort(order.begin() + keep, order.end(), [&](int a, int b) {
+                const float sa = score(a), sb = score(b);
+                if (sa != sb) return sa > sb;
+                return a < b;
+            });
+        }
+    }
+    float* urow = im.usage.data() + static_cast<std::size_t>(il) * static_cast<std::size_t>(n_exp);
+    const Impl::LayerSlots& L = im.layer_slots[static_cast<std::size_t>(il)];
+    std::vector<int> sel(static_cast<std::size_t>(n_used));
+    std::vector<float> wts(static_cast<std::size_t>(n_used));
+    double wsum = 0.0;
+    bool all_resident = true;
+    for (int i = 0; i < n_used; ++i) {
+        const int e = order[static_cast<std::size_t>(i)];
+        sel[static_cast<std::size_t>(i)] = e;
+        wts[static_cast<std::size_t>(i)] = router_p[static_cast<std::size_t>(e)];
+        urow[e] += 1.0f;
+        wsum += wts[static_cast<std::size_t>(i)];
+        if (L.expert_slot[static_cast<std::size_t>(e)] < 0) all_resident = false;
+    }
+    if (!all_resident) {
+        // Record usage for remaining experts and ask caller to use the hybrid path (avoid
+        // double-counting: subtract what we already added, caller will re-add).
+        for (int i = 0; i < n_used; ++i) urow[sel[static_cast<std::size_t>(i)]] -= 1.0f;
+        q.wait(); // consume shared-expert work queued above
+        return false;
+    }
+    if (wsum > 0.0) for (float& w : wts) w = static_cast<float>(w / wsum);
+    // Any pending background promotions?
+    im.poll_promotions();
+
+    // Build descriptor & enqueue MoE kernel + combine, then single wait.
+    const std::uint64_t sbase_arena = 0;
+    (void)sbase_arena;
+    const std::size_t desc_bytes = static_cast<std::size_t>(n_used) * 16 * sizeof(std::uint32_t);
+    if (im.desc_dev.size() < desc_bytes) {
+        im.desc_dev = Buffer(desc_bytes);
+    }
+    std::vector<std::uint32_t> desc_vec(static_cast<std::size_t>(n_used) * 16, 0);
+    for (int i = 0; i < n_used; ++i) {
+        const int e = sel[static_cast<std::size_t>(i)];
+        const int slot = L.expert_slot[static_cast<std::size_t>(e)];
+        const std::uint64_t sbase = L.base_off + static_cast<std::uint64_t>(slot) * L.slot_size;
+        const std::uint64_t gp = sbase + L.g_off, gs = gp + L.g_packed_bytes;
+        const std::uint64_t up = sbase + L.u_off, us = up + L.u_packed_bytes;
+        const std::uint64_t dp = sbase + L.d_off, ds = dp + L.d_packed_bytes;
+        auto put64 = [&](int at, std::uint64_t v) {
+            desc_vec[static_cast<std::size_t>(i) * 16 + at] = static_cast<std::uint32_t>(v & 0xFFFFFFFFu);
+            desc_vec[static_cast<std::size_t>(i) * 16 + at + 1] = static_cast<std::uint32_t>(v >> 32);
+        };
+        put64(0, gp); put64(2, gs);
+        put64(4, up); put64(6, us);
+        put64(8, dp); put64(10, ds);
+        desc_vec[static_cast<std::size_t>(i) * 16 + 12] = static_cast<std::uint32_t>(e);
+        float w = wts[static_cast<std::size_t>(i)];
+        std::memcpy(&desc_vec[static_cast<std::size_t>(i) * 16 + 13], &w, 4);
+    }
+    q.memcpy(im.desc_dev.data(), desc_vec.data(), desc_vec.size() * sizeof(std::uint32_t)).wait();
+    kernel_moe_bmg_q4_f16(cur16, static_cast<const std::uint8_t*>(im.raw_arena->data()),
+                          static_cast<const std::uint32_t*>(im.desc_dev.data()),
+                          static_cast<float*>(im.moe_routed_dev.data()),
+                          static_cast<std::size_t>(n_used), embd_z, ffn_z);
+    kernel_moe_combine_f32(static_cast<const float*>(im.moe_routed_dev.data()),
+                           static_cast<const float*>(im.moe_sh_down_dev.data()),
+                           share, static_cast<float*>(im.moe_out_dev.data()), embd_z);
+    q.memcpy(im.moe_out_host.data(), im.moe_out_dev.data(), embd_z * sizeof(float)).wait();
+    std::memcpy(out, im.moe_out_host.data(), embd_z * sizeof(float));
+    im.hits += static_cast<std::size_t>(n_used) * 3;
     return true;
 }
 
