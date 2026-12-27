@@ -81,6 +81,16 @@ QuantizedQ4 quantize_matrix_bmg_q4(const float* w, std::size_t rows, std::size_t
 // Bit-exact direct transcoder: GGUF Q4_0 (18B/block) -> BMG-Q4 (16B uint4 + FP16 scale)
 // Zero float dequant/requant overhead.
 QuantizedQ4 transcode_gguf_q4_0_to_bmg_q4(const std::uint8_t* raw, std::size_t rows, std::size_t cols);
+// Fused single-pass GGUF -> BMG-Q4 transcoder for Q4_K / Q5_K / Q6_K / IQ4_XS / Q4_0 / Q8_0 / F16 / BF16 / F32.
+// No intermediate F32 buffer, no internal threading (caller parallelizes over rows).
+// `raw` holds `rows` contiguous rows of `cols` elements in GGUF block layout.
+void transcode_gguf_to_bmg_q4(GGMLType type, const std::uint8_t* raw, std::size_t rows, std::size_t cols,
+                              std::uint32_t* packed_out, std::uint16_t* scales_out);
+// Fused GEMV directly from GGUF-quantized weights: y[rows] = W[rows, cols] * x[cols]
+// Reads raw GGUF blocks (Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL/F16/BF16/F32) without materializing F32.
+void gemv_gguf_quant(GGMLType type, const std::uint8_t* raw, std::size_t rows, std::size_t cols,
+                     const float* x, float* y, int n_threads = 1);
+
 void dequantize_matrix_bmg_q4(const QuantizedQ4& q, float* out);
 
 // BMG-Q3: Group-32 symmetric INT3 in SOA layout (3 uint32_t words = 12 bytes per group)

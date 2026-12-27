@@ -9,6 +9,7 @@
 #include <battlemage/sycl_context.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -103,6 +104,7 @@ struct Qwen4GpuBackend::Impl {
     std::size_t expert_budget = 8ull * 1024ull * 1024ull * 1024ull;
     std::size_t resident_total = 0;
     std::size_t hits = 0, misses = 0;
+    std::size_t cpu_path_calls = 0;
 
     // Staging buffers (device + host)
     Buffer x_dev;       // fp16 activations pool
@@ -165,11 +167,11 @@ struct Qwen4GpuBackend::Impl {
         const bool trace = (timing_env && timing_env[0] == '1');
         const auto t0 = std::chrono::high_resolution_clock::now();
 
-        // Parallel raw-slice load -> dequant -> BMG-Q4 quantize, split into row chunks across threads.
+        // Parallel raw-slice load -> single-pass GGUF->BMG-Q4 transcode (no intermediate F32).
         const std::uint64_t slice_off = static_cast<std::uint64_t>(expert) * rows;
         const std::size_t bs = GGUFReader::ggml_type_block_size(ti->type);
         const std::size_t bb = GGUFReader::ggml_type_block_bytes(ti->type);
-        if ((cols % bs) != 0) return false;
+        if ((cols % bs) != 0 || (cols % BMG_QUANT_GROUP) != 0) return false;
         const std::uint64_t row_raw_bytes = (cols / bs) * bb;
         std::vector<std::uint8_t> raw;
         if (!model->load_tensor_raw_range(tname, slice_off * row_raw_bytes,
@@ -186,15 +188,9 @@ struct Qwen4GpuBackend::Impl {
         auto worker = [&](std::size_t r_begin, std::size_t r_end) {
             const std::size_t n = r_end - r_begin;
             if (n == 0) return;
-            TensorInfo slice_info = *ti;
-            slice_info.dims = {static_cast<std::int64_t>(n), static_cast<std::int64_t>(cols)};
-            Tensor tmp;
-            if (!dequantize_tensor(slice_info, raw.data() + r_begin * row_raw_bytes, tmp)) return;
-            auto q = quantize_matrix_bmg_q4(static_cast<const float*>(tmp.data()), n, cols);
-            std::memcpy(packed_all.data() + r_begin * groups_per_row * 4,
-                        q.packed.data(), q.packed.size() * sizeof(std::uint32_t));
-            std::memcpy(scales_all.data() + r_begin * groups_per_row,
-                        q.scales.data(), q.scales.size() * sizeof(std::uint16_t));
+            transcode_gguf_to_bmg_q4(ti->type, raw.data() + r_begin * row_raw_bytes, n, cols,
+                                     packed_all.data() + r_begin * groups_per_row * 4,
+                                     scales_all.data() + r_begin * groups_per_row);
         };
         if (n_threads <= 1) {
             worker(0, rows);
@@ -258,6 +254,139 @@ struct Qwen4GpuBackend::Impl {
             const ResidentW* dummy = nullptr;
             get_or_load_expert(model, il, ex, kind, dummy);
         }
+    }
+
+    bool has_all_slices(int il, int ex) const {
+        return experts.find(expert_key(il, ex, 0)) != experts.end() &&
+               experts.find(expert_key(il, ex, 1)) != experts.end() &&
+               experts.find(expert_key(il, ex, 2)) != experts.end();
+    }
+
+    // Compute one expert FFN on CPU directly from raw GGUF bytes via fused quantized GEMV.
+    struct RawExpertSlice {
+        GGMLType type = GGMLType::F32;
+        std::size_t rows = 0, cols = 0;
+        std::vector<std::uint8_t> raw;
+        bool loaded = false;
+    };
+
+    bool load_raw_expert_slice(const Model* model, int il, int ex, int kind, RawExpertSlice& s) const {
+        if (s.loaded) return true;
+        const std::string tname = expert_tensor_name(il, kind);
+        const TensorInfo* ti = model->get_tensor_info(tname);
+        if (!ti || ti->dims.size() < 3) return false;
+        const std::size_t rows = static_cast<std::size_t>(ti->dims[1]);
+        const std::size_t cols = static_cast<std::size_t>(ti->dims[2]);
+        const std::size_t bs = GGUFReader::ggml_type_block_size(ti->type);
+        const std::size_t bb = GGUFReader::ggml_type_block_bytes(ti->type);
+        if ((cols % bs) != 0) return false;
+        const std::uint64_t row_bytes = (cols / bs) * bb;
+        const std::uint64_t off = static_cast<std::uint64_t>(ex) * rows * row_bytes;
+        s.type = ti->type;
+        s.rows = rows;
+        s.cols = cols;
+        s.raw.clear();
+        if (!model->load_tensor_raw_range(tname, off,
+                                          static_cast<std::size_t>(rows * row_bytes), s.raw)) {
+            return false;
+        }
+        s.loaded = true;
+        return true;
+    }
+
+    // CPU fallback for non-cached experts: parallel across (expert × matrix) with single-thread GEMV per task.
+    bool run_expert_layer_cpu(const Model* model, int il, const std::vector<int>& experts_idx,
+                              const std::vector<float>& weights, const float* x,
+                              float* acc_out, int embd, int n_ff) {
+        const std::size_t ne = experts_idx.size();
+        if (ne == 0) return true;
+
+        const bool trace = (std::getenv("BATTLEMAGE_QWEN4_TRACE") && std::getenv("BATTLEMAGE_QWEN4_TRACE")[0] == '1');
+        ++cpu_path_calls;
+        const auto tload0 = std::chrono::high_resolution_clock::now();
+        // Load raw slices for all requested experts in parallel (page-cache/NVMe reads).
+        struct ExpRaw { RawExpertSlice sg, su, sd; };
+        std::vector<ExpRaw> raw(ne);
+        {
+            const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+            const std::size_t nt = std::min<std::size_t>(hw, ne * 3);
+            std::vector<std::atomic<int>> failed(1);
+            failed[0].store(0);
+            auto loader = [&](std::size_t t) {
+                for (std::size_t k = t; k < ne * 3; k += nt) {
+                    const std::size_t i = k / 3;
+                    const int kind = static_cast<int>(k % 3);
+                    RawExpertSlice& dst = (kind == 0) ? raw[i].sg : (kind == 1) ? raw[i].su : raw[i].sd;
+                    if (!load_raw_expert_slice(model, il, experts_idx[i], kind, dst)) {
+                        failed[0].store(1);
+                    }
+                }
+            };
+            std::vector<std::thread> pool;
+            for (std::size_t t = 0; t < nt; ++t) pool.emplace_back(loader, t);
+            for (auto& th : pool) th.join();
+            if (failed[0].load()) return false;
+        }
+        const auto tload1 = std::chrono::high_resolution_clock::now();
+
+        std::vector<std::vector<float>> gate(ne, std::vector<float>(static_cast<std::size_t>(n_ff)));
+        std::vector<std::vector<float>> up(ne, std::vector<float>(static_cast<std::size_t>(n_ff)));
+        std::vector<std::vector<float>> act(ne, std::vector<float>(static_cast<std::size_t>(n_ff)));
+        std::vector<std::vector<float>> down(ne, std::vector<float>(static_cast<std::size_t>(embd)));
+
+        // Phase 1: gate + up (2*ne independent single-thread GEMVs) across a thread pool.
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const std::size_t n_tasks1 = ne * 2;
+        const std::size_t n_threads = std::min<std::size_t>(hw, n_tasks1);
+        auto phase1 = [&](std::size_t t) {
+            for (std::size_t k = t; k < n_tasks1; k += n_threads) {
+                const std::size_t i = k / 2;
+                const int is_up = static_cast<int>(k % 2);
+                const RawExpertSlice& s = is_up ? raw[i].su : raw[i].sg;
+                float* dst = is_up ? up[i].data() : gate[i].data();
+                gemv_gguf_quant(s.type, s.raw.data(), s.rows, s.cols, x, dst, 1);
+            }
+        };
+        {
+            std::vector<std::thread> pool;
+            for (std::size_t t = 0; t < n_threads; ++t) pool.emplace_back(phase1, t);
+            for (auto& th : pool) th.join();
+        }
+        // SwiGLU
+        for (std::size_t i = 0; i < ne; ++i) {
+            for (int d = 0; d < n_ff; ++d) {
+                const float g = gate[i][static_cast<std::size_t>(d)];
+                act[i][static_cast<std::size_t>(d)] =
+                    (g / (1.0f + std::exp(-g))) * up[i][static_cast<std::size_t>(d)];
+            }
+        }
+        // Phase 2: down projections (ne tasks)
+        const std::size_t n_threads2 = std::min<std::size_t>(hw, ne);
+        auto phase2 = [&](std::size_t t) {
+            for (std::size_t i = t; i < ne; i += n_threads2) {
+                const RawExpertSlice& s = raw[i].sd;
+                gemv_gguf_quant(s.type, s.raw.data(), s.rows, s.cols, act[i].data(), down[i].data(), 1);
+            }
+        };
+        {
+            std::vector<std::thread> pool;
+            for (std::size_t t = 0; t < n_threads2; ++t) pool.emplace_back(phase2, t);
+            for (auto& th : pool) th.join();
+        }
+        for (std::size_t i = 0; i < ne; ++i) {
+            const float w = weights[i];
+            for (int d = 0; d < embd; ++d) {
+                acc_out[d] += w * down[i][static_cast<std::size_t>(d)];
+            }
+        }
+        if (trace) {
+            const auto tend = std::chrono::high_resolution_clock::now();
+            const double load_ms = std::chrono::duration<double, std::milli>(tload1 - tload0).count();
+            const double comp_ms = std::chrono::duration<double, std::milli>(tend - tload1).count();
+            std::cout << "  [cpu exp] L" << il << " n=" << ne << " load=" << load_ms
+                      << "ms comp=" << comp_ms << "ms\n";
+        }
+        return true;
     }
 
     bool run_batch(const Model* model, const std::vector<Qwen4LinearJob>& jobs) {
@@ -407,6 +536,128 @@ bool Qwen4GpuBackend::run_batch(const std::vector<Qwen4LinearJob>& jobs) {
 
 void Qwen4GpuBackend::prefetch_experts(const std::vector<std::tuple<int,int,int>>& items) {
     impl_->prefetch_experts(impl_->model, items);
+}
+
+bool Qwen4GpuBackend::expert_ffn_layer(int il, const std::vector<int>& experts,
+                                       const std::vector<float>& weights, const float* x,
+                                       float* acc_out, int embd, int n_ff) {
+    auto* impl = impl_.get();
+    const std::size_t n = experts.size();
+    std::fill(acc_out, acc_out + embd, 0.0f);
+
+    std::vector<int> gpu_idx, cpu_idx;
+    std::vector<const ResidentW*> wg(n, nullptr), wu(n, nullptr), wd(n, nullptr);
+    for (std::size_t i = 0; i < n; ++i) {
+        const int ex = experts[i];
+        bool all_cached = true;
+        int kinds_hit = 0;
+        for (int k = 0; k < 3; ++k) {
+            auto it = impl->experts.find(expert_key(il, ex, k));
+            if (it != impl->experts.end()) {
+                ++kinds_hit;
+            } else {
+                all_cached = false;
+            }
+        }
+        if (all_cached) {
+            gpu_idx.push_back(static_cast<int>(i));
+            wg[i] = &impl->experts.at(expert_key(il, ex, 0)).w;
+            wu[i] = &impl->experts.at(expert_key(il, ex, 1)).w;
+            wd[i] = &impl->experts.at(expert_key(il, ex, 2)).w;
+            for (int k = 0; k < 3; ++k) {
+                auto& e = impl->experts.at(expert_key(il, ex, k));
+                impl->expert_lru.erase(e.lru_it);
+                impl->expert_lru.push_back(expert_key(il, ex, k));
+                e.lru_it = std::prev(impl->expert_lru.end());
+            }
+            impl->hits += 3;
+        } else {
+            cpu_idx.push_back(static_cast<int>(i));
+            // Try to promote into VRAM cache if there's room (no eviction of hot experts yet).
+            const std::size_t need = static_cast<std::size_t>(3 - kinds_hit);
+            (void)need;
+            // Only cache up to ~95% of budget; avoid evicting on every miss.
+            if (impl->expert_bytes + 3 * 600 * 1024 < impl->expert_budget) {
+                for (int k = 0; k < 3; ++k) {
+                    if (impl->experts.find(expert_key(il, ex, k)) == impl->experts.end()) {
+                        const ResidentW* dummy = nullptr;
+                        impl->get_or_load_expert(impl->model, il, ex, k, dummy);
+                    }
+                }
+                // If all three are now cached, run this expert on GPU in the batched phase.
+                if (impl->has_all_slices(il, ex)) {
+                    gpu_idx.push_back(static_cast<int>(i));
+                    wg[i] = &impl->experts.at(expert_key(il, ex, 0)).w;
+                    wu[i] = &impl->experts.at(expert_key(il, ex, 1)).w;
+                    wd[i] = &impl->experts.at(expert_key(il, ex, 2)).w;
+                    cpu_idx.pop_back();
+                }
+            } else {
+                impl->misses += 3;
+            }
+        }
+    }
+
+    // CPU fused path for uncached experts (raw GGUF -> quantized GEMV, parallel)
+    if (!cpu_idx.empty()) {
+        std::vector<int> c_ex;
+        std::vector<float> c_w;
+        for (int i : cpu_idx) {
+            c_ex.push_back(experts[static_cast<std::size_t>(i)]);
+            c_w.push_back(weights[static_cast<std::size_t>(i)]);
+        }
+        if (!impl->run_expert_layer_cpu(impl->model, il, c_ex, c_w, x, acc_out, embd, n_ff)) {
+            std::cerr << "Qwen4GpuBackend: cpu expert path failed at L" << il << "\n";
+            return false;
+        }
+    }
+
+    // GPU batched path for cached experts
+    if (!gpu_idx.empty()) {
+        const std::size_t gn = gpu_idx.size();
+        const std::size_t nff = static_cast<std::size_t>(n_ff);
+        std::vector<std::vector<float>> gates(gn, std::vector<float>(nff));
+        std::vector<std::vector<float>> ups(gn, std::vector<float>(nff));
+        std::vector<std::vector<float>> acts(gn, std::vector<float>(nff));
+        std::vector<std::vector<float>> downs(gn, std::vector<float>(static_cast<std::size_t>(embd)));
+
+        std::vector<Qwen4LinearJob> gu_jobs;
+        gu_jobs.reserve(gn * 2);
+        for (std::size_t j = 0; j < gn; ++j) {
+            const std::size_t i = static_cast<std::size_t>(gpu_idx[j]);
+            Qwen4LinearJob jg;
+            jg.layer = il; jg.expert = experts[i]; jg.kind = 0; jg.x = x;
+            jg.in_dim = static_cast<std::size_t>(embd); jg.out_dim = nff; jg.y = gates[j].data();
+            Qwen4LinearJob ju = jg; ju.kind = 1; ju.y = ups[j].data();
+            gu_jobs.push_back(std::move(jg));
+            gu_jobs.push_back(std::move(ju));
+        }
+        if (!impl->run_batch(impl->model, gu_jobs)) return false;
+        for (std::size_t j = 0; j < gn; ++j) {
+            for (std::size_t d = 0; d < nff; ++d) {
+                const float g = gates[j][d];
+                acts[j][d] = (g / (1.0f + std::exp(-g))) * ups[j][d];
+            }
+        }
+        std::vector<Qwen4LinearJob> d_jobs;
+        d_jobs.reserve(gn);
+        for (std::size_t j = 0; j < gn; ++j) {
+            const std::size_t i = static_cast<std::size_t>(gpu_idx[j]);
+            Qwen4LinearJob jd;
+            jd.layer = il; jd.expert = experts[i]; jd.kind = 2; jd.x = acts[j].data();
+            jd.in_dim = nff; jd.out_dim = static_cast<std::size_t>(embd); jd.y = downs[j].data();
+            d_jobs.push_back(std::move(jd));
+        }
+        if (!impl->run_batch(impl->model, d_jobs)) return false;
+        for (std::size_t j = 0; j < gn; ++j) {
+            const std::size_t i = static_cast<std::size_t>(gpu_idx[j]);
+            const float w = weights[i];
+            for (int d = 0; d < embd; ++d) {
+                acc_out[d] += w * downs[j][static_cast<std::size_t>(d)];
+            }
+        }
+    }
+    return true;
 }
 
 std::size_t Qwen4GpuBackend::resident_bytes() const { return impl_->resident_total; }

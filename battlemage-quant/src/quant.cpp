@@ -9,6 +9,10 @@
 #include <stdexcept>
 #include <thread>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 namespace battlemage {
 
 // ----- Read little-endian fp16 -----
@@ -722,6 +726,631 @@ void dequantize_matrix_bmg_q3(const QuantizedQ3& q, float* out) {
             dst[31] = static_cast<float>(static_cast<int>(v31) - 4) * scale;
         }
     }
+}
+
+// ----- Fused GGUF -> BMG-Q4 transcoder (single pass, no F32 tensor) -----
+
+namespace {
+
+inline void quantize_group32_to_bmg_q4(const float* v, std::uint32_t* out4, std::uint16_t* scale_out) {
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        const float a = std::fabs(v[i]);
+        if (a > amax) amax = a;
+    }
+    const std::uint16_t s_f16 = f32_to_fp16_bits(std::max(amax, 1e-8f) / 7.0f);
+    const float sc = fp16_bits_to_f32(s_f16);
+    const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+    *scale_out = s_f16;
+    for (int word = 0; word < 4; ++word) {
+        std::uint32_t p = 0;
+        for (int k = 0; k < 8; ++k) {
+            const float val = v[word * 8 + k] * inv;
+            int qi = static_cast<int>(std::lround(val)) + 8;
+            if (qi < 0) qi = 0;
+            else if (qi > 15) qi = 15;
+            p |= static_cast<std::uint32_t>(qi) << (k * 4);
+        }
+        out4[word] = p;
+    }
+}
+
+// Dequantize one 256-element K-quant superblock into f32 tmp[256].
+void dequant_superblock(GGMLType type, const std::uint8_t* block, float* tmp) {
+    switch (type) {
+        case GGMLType::Q4_K: dequantize_gguf_q4_k(block, tmp); break;
+        case GGMLType::Q5_K: dequantize_gguf_q5_k(block, tmp); break;
+        case GGMLType::Q6_K: dequantize_gguf_q6_k(block, tmp); break;
+        case GGMLType::IQ4_XS: dequantize_gguf_iq4_xs(block, tmp); break;
+        default: break;
+    }
+}
+
+} // namespace
+
+void transcode_gguf_to_bmg_q4(GGMLType type, const std::uint8_t* raw, std::size_t rows, std::size_t cols,
+                              std::uint32_t* packed_out, std::uint16_t* scales_out) {
+    const std::size_t groups_per_row = cols / BMG_QUANT_GROUP;
+    switch (type) {
+        case GGMLType::Q4_0: {
+            const std::size_t nb = cols / 32;
+            for (std::size_t r = 0; r < rows; ++r) {
+                const std::uint8_t* src = raw + r * nb * 18;
+                std::uint32_t* dst_p = packed_out + r * groups_per_row * 4;
+                std::uint16_t* dst_s = scales_out + r * groups_per_row;
+                for (std::size_t b = 0; b < nb; ++b) {
+                    float tmp[32];
+                    dequantize_gguf_q4_0(src + b * 18, tmp);
+                    quantize_group32_to_bmg_q4(tmp, dst_p + b * 4, dst_s + b);
+                }
+            }
+            break;
+        }
+        case GGMLType::Q8_0: {
+            const std::size_t nb = cols / 32;
+            for (std::size_t r = 0; r < rows; ++r) {
+                const std::uint8_t* src = raw + r * nb * 34;
+                std::uint32_t* dst_p = packed_out + r * groups_per_row * 4;
+                std::uint16_t* dst_s = scales_out + r * groups_per_row;
+                for (std::size_t b = 0; b < nb; ++b) {
+                    float tmp[32];
+                    dequantize_gguf_q8_0(src + b * 34, tmp);
+                    quantize_group32_to_bmg_q4(tmp, dst_p + b * 4, dst_s + b);
+                }
+            }
+            break;
+        }
+        case GGMLType::IQ4_NL: {
+            const std::size_t nb = cols / 32;
+            for (std::size_t r = 0; r < rows; ++r) {
+                const std::uint8_t* src = raw + r * nb * 18;
+                std::uint32_t* dst_p = packed_out + r * groups_per_row * 4;
+                std::uint16_t* dst_s = scales_out + r * groups_per_row;
+                for (std::size_t b = 0; b < nb; ++b) {
+                    float tmp[32];
+                    dequantize_gguf_iq4_nl(src + b * 18, tmp);
+                    quantize_group32_to_bmg_q4(tmp, dst_p + b * 4, dst_s + b);
+                }
+            }
+            break;
+        }
+        case GGMLType::Q4_K:
+        case GGMLType::Q5_K:
+        case GGMLType::Q6_K:
+        case GGMLType::IQ4_XS: {
+            const std::size_t block_bytes =
+                (type == GGMLType::Q4_K) ? 144 :
+                (type == GGMLType::Q5_K) ? 176 :
+                (type == GGMLType::Q6_K) ? 210 : 136;
+            const std::size_t nb = cols / 256;
+            for (std::size_t r = 0; r < rows; ++r) {
+                const std::uint8_t* src = raw + r * nb * block_bytes;
+                std::uint32_t* dst_p = packed_out + r * groups_per_row * 4;
+                std::uint16_t* dst_s = scales_out + r * groups_per_row;
+                for (std::size_t b = 0; b < nb; ++b) {
+                    float tmp[256];
+                    dequant_superblock(type, src + b * block_bytes, tmp);
+                    for (int g = 0; g < 8; ++g) {
+                        quantize_group32_to_bmg_q4(tmp + g * 32, dst_p + (b * 8 + static_cast<std::size_t>(g)) * 4,
+                                                   dst_s + (b * 8 + static_cast<std::size_t>(g)));
+                    }
+                }
+            }
+            break;
+        }
+        case GGMLType::F32: {
+            for (std::size_t r = 0; r < rows; ++r) {
+                const float* src = reinterpret_cast<const float*>(raw) + r * cols;
+                for (std::size_t g = 0; g < groups_per_row; ++g) {
+                    quantize_group32_to_bmg_q4(src + g * 32,
+                                               packed_out + (r * groups_per_row + g) * 4,
+                                               scales_out + (r * groups_per_row + g));
+                }
+            }
+            break;
+        }
+        case GGMLType::F16:
+        case GGMLType::BF16: {
+            for (std::size_t r = 0; r < rows; ++r) {
+                const auto* src = reinterpret_cast<const std::uint16_t*>(raw) + r * cols;
+                for (std::size_t g = 0; g < groups_per_row; ++g) {
+                    float tmp[32];
+                    for (int i = 0; i < 32; ++i) {
+                        const std::uint16_t bits = src[g * 32 + static_cast<std::size_t>(i)];
+                        tmp[i] = (type == GGMLType::F16) ? fp16_bits_to_f32(bits) : bf16_bits_to_f32(bits);
+                    }
+                    quantize_group32_to_bmg_q4(tmp,
+                                               packed_out + (r * groups_per_row + g) * 4,
+                                               scales_out + (r * groups_per_row + g));
+                }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+// ----- Fused GEMV directly from GGUF-quantized weights (no F32 materialization) -----
+
+namespace {
+
+#if defined(__AVX2__)
+inline __m256 load_f32x8(const float* p) { return _mm256_loadu_ps(p); }
+inline float hsum_f32x8(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(lo);
+    __m128 sums = _mm_add_ps(lo, shuf);
+    shuf = _mm_movehl_ps(shuf, sums);
+    sums = _mm_add_ss(sums, shuf);
+    return _mm_cvtss_f32(sums);
+}
+#endif
+
+// Dot one row of 32-element blocks (Q4_0/Q8_0/IQ4_NL) with x[cols]
+inline float dot_row_rowquant(GGMLType type, const std::uint8_t* row_raw, const float* x, std::size_t cols) {
+    const std::size_t nb = cols / 32;
+    float acc = 0.0f;
+    if (type == GGMLType::Q4_0) {
+#if defined(__AVX2__)
+        const __m256i mask15 = _mm256_set1_epi32(0x0F);
+        const __m256i eight = _mm256_set1_epi32(8);
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 18;
+            const float d = fp16_to_f32(blk);
+            const std::uint8_t* qs = blk + 2;
+            const float* xb = x + b * 32;
+            __m256 s0 = _mm256_setzero_ps();
+            __m256 s1 = _mm256_setzero_ps();
+            for (int j = 0; j < 16; j += 8) {
+                std::uint64_t w8;
+                std::memcpy(&w8, qs + j, 8);
+                __m256i q = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<long long>(w8)));
+                __m256i lo = _mm256_sub_epi32(_mm256_and_si256(q, mask15), eight);
+                __m256i hi = _mm256_sub_epi32(_mm256_srli_epi32(q, 4), eight);
+                s0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo), load_f32x8(xb + j), s0);
+                s1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi), load_f32x8(xb + 16 + j), s1);
+            }
+            acc += d * hsum_f32x8(_mm256_add_ps(s0, s1));
+        }
+#else
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 18;
+            const float d = fp16_to_f32(blk);
+            const std::uint8_t* qs = blk + 2;
+            const float* xb = x + b * 32;
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                s0 += static_cast<float>(static_cast<int>(qs[j] & 0x0Fu) - 8) * xb[j];
+                s1 += static_cast<float>(static_cast<int>(qs[j] >> 4) - 8) * xb[j + 16];
+            }
+            acc += d * (s0 + s1);
+        }
+#endif
+    } else if (type == GGMLType::Q8_0) {
+#if defined(__AVX2__)
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 34;
+            const float d = fp16_to_f32(blk);
+            const auto* qs = reinterpret_cast<const std::int8_t*>(blk + 2);
+            const float* xb = x + b * 32;
+            __m256 s = _mm256_setzero_ps();
+            for (int j = 0; j < 32; j += 8) {
+                __m128i q8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + j));
+                __m256i q = _mm256_cvtepi8_epi32(q8);
+                s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), load_f32x8(xb + j), s);
+            }
+            acc += d * hsum_f32x8(s);
+        }
+#else
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 34;
+            const float d = fp16_to_f32(blk);
+            const auto* qs = reinterpret_cast<const std::int8_t*>(blk + 2);
+            const float* xb = x + b * 32;
+            float s = 0.0f;
+            for (int j = 0; j < 32; ++j) s += static_cast<float>(qs[j]) * xb[j];
+            acc += d * s;
+        }
+#endif
+    } else if (type == GGMLType::IQ4_NL) {
+#if defined(__AVX2__)
+        const __m128i lut128 = _mm_setr_epi8(-127, -104, -83, -65, -49, -35, -22, -10,
+                                             1, 13, 25, 38, 53, 69, 89, 113);
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 18;
+            const float d = fp16_to_f32(blk);
+            const std::uint8_t* qs = blk + 2;
+            const float* xb = x + b * 32;
+            __m128i qbytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+            __m128i lo_idx = _mm_and_si128(qbytes, _mm_set1_epi8(0x0F));
+            __m128i hi_idx = _mm_and_si128(_mm_srli_epi16(qbytes, 4), _mm_set1_epi8(0x0F));
+            __m128i lo_val = _mm_shuffle_epi8(lut128, lo_idx);
+            __m128i hi_val = _mm_shuffle_epi8(lut128, hi_idx);
+            __m256 s0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_val)), load_f32x8(xb));
+            __m256 s1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_val)), load_f32x8(xb + 16));
+            lo_val = _mm_srli_si128(lo_val, 8);
+            hi_val = _mm_srli_si128(hi_val, 8);
+            s0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_val)), load_f32x8(xb + 8), s0);
+            s1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_val)), load_f32x8(xb + 24), s1);
+            acc += d * hsum_f32x8(_mm256_add_ps(s0, s1));
+        }
+#else
+        static const float kf[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 18;
+            const float d = fp16_to_f32(blk);
+            const std::uint8_t* qs = blk + 2;
+            const float* xb = x + b * 32;
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                s0 += kf[qs[j] & 0x0Fu] * xb[j];
+                s1 += kf[qs[j] >> 4] * xb[j + 16];
+            }
+            acc += d * (s0 + s1);
+        }
+#endif
+    }
+    return acc;
+}
+
+// Dot one row of K-quant superblocks (Q4_K/Q5_K/Q6_K/IQ4_XS)
+inline float dot_row_kquant(GGMLType type, const std::uint8_t* row_raw, const float* x, std::size_t cols) {
+    const std::size_t nb = cols / 256;
+    float acc = 0.0f;
+#if defined(__AVX2__)
+    const __m256i mask15 = _mm256_set1_epi32(0x0F);
+    if (type == GGMLType::Q4_K) {
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 144;
+            const float d = fp16_to_f32(blk);
+            const float dmin = fp16_to_f32(blk + 2);
+            const std::uint8_t* scales = blk + 4;
+            const std::uint8_t* q = blk + 16;
+            const float* xb = x + b * 256;
+            int is = 0;
+            for (int j = 0; j < 256; j += 64) {
+                std::uint8_t sc, m;
+                get_scale_min_k4(is + 0, scales, sc, m);
+                const float d1 = d * static_cast<float>(sc);
+                const float m1 = dmin * static_cast<float>(m);
+                get_scale_min_k4(is + 1, scales, sc, m);
+                const float d2 = d * static_cast<float>(sc);
+                const float m2 = dmin * static_cast<float>(m);
+                const std::uint8_t* ql = q + (j / 64) * 32;
+                const float* xq = xb + j;
+                __m256 s1 = _mm256_setzero_ps(), sum1 = _mm256_setzero_ps();
+                __m256 s2 = _mm256_setzero_ps(), sum2 = _mm256_setzero_ps();
+                for (int l = 0; l < 32; l += 8) {
+                    std::uint64_t w8;
+                    std::memcpy(&w8, ql + l, 8);
+                    __m256i qb = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<long long>(w8)));
+                    __m256 qlo = _mm256_cvtepi32_ps(_mm256_and_si256(qb, mask15));
+                    __m256 qhi = _mm256_cvtepi32_ps(_mm256_srli_epi32(qb, 4));
+                    __m256 x0 = load_f32x8(xq + l);
+                    __m256 x1 = load_f32x8(xq + l + 32);
+                    s1 = _mm256_fmadd_ps(qlo, x0, s1);
+                    sum1 = _mm256_add_ps(sum1, x0);
+                    s2 = _mm256_fmadd_ps(qhi, x1, s2);
+                    sum2 = _mm256_add_ps(sum2, x1);
+                }
+                acc += (d1 * hsum_f32x8(s1) - m1 * hsum_f32x8(sum1)) +
+                       (d2 * hsum_f32x8(s2) - m2 * hsum_f32x8(sum2));
+                is += 2;
+            }
+        }
+        return acc;
+    }
+    if (type == GGMLType::Q5_K) {
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 176;
+            const float d = fp16_to_f32(blk);
+            const float dmin = fp16_to_f32(blk + 2);
+            const std::uint8_t* scales = blk + 4;
+            const std::uint8_t* qh = blk + 16;
+            const std::uint8_t* ql_base = blk + 48;
+            const float* xb = x + b * 256;
+            int is = 0;
+            std::uint8_t u1 = 1, u2 = 2;
+            for (int j = 0; j < 256; j += 64) {
+                std::uint8_t sc, m;
+                get_scale_min_k4(is + 0, scales, sc, m);
+                const float d1 = d * static_cast<float>(sc);
+                const float m1 = dmin * static_cast<float>(m);
+                get_scale_min_k4(is + 1, scales, sc, m);
+                const float d2 = d * static_cast<float>(sc);
+                const float m2 = dmin * static_cast<float>(m);
+                const std::uint8_t* ql = ql_base + (j / 64) * 32;
+                const float* xq = xb + j;
+                __m256 s1 = _mm256_setzero_ps(), sum1 = _mm256_setzero_ps();
+                __m256 s2 = _mm256_setzero_ps(), sum2 = _mm256_setzero_ps();
+                const __m256i mu1 = _mm256_set1_epi32(u1);
+                const __m256i mu2 = _mm256_set1_epi32(u2);
+                const __m256i m16 = _mm256_set1_epi32(16);
+                const __m256i zero = _mm256_setzero_si256();
+                for (int l = 0; l < 32; l += 8) {
+                    std::uint64_t w8;
+                    std::memcpy(&w8, ql + l, 8);
+                    std::uint64_t h8;
+                    std::memcpy(&h8, qh + l, 8);
+                    __m256i qb = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<long long>(w8)));
+                    __m256i hb = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<long long>(h8)));
+                    // (h & u) != 0 ? 16 : 0  <=>  ((h & u) + 15) & ~15 when bit is 0 or 1 (u is single bit)
+                    __m256i b1 = _mm256_and_si256(hb, mu1);
+                    __m256i b2 = _mm256_and_si256(hb, mu2);
+                    __m256i hbit1 = _mm256_and_si256(_mm256_cmpgt_epi32(b1, zero), m16);
+                    __m256i hbit2 = _mm256_and_si256(_mm256_cmpgt_epi32(b2, zero), m16);
+                    __m256 qlo = _mm256_cvtepi32_ps(_mm256_or_si256(_mm256_and_si256(qb, mask15), hbit1));
+                    __m256 qhi = _mm256_cvtepi32_ps(_mm256_or_si256(_mm256_srli_epi32(qb, 4), hbit2));
+                    __m256 x0 = load_f32x8(xq + l);
+                    __m256 x1 = load_f32x8(xq + l + 32);
+                    s1 = _mm256_fmadd_ps(qlo, x0, s1);
+                    sum1 = _mm256_add_ps(sum1, x0);
+                    s2 = _mm256_fmadd_ps(qhi, x1, s2);
+                    sum2 = _mm256_add_ps(sum2, x1);
+                }
+                acc += (d1 * hsum_f32x8(s1) - m1 * hsum_f32x8(sum1)) +
+                       (d2 * hsum_f32x8(s2) - m2 * hsum_f32x8(sum2));
+                is += 2;
+                u1 = static_cast<std::uint8_t>(u1 << 2);
+                u2 = static_cast<std::uint8_t>(u2 << 2);
+            }
+        }
+        return acc;
+    }
+    if (type == GGMLType::Q6_K) {
+        const __m256i mask3 = _mm256_set1_epi32(3);
+        const __m256i sub32 = _mm256_set1_epi32(32);
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 210;
+            const float d = fp16_to_f32(blk + 208);
+            const float* xb = x + b * 256;
+            float acc_b = 0.0f;
+            for (int n = 0; n < 256; n += 128) {
+                const std::uint8_t* ql = blk + (n / 128) * 64;
+                const std::uint8_t* qh = blk + 128 + (n / 128) * 32;
+                const auto* sc = reinterpret_cast<const std::int8_t*>(blk + 192) + (n / 128) * 8;
+                const float* xn = xb + n;
+                __m256 accv = _mm256_setzero_ps();
+                for (int l = 0; l < 32; l += 8) {
+                    std::uint64_t ql0, ql1, qh0;
+                    std::memcpy(&ql0, ql + l, 8);
+                    std::memcpy(&ql1, ql + l + 32, 8);
+                    std::memcpy(&qh0, qh + l, 8);
+                    __m256i a0 = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<long long>(ql0)));
+                    __m256i a1 = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<long long>(ql1)));
+                    __m256i hb = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<long long>(qh0)));
+                    __m256i q1 = _mm256_sub_epi32(_mm256_or_si256(_mm256_and_si256(a0, mask15),
+                                        _mm256_slli_epi32(_mm256_and_si256(hb, mask3), 4)), sub32);
+                    __m256i q2 = _mm256_sub_epi32(_mm256_or_si256(_mm256_and_si256(a1, mask15),
+                                        _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(hb, 2), mask3), 4)), sub32);
+                    __m256i q3 = _mm256_sub_epi32(_mm256_or_si256(_mm256_srli_epi32(a0, 4),
+                                        _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(hb, 4), mask3), 4)), sub32);
+                    __m256i q4 = _mm256_sub_epi32(_mm256_or_si256(_mm256_srli_epi32(a1, 4),
+                                        _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(hb, 6), mask3), 4)), sub32);
+                    const int is = l / 16; // 0 for l=0,8 ; 1 for l=16,24
+                    __m256 sc0 = _mm256_set1_ps(static_cast<float>(sc[is + 0]));
+                    __m256 sc2 = _mm256_set1_ps(static_cast<float>(sc[is + 2]));
+                    __m256 sc4 = _mm256_set1_ps(static_cast<float>(sc[is + 4]));
+                    __m256 sc6 = _mm256_set1_ps(static_cast<float>(sc[is + 6]));
+                    accv = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(q1), sc0), load_f32x8(xn + l), accv);
+                    accv = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(q2), sc2), load_f32x8(xn + l + 32), accv);
+                    accv = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(q3), sc4), load_f32x8(xn + l + 64), accv);
+                    accv = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(q4), sc6), load_f32x8(xn + l + 96), accv);
+                }
+                acc_b += hsum_f32x8(accv);
+            }
+            acc += d * acc_b;
+        }
+        return acc;
+    }
+    if (type == GGMLType::IQ4_XS) {
+        const __m128i lut128 = _mm_setr_epi8(-127, -104, -83, -65, -49, -35, -22, -10,
+                                             1, 13, 25, 38, 53, 69, 89, 113);
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 136;
+            const float d = fp16_to_f32(blk);
+            std::uint16_t scales_h = 0;
+            std::memcpy(&scales_h, blk + 2, 2);
+            const std::uint8_t* scales_l = blk + 4;
+            const std::uint8_t* qs = blk + 8;
+            const float* xb = x + b * 256;
+            for (int ib = 0; ib < 8; ++ib) {
+                const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((scales_h >> (2 * ib)) & 3) << 4);
+                const float dl = d * static_cast<float>(ls - 32);
+                const float* xsub = xb + ib * 32;
+                const std::uint8_t* qsib = qs + ib * 16;
+                __m128i qbytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qsib));
+                __m128i lo_idx = _mm_and_si128(qbytes, _mm_set1_epi8(0x0F));
+                __m128i hi_idx = _mm_and_si128(_mm_srli_epi16(qbytes, 4), _mm_set1_epi8(0x0F));
+                __m128i lo_val = _mm_shuffle_epi8(lut128, lo_idx);
+                __m128i hi_val = _mm_shuffle_epi8(lut128, hi_idx);
+                __m256 s0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_val)), load_f32x8(xsub));
+                __m256 s1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_val)), load_f32x8(xsub + 16));
+                lo_val = _mm_srli_si128(lo_val, 8);
+                hi_val = _mm_srli_si128(hi_val, 8);
+                s0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_val)), load_f32x8(xsub + 8), s0);
+                s1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_val)), load_f32x8(xsub + 24), s1);
+                acc += dl * hsum_f32x8(_mm256_add_ps(s0, s1));
+            }
+        }
+        return acc;
+    }
+#endif
+    if (type == GGMLType::Q4_K) {
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 144;
+            const float d = fp16_to_f32(blk);
+            const float dmin = fp16_to_f32(blk + 2);
+            const std::uint8_t* scales = blk + 4;
+            const std::uint8_t* q = blk + 16;
+            const float* xb = x + b * 256;
+            int is = 0;
+            for (int j = 0; j < 256; j += 64) {
+                std::uint8_t sc, m;
+                get_scale_min_k4(is + 0, scales, sc, m);
+                const float d1 = d * static_cast<float>(sc);
+                const float m1 = dmin * static_cast<float>(m);
+                get_scale_min_k4(is + 1, scales, sc, m);
+                const float d2 = d * static_cast<float>(sc);
+                const float m2 = dmin * static_cast<float>(m);
+                const float* xq = xb + j;
+                const std::uint8_t* ql = q + (j / 256) * 0 + (j / 64) * 32;
+                float s1 = 0.0f, s2 = 0.0f, xsum1 = 0.0f, xsum2 = 0.0f;
+                for (int l = 0; l < 32; ++l) {
+                    const float xv = xq[l];
+                    s1 += static_cast<float>(ql[l] & 0x0Fu) * xv;
+                    xsum1 += xv;
+                }
+                for (int l = 0; l < 32; ++l) {
+                    const float xv = xq[l + 32];
+                    s2 += static_cast<float>(ql[l] >> 4) * xv;
+                    xsum2 += xv;
+                }
+                acc += (d1 * s1 - m1 * xsum1) + (d2 * s2 - m2 * xsum2);
+                is += 2;
+            }
+        }
+    } else if (type == GGMLType::Q5_K) {
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 176;
+            const float d = fp16_to_f32(blk);
+            const float dmin = fp16_to_f32(blk + 2);
+            const std::uint8_t* scales = blk + 4;
+            const std::uint8_t* qh = blk + 16;
+            const std::uint8_t* ql_base = blk + 48;
+            const float* xb = x + b * 256;
+            int is = 0;
+            std::uint8_t u1 = 1, u2 = 2;
+            for (int j = 0; j < 256; j += 64) {
+                std::uint8_t sc, m;
+                get_scale_min_k4(is + 0, scales, sc, m);
+                const float d1 = d * static_cast<float>(sc);
+                const float m1 = dmin * static_cast<float>(m);
+                get_scale_min_k4(is + 1, scales, sc, m);
+                const float d2 = d * static_cast<float>(sc);
+                const float m2 = dmin * static_cast<float>(m);
+                const float* xq = xb + j;
+                const std::uint8_t* ql = ql_base + (j / 64) * 32;
+                const std::uint8_t* qhj = qh + (j / 64) * 0;
+                (void)qhj;
+                // qh layout: 32 bytes total, each byte covers 8 high bits (bit0..7) across sub-block pairs.
+                // Following dequantize_gguf_q5_k: for each of 4 groups of 64, qh[l] for l=0..31 with u1/u2 rotating.
+                const std::uint8_t* qh_g = qh;
+                float s1 = 0.0f, s2 = 0.0f, xsum1 = 0.0f, xsum2 = 0.0f;
+                for (int l = 0; l < 32; ++l) {
+                    const float xv = xq[l];
+                    const float qv = static_cast<float>((ql[l] & 0x0Fu) + ((qh_g[l] & u1) ? 16u : 0u));
+                    s1 += qv * xv; xsum1 += xv;
+                }
+                for (int l = 0; l < 32; ++l) {
+                    const float xv = xq[l + 32];
+                    const float qv = static_cast<float>((ql[l] >> 4) + ((qh_g[l] & u2) ? 16u : 0u));
+                    s2 += qv * xv; xsum2 += xv;
+                }
+                acc += (d1 * s1 - m1 * xsum1) + (d2 * s2 - m2 * xsum2);
+                is += 2;
+                u1 = static_cast<std::uint8_t>(u1 << 2);
+                u2 = static_cast<std::uint8_t>(u2 << 2);
+            }
+        }
+    } else if (type == GGMLType::Q6_K) {
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 210;
+            const std::uint8_t* ql0 = blk;
+            const std::uint8_t* qh0 = blk + 128;
+            const auto* sc0 = reinterpret_cast<const std::int8_t*>(blk + 192);
+            const float d = fp16_to_f32(blk + 208);
+            const float* xb = x + b * 256;
+            float acc_b = 0.0f;
+            for (int n = 0; n < 256; n += 128) {
+                const std::uint8_t* ql = ql0 + (n / 128) * 64;
+                const std::uint8_t* qh = qh0 + (n / 128) * 32;
+                const std::int8_t* sc = sc0 + (n / 128) * 8;
+                const float* xn = xb + n;
+                for (int l = 0; l < 32; ++l) {
+                    const int is = l / 16;
+                    const float q1 = static_cast<float>(static_cast<int>((ql[l + 0] & 0x0Fu) | (((qh[l] >> 0) & 3) << 4)) - 32);
+                    const float q2 = static_cast<float>(static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3) << 4)) - 32);
+                    const float q3 = static_cast<float>(static_cast<int>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32);
+                    const float q4 = static_cast<float>(static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32);
+                    acc_b += static_cast<float>(sc[is + 0]) * q1 * xn[l];
+                    acc_b += static_cast<float>(sc[is + 2]) * q2 * xn[l + 32];
+                    acc_b += static_cast<float>(sc[is + 4]) * q3 * xn[l + 64];
+                    acc_b += static_cast<float>(sc[is + 6]) * q4 * xn[l + 96];
+                }
+            }
+            acc += d * acc_b;
+        }
+    } else if (type == GGMLType::IQ4_XS) {
+        static const float kf[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint8_t* blk = row_raw + b * 136;
+            const float d = fp16_to_f32(blk);
+            std::uint16_t scales_h = 0;
+            std::memcpy(&scales_h, blk + 2, 2);
+            const std::uint8_t* scales_l = blk + 4;
+            const std::uint8_t* qs = blk + 8;
+            const float* xb = x + b * 256;
+            for (int ib = 0; ib < 8; ++ib) {
+                const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((scales_h >> (2 * ib)) & 3) << 4);
+                const float dl = d * static_cast<float>(ls - 32);
+                const float* xsub = xb + ib * 32;
+                const std::uint8_t* qsib = qs + ib * 16;
+                float s0 = 0.0f, s1 = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    s0 += kf[qsib[j] & 0x0Fu] * xsub[j];
+                    s1 += kf[qsib[j] >> 4] * xsub[j + 16];
+                }
+                acc += dl * (s0 + s1);
+            }
+        }
+    }
+    return acc;
+}
+
+} // namespace
+
+void gemv_gguf_quant(GGMLType type, const std::uint8_t* raw, std::size_t rows, std::size_t cols,
+                     const float* x, float* y, int n_threads) {
+    std::size_t bs = 32, bb = 18;
+    switch (type) {
+        case GGMLType::Q4_0: bs = 32; bb = 18; break;
+        case GGMLType::Q8_0: bs = 32; bb = 34; break;
+        case GGMLType::IQ4_NL: bs = 32; bb = 18; break;
+        case GGMLType::Q4_K: bs = 256; bb = 144; break;
+        case GGMLType::Q5_K: bs = 256; bb = 176; break;
+        case GGMLType::Q6_K: bs = 256; bb = 210; break;
+        case GGMLType::IQ4_XS: bs = 256; bb = 136; break;
+        default:
+            for (std::size_t r = 0; r < rows; ++r) y[r] = 0.0f;
+            return;
+    }
+    const std::size_t row_bytes = (cols / bs) * bb;
+    const bool kquant = (bs == 256);
+    if (n_threads <= 0) n_threads = 1;
+    auto worker = [&](std::size_t r_begin, std::size_t r_end) {
+        for (std::size_t r = r_begin; r < r_end; ++r) {
+            const std::uint8_t* rp = raw + r * row_bytes;
+            y[r] = kquant ? dot_row_kquant(type, rp, x, cols)
+                          : dot_row_rowquant(type, rp, x, cols);
+        }
+    };
+    if (n_threads <= 1 || rows < 64) {
+        worker(0, rows);
+        return;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<std::size_t>(n_threads));
+    const std::size_t chunk = (rows + static_cast<std::size_t>(n_threads) - 1) / static_cast<std::size_t>(n_threads);
+    for (int t = 0; t < n_threads; ++t) {
+        const std::size_t r0 = static_cast<std::size_t>(t) * chunk;
+        const std::size_t r1 = std::min(r0 + chunk, rows);
+        if (r0 < r1) pool.emplace_back(worker, r0, r1);
+    }
+    for (auto& th : pool) th.join();
 }
 
 } // namespace battlemage

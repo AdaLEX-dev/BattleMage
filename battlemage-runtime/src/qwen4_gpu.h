@@ -25,6 +25,9 @@ public:
     bool has_experts() const override { return true; }
     void prefetch_experts(const std::vector<std::tuple<int,int,int>>& items) override;
     bool run_batch(const std::vector<Qwen4LinearJob>& jobs) override;
+    bool expert_ffn_layer(int il, const std::vector<int>& experts,
+                          const std::vector<float>& weights, const float* x,
+                          float* acc_out, int embd, int n_ff) override;
 
     std::size_t resident_bytes() const;
     std::size_t expert_cache_bytes() const;

@@ -35,6 +35,11 @@ public:
     virtual void prefetch_experts(const std::vector<std::tuple<int,int,int>>& /*layer_expert_kind*/) {}
     // Execute a batch of independent linear projections (one synchronization per batch).
     virtual bool run_batch(const std::vector<Qwen4LinearJob>& jobs) = 0;
+    // Full MoE expert FFN for one layer: accum = sum_i weights[i] * expert_i(x).
+    // Implementations may mix GPU (cached) and CPU (miss) paths; returns false to request caller fallback.
+    virtual bool expert_ffn_layer(int /*il*/, const std::vector<int>& /*experts*/,
+                                  const std::vector<float>& /*weights*/, const float* /*x*/,
+                                  float* /*acc_out*/, int /*embd*/, int /*n_ff*/) { return false; }
 };
 
 // Complete CPU reference implementation for Qwen4 (qwen4exp) inference:

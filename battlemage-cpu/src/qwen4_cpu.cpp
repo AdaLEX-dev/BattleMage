@@ -865,7 +865,10 @@ void Qwen4CpuEngine::moe_ffn_layer(const LayerWeights& lw, int il, const float* 
     }
 
     out.assign(static_cast<std::size_t>(embd), 0.0f);
-    if (backend_ && backend_->has_experts()) {
+    if (backend_ && backend_->has_experts() &&
+        backend_->expert_ffn_layer(il, sel, wts, cur, out.data(), embd, n_ff)) {
+        // handled by hybrid GPU/CPU backend
+    } else if (backend_ && backend_->has_experts()) {
         // Prefetch all selected experts (gate/up) once, then batch all gate+up in one sync.
         std::vector<std::tuple<int,int,int>> prefetch;
         prefetch.reserve(static_cast<std::size_t>(n_used) * 3);
