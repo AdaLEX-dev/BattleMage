@@ -4963,6 +4963,50 @@ void kernel_hc_mix_final_f32(const float* xn, const float* gate, float* mixed, i
     });
 }
 
+void kernel_hc_mix_final_f32_f16(const float* xn, const float* gate, float* mixed,
+                                 std::uint16_t* mixed_f16, int hc, int embd) {
+    auto& q = get_sycl_queue();
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    auto* out16 = reinterpret_cast<sycl::half*>(mixed_f16);
+    q.parallel_for(sycl::range<1>(static_cast<std::size_t>(embd)), [=](sycl::id<1> idx) {
+        const int i = static_cast<int>(idx[0]);
+        float acc = 0.0f;
+        for (int s = 0; s < hc; ++s) {
+            const float g = gate[static_cast<std::size_t>(s) * embd + i];
+            const float sig = 1.0f / (1.0f + sycl::exp(-g));
+            acc += xn[static_cast<std::size_t>(s) * embd + i] * sig;
+        }
+        const float v = acc * inv_hc;
+        if (mixed) mixed[i] = v;
+        out16[i] = static_cast<sycl::half>(v);
+    });
+}
+
+void kernel_hc_broadcast_f32(const float* emb, float* res_hc, int hc, int embd) {
+    if (hc <= 0 || embd <= 0) return;
+    auto& q = get_sycl_queue();
+    const std::size_t total = static_cast<std::size_t>(hc) * static_cast<std::size_t>(embd);
+    const std::size_t e = static_cast<std::size_t>(embd);
+    q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+        const std::size_t i = idx[0];
+        res_hc[i] = emb[i % e];
+    });
+}
+
+void kernel_hc_combine_f32(float* res_hc, const float* block_out, const float* inject,
+                           int hc, int embd) {
+    if (hc <= 0 || embd <= 0) return;
+    auto& q = get_sycl_queue();
+    const std::size_t total = static_cast<std::size_t>(hc) * static_cast<std::size_t>(embd);
+    const std::size_t e = static_cast<std::size_t>(embd);
+    q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+        const std::size_t idx0 = idx[0];
+        const std::size_t s = idx0 / e;
+        const std::size_t i = idx0 % e;
+        res_hc[idx0] += block_out[i] * inject[s];
+    });
+}
+
 void kernel_hc_xn_f32_f16(const float* res_hc, const float* w_norm,
                           float* xn_f32, std::uint16_t* xn_f16,
                           int hc, int embd, float eps) {
@@ -4996,7 +5040,7 @@ void kernel_gdn_prep_f32(const float* qkvz, const float* ba, const float* conv_w
                          float* hist, const float* dt, const float* a,
                          float* qn, float* kn, float* v_conv, float* beta, float* gate,
                          int qkv_dim, int z_dim, int conv_channels, int n_k, int n_v,
-                         int S, int d_conv, float eps) {
+                         int S, int d_conv, float eps, bool reset_hist) {
     (void)z_dim;
     auto& q = get_sycl_queue();
     const int hist_rows = d_conv - 1;
@@ -5016,14 +5060,16 @@ void kernel_gdn_prep_f32(const float* qkvz, const float* ba, const float* conv_w
                             : (is_k ? (key_dim + head * S + c) : (2 * key_dim + head * S + c));
         const float* wc = conv_w + static_cast<std::size_t>(ch) * d_conv;
         float acc = 0.0f;
-        for (int k = 0; k < hist_rows; ++k) {
-            acc += wc[k] * hist[static_cast<std::size_t>(k) * conv_channels + ch];
+        if (!reset_hist) {
+            for (int k = 0; k < hist_rows; ++k) {
+                acc += wc[k] * hist[static_cast<std::size_t>(k) * conv_channels + ch];
+            }
         }
         acc += wc[hist_rows] * qkvz[ch];
         // Shift conv history for this channel (thread owns channel ch exclusively).
         for (int k = 0; k < hist_rows - 1; ++k) {
             hist[static_cast<std::size_t>(k) * conv_channels + ch] =
-                hist[static_cast<std::size_t>(k + 1) * conv_channels + ch];
+                reset_hist ? 0.0f : hist[static_cast<std::size_t>(k + 1) * conv_channels + ch];
         }
         if (hist_rows > 0) {
             hist[static_cast<std::size_t>(hist_rows - 1) * conv_channels + ch] = qkvz[ch];
@@ -5058,7 +5104,9 @@ void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max
                                    const float* q_norm, const float* k_new, const float* v_new,
                                    const float* gate_q, const std::uint8_t* keep_mask,
                                    float* out_gated, std::size_t pos,
-                                   std::size_t n_heads, std::size_t n_kv, std::size_t hd) {
+                                   std::size_t n_heads, std::size_t n_kv, std::size_t hd,
+                                   std::uint16_t* out_gated_f16) {
+    (void)max_tok;
     if (n_heads == 0 || n_kv == 0 || hd == 0) return;
     auto& q = get_sycl_queue();
     const std::size_t kv_dim = n_kv * hd;
@@ -5116,7 +5164,8 @@ void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max
             sc[t] = (keep_mask && !keep_mask[t]) ? 0.0f : (sycl::exp(sc[t] - mx) * inv);
         }
         sycl::group_barrier(sg);
-        float* oh = out_gated + h * hd;
+        float* oh = out_gated ? (out_gated + h * hd) : nullptr;
+        sycl::half* oh16 = out_gated_f16 ? (reinterpret_cast<sycl::half*>(out_gated_f16) + h * hd) : nullptr;
         // Each lane handles a slice of hd dims: lane, lane+16, ...
         for (std::size_t d = lane; d < hd; d += SG) {
             float acc = 0.0f;
@@ -5127,7 +5176,9 @@ void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max
             }
             const float g = gate_q[h * hd + d];
             const float sig = 1.0f / (1.0f + sycl::exp(-g));
-            oh[d] = acc * sig;
+            const float val = acc * sig;
+            if (oh) oh[d] = val;
+            if (oh16) oh16[d] = static_cast<sycl::half>(val);
         }
     });
 }
@@ -5311,6 +5362,27 @@ void kernel_moe_combine_f32(const float* routed, const float* shexp_down, float 
     q.parallel_for(sycl::range<1>(embd), [=](sycl::id<1> idx) {
         const std::size_t i = idx[0];
         out[i] = routed[i] + share * shexp_down[i];
+    });
+}
+
+void kernel_moe_combine_share_f32(const float* routed, const float* shexp_down,
+                                  const float* x, const float* gate_vec,
+                                  float* out, std::size_t embd) {
+    if (embd == 0) return;
+    auto& q = get_sycl_queue();
+    constexpr std::size_t WG = 256;
+    q.parallel_for(sycl::nd_range<1>(sycl::range<1>(WG), sycl::range<1>(WG)),
+                   [=](sycl::nd_item<1> item) {
+        const std::size_t tid = item.get_local_id(0);
+        float d = 0.0f;
+        if (gate_vec && x) {
+            for (std::size_t k = tid; k < embd; k += WG) d += x[k] * gate_vec[k];
+            d = sycl::reduce_over_group(item.get_group(), d, sycl::plus<float>());
+        }
+        const float share = (gate_vec && x) ? (1.0f / (1.0f + sycl::exp(-d))) : 1.0f;
+        for (std::size_t i = tid; i < embd; i += WG) {
+            out[i] = (routed ? routed[i] : 0.0f) + share * shexp_down[i];
+        }
     });
 }
 

@@ -282,19 +282,28 @@ void kernel_gdn_norm_gate_f16(const float* oh, const float* z, const float* norm
 // inject[hc] = 2*sigmoid(lo_inject[hc_lr + s]) (if has_inject).
 void kernel_hc_down_post_f32(const float* down_out, std::uint16_t* lo_f16, float* inject,
                              int hc, int hc_lr, bool has_inject);
-// mixed[i] = (sum_s xn[s,i] * sigmoid(gate[s,i])) / hc.
+// Final HC mix producing both fp32 (optional, may be null) and fp16 copies of `mixed`.
 void kernel_hc_mix_final_f32(const float* xn, const float* gate, float* mixed, int hc, int embd);
+void kernel_hc_mix_final_f32_f16(const float* xn, const float* gate, float* mixed,
+                                 std::uint16_t* mixed_f16, int hc, int embd);
+// Broadcast emb[embd] into all hc streams of res_hc[hc * embd].
+void kernel_hc_broadcast_f32(const float* emb, float* res_hc, int hc, int embd);
+// In-place residual combine: res_hc[s, i] += block_out[i] * inject[s].
+void kernel_hc_combine_f32(float* res_hc, const float* block_out, const float* inject,
+                           int hc, int embd);
 
 // QSA gated attention over device-resident K/V cache (fp32 rows appended in-place):
 // kcache/vcache layout: [total_tok, n_kv * hd] fp32. For token `pos` (0-based, total = pos+1):
 //   q_norm: [n_heads * hd], k_new/v_new: [n_kv * hd] appended at row pos,
 //   gate_q: [n_heads * hd], keep_mask: [pos+1] u8 (may be null => keep all),
-//   out_gated: [n_heads * hd] = attn_out[h] * sigmoid(gate_q[h]).
+//   out_gated: [n_heads * hd] (optional, may be null),
+//   out_gated_f16: [n_heads * hd] fp16 (optional, may be null).
 void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max_tok,
                                    const float* q_norm, const float* k_new, const float* v_new,
                                    const float* gate_q, const std::uint8_t* keep_mask,
                                    float* out_gated, std::size_t pos,
-                                   std::size_t n_heads, std::size_t n_kv, std::size_t hd);
+                                   std::size_t n_heads, std::size_t n_kv, std::size_t hd,
+                                   std::uint16_t* out_gated_f16 = nullptr);
 
 // Hyper-connections mix on device:
 //   xn[s,i] = res[s,i] * w_norm[s,i] / sqrt(mean(res[s]^2) + eps)  (per stream s)
@@ -324,7 +333,7 @@ void kernel_gdn_prep_f32(const float* qkvz, const float* ba, const float* conv_w
                          float* hist, const float* dt, const float* a,
                          float* qn, float* kn, float* v_conv, float* beta, float* gate,
                          int qkv_dim, int z_dim, int conv_channels, int n_k, int n_v,
-                         int S, int d_conv, float eps);
+                         int S, int d_conv, float eps, bool reset_hist = false);
 
 // BMG-Q4 MoE expert FFN on device (fast packed INT4 group-32 layout):
 // `desc` has 16 u32 per selected expert:
@@ -355,5 +364,10 @@ void kernel_add_inplace_f32(float* out, const float* a, std::size_t n);
 // out[i] = routed[i] + share * shexp_down[i].
 void kernel_moe_combine_f32(const float* routed, const float* shexp_down, float share,
                             float* out, std::size_t embd);
+
+// Like kernel_moe_combine_f32 but computes share = sigmoid(dot(x, gate_vec)) on device.
+void kernel_moe_combine_share_f32(const float* routed, const float* shexp_down,
+                                  const float* x, const float* gate_vec,
+                                  float* out, std::size_t embd);
 
 } // namespace battlemage

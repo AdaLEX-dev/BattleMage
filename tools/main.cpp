@@ -6,7 +6,7 @@
 #include <string>
 
 int main(int argc, char** argv) {
-    std::cout << "Battlemage LLM Inference Engine v0.7.0 (Intel Arc Battlemage Xe2-HPG)\n";
+    std::cout << "Battlemage LLM Inference Engine v0.8.0 (Intel Arc Battlemage Xe2-HPG)\n";
     std::cout << "--------------------------------------------------------\n";
 
     std::string model_path = "models/example.gguf";
@@ -119,16 +119,28 @@ int main(int argc, char** argv) {
                   << (system_prompt.empty() ? "" : ("[System] " + system_prompt + "\n"))
                   << "[User]   " << chat_message << "\n[Helper] ";
         std::cout.flush();
-        std::string out = rt.chat(chat_message, system_prompt, max_new_tokens, params);
-        std::cout << out << "\n";
+        std::string formatted = rt.format_chat_prompt(system_prompt, chat_message);
+        rt.generate_stream(formatted, max_new_tokens, params,
+                           [](const std::string& chunk) {
+                               std::cout << chunk << std::flush;
+                           });
+        std::cout << "\n";
     } else {
         std::cout << "\n[Prompt] " << prompt << "\n[Helper] ";
         std::cout.flush();
-        std::string out = rt.generate_stream(prompt, max_new_tokens, params,
-                                             [](const std::string& chunk) {
-                                                 std::cout << chunk << std::flush;
-                                             });
+        rt.generate_stream(prompt, max_new_tokens, params,
+                           [](const std::string& chunk) {
+                               std::cout << chunk << std::flush;
+                           });
         std::cout << "\n";
+    }
+    if (rt.last_decode_tokens() > 0 && rt.last_decode_ms() > 0.0) {
+        const double tps = static_cast<double>(rt.last_decode_tokens()) / (rt.last_decode_ms() / 1000.0);
+        std::cout << std::fixed << std::setprecision(1)
+                  << "[Stats] prefill/ttft: " << rt.last_prefill_ms()
+                  << " ms | decode: " << rt.last_decode_tokens()
+                  << " tokens in " << rt.last_decode_ms()
+                  << " ms (" << tps << " tok/s)\n";
     }
 
     return 0;

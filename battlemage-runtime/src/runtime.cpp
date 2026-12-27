@@ -477,6 +477,11 @@ void Runtime::reset_kv_cache() {
         if (model_ && model_->is_qwen4()) {
             qwen4_engine_ = std::make_unique<Qwen4CpuEngine>();
             qwen4_engine_->init(model_.get());
+#ifdef BATTLEMAGE_USE_SYCL
+            if (using_gpu() && qwen4_backend_) {
+                qwen4_engine_->set_linear_backend(qwen4_backend_.get());
+            }
+#endif
         }
     }
 }
@@ -1933,6 +1938,10 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
         return "";
     }
 
+    last_prefill_ms_ = 0.0;
+    last_decode_ms_ = 0.0;
+    last_decode_tokens_ = 0;
+
     const std::size_t shared = reuse_prefix_cache(seq_id, tokens);
     std::string full_output;
     std::vector<std::int32_t> step_tokens(
@@ -1940,6 +1949,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
     SamplingParams cur_params = params;
 
     for (int i = 0; i < max_new_tokens; ++i) {
+        const auto step_t0 = std::chrono::high_resolution_clock::now();
         std::vector<std::int32_t> next_ids;
         if (cur_params.temperature <= 0.0f) {
             BatchStepInput batch;
@@ -1962,6 +1972,14 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
             next_ids.push_back(sample_token(logits_per_seq[0].data(),
                                             static_cast<int>(logits_per_seq[0].size()),
                                             cur_params));
+        }
+        const auto step_t1 = std::chrono::high_resolution_clock::now();
+        const double step_ms = std::chrono::duration<double, std::milli>(step_t1 - step_t0).count();
+        if (i == 0) {
+            last_prefill_ms_ = step_ms;
+        } else {
+            last_decode_ms_ += step_ms;
+            ++last_decode_tokens_;
         }
 
         if (i == 0 && shared < tokens.size()) {

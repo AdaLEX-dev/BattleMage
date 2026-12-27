@@ -505,42 +505,46 @@ Quantized paged KV cache (`KV-Q8`: symmetric INT8 codes + FP16 scale per 64-dim 
 
 ---
 
-## v0.8 Experimental (in progress) — Qwen4-35B-A3B Architecture Track (Target: Beat All Engines on Arc B580)
+## v0.8 Experimental — Qwen4-35B-A3B Architecture Track (COMPLETE on `experimental`!)
 
 **Goal**: run **Qwen4-35B-A3B** (released Dec 2026; 40 layers = 30 Gated DeltaNet + 10 Qwen Sparse Attention, 256 routed experts top-8 + shared, 4-stream Hyper-Connections, 20B PLE n-gram table, MTP head, 1M ctx) faster and more reliably than llama.cpp/Strata/Basalt on the B580 (12 GB VRAM, 16 GB RAM, NVMe).
 
-### v0.8.0 — Loader, Tokenizer, Dequantizers, Multi-Shard (DONE, verified on real 35 GB GGUF)
-- **Multi-shard GGUF loader (`battlemage-gguf`)**: per-shard data offsets (`GGUFShardInfo`), auto-discovery of split shards via `split.count`/`split.no` and `-0000N-of-0000M` filenames (from shard 1 OR shard 2), explicit `load_files()`, raw byte range reads (`load_tensor_raw_range`).
-- **Full metadata array retention**: small scalar arrays (I32/U32/U64/I64/BOOL) now kept in `int_array_values` / `u64_array_values` (needed for `recurrent_layers`, `compress_ratios`, `ple.*` arrays); large tokenizer arrays still parsed; scalar `BOOL` stored in `int_value`.
-- **New GGUF dequantizers (`battlemage-quant`)**: `IQ4_NL` (18B block, 32 elems, `kvalues_iq4nl`) and `IQ4_XS` (136B super-block, 256 elems) wired into `dequantize_tensor`.
-- **Tokenizer (`battlemage-core`)**: `qwen4`/`qwen35` pre-tokenizer (single-digit `\p{N}`, marks as letters), `tokenizer.ggml.add_bos_token` respected (Qwen4 has `add_bos=false`), Qwen4 ChatML+thinking chat template (`<|im_start|>system\nReasoning effort is set to high.<|im_end|>...` ending in `thinking`).
-- **`Qwen4Config` parsing (`battlemage-cpu`)**: `qwen4exp.*` metadata parsed into `Qwen4Config` (`is_qwen4()`, `qwen4_config()`), including PLE layer/ngram/head tables, HC, SSM/GDN, indexer/QSA, compress ratios. `Model::load_tensor_f32_rows` supports 2D and 3D expert tensors and huge paged tables.
-- Verified on real `Qwen4-35B-A3B-UD-Q4_K_M` (2 shards, 35.2 GB): `912 tensors`, `layers=40(+1 MTP) embd=2048 heads=16 kv=2 head_dim=256 experts=256x8 hc=4x256 ssm(128,4096,16,32) QSA(top_k=2048,kpool=4) PLE(layer1,ngram3,heads16,dim128,rows=160M)`, qwen4 BPE tokenizer (248,320 tokens).
+### v0.8.0 — Full GPU Acceleration & Device-Resident Pipeline (DONE, verified on Arc B580)
+- **Multi-shard GGUF loader (`battlemage-gguf`)**: per-shard data offsets (`GGUFShardInfo`), auto-discovery of split shards via `split.count`/`split.no` and `-0000N-of-0000M` filenames (from shard 1 OR shard 2), zero-copy mmap shards (`MappedShard`), explicit `load_files()`, raw byte range reads (`load_tensor_raw_range`), full small scalar array metadata retention.
+- **Dequantizers, Transcoders & Quantized CPU Fallback (`battlemage-quant`)**: `IQ4_NL` / `IQ4_XS` dequantizers; fused single-pass `transcode_gguf_to_bmg_q4()` (no F32 intermediate); AVX2-vectorized `gemv_gguf_quant()` for Q4_0/Q8_0/IQ4_NL/Q4_K/Q5_K/Q6_K/IQ4_XS **plus** F32/F16/BF16 fallback for unquantized/synthetic models.
+- **Tokenizer & Chat (`battlemage-core`, `tools/main.cpp`)**: `qwen4`/`qwen35` pre-tokenizer, `add_bos_token` respected (`false` on Qwen4), Qwen4 ChatML+thinking template; CLI bumped to **`v0.8.0`** with live streaming `--chat` and concise `[Stats] prefill/ttft | decode` output.
+- **CPU Reference & Parity (`battlemage-cpu`)**: `Qwen4Config` parsing + complete `Qwen4CpuEngine` (HC, GDN, QSA lightning indexer + top-k, PLE n-gram hash + dilated conv, MoE top-8 + shared expert, partial IMROPE, LM head). Synthetic `qwen4exp` matches llama.cpp reference logits to `max_err = 1.3e-5` (3 tok) / `1.7e-5` (11 tok sparse top-k).
+- **Arc B580 GPU Architecture (`battlemage-kernels`, `battlemage-runtime/src/qwen4_gpu.h/.cpp`)**:
+  - **Resident non-expert weights**: 475 tensors as BMG-Q4 in VRAM (**1,241.86 MiB**).
+  - **BMG-Q4 VRAM expert arena**: **8,910 MiB** (**5,280 expert slots** across 40 layers) executed with `kernel_moe_bmg_q4_f16` (3.3–5× faster than native K-quant decode).
+  - **Warm-fill + background promoter + LocalMaxxer bias**: parallel startup warm-fill from persisted `models\qwen4\expert-usage.bin` (up to 5,259/5,280 slots filled), low-contention background promoter for misses (explicit `done`/`consumed` lifecycle + memory reclaim + eviction guard), and resident-expert routing bias (`BATTLEMAGE_MOE_CBIAS=0.2`, `BATTLEMAGE_MOE_CPROT=5`).
+  - **Device-resident 4-stream HC residual pipeline**: keeps `res_hc[hc*embd]` on device across layers via `begin_token_res_hc`, `gdn_hc_dev_step` (0 syncs), `qsa_hc_proj_dev_step` (1 sync), `qsa_attn_out_combine_dev_step` (0 syncs), `moe_hc_dev_step` (1 sync all-resident via layer-indexed `moe_desc_host_ring`, hybrid GPU+CPU miss overlap), and `output_hc_lm_dev_step` (1 sync) — dropping `gpu_batch` calls from 142 → 22 → **1/token** (PLE only) and `hc` overhead to **0 ms**.
+  - **Pinned USM host staging (`PinnedBuf<T>`)**: RAII `sycl::malloc_host` buffers for all hot H2D/D2H transfers (owned by `Impl`, torn down before `SYCLContext`), plus parallelized 16-row mmap PLE reads (`~3 ms → 0.17–0.83 ms`).
+- **Correctness Fixes**:
+  - `kernel_gdn_prep_f32`: added `reset_hist` (`pos == 0`) for exact multi-run sequence reset (`reset_diff = 0`).
+  - QSA K/V device cache growth (`ensure_qsa_kv`): copies existing rows `[0..pos)` D2D and waits before replacing buffers (fixes corruption past token 65).
+  - `Runtime::reset_kv_cache()`: re-attaches `qwen4_backend_` when recreating `qwen4_engine_`.
+  - Background promoter: added `promo_ready_count`, preserved `count`, guarded eviction threshold, freed `packed` immediately after upload, and fixed `PromoReq::consumed` erase predicate (eliminating `0xC0000005` UAF).
+  - `Qwen4GpuBackend::init()` caps layer slots to `n_experts`; fixed `expert_cache_bytes()` reporting.
+- **Verified Arc B580 Results (`Qwen4-35B-A3B-UD-Q4_K_M`, 2 shards, 35.2 GB, AOT `bmg-g21`)**:
+  - **Progression**: ~9,000 ms/tok (CPU baseline) → ~312 ms/tok (pass 1) → ~23–25 ms/tok (41–43 tok/s, BMG-Q4 arena) → 16.6–17.5 ms/tok (57–60 tok/s, fused GDN/HC/MoE + parallel PLE) → **10.52–11.69 ms/tok (85.5–95.0 tok/s peak warm all-resident!)**.
+  - **Per-token warm breakdown (`run_devres_paris2.txt`)**: `hc=0`, `attn=3.66–4.19 ms` (`gdn=2.09–2.52 ms`, `qsa=1.57–1.68 ms`), `ffn=4.77–5.89 ms`, `ple=0.17–0.83 ms`, `lm=0.87–0.91 ms`, `gpu_batch=1/token`.
+  - **Clean end-to-end warm prompt (Bench D, `"The capital of France"`, 40 tok, no timing overhead)**: `39 tokens in 672.8 ms` (**58.0 tok/s sustained average**, coherent English).
+  - **Long prompt >65 tok (Bench B, GPU memory hierarchy, 96 tok)**: coherent technical prose past token 65 (`95 tokens in 5452.9 ms`, `17.4 tok/s` cold prompt).
+  - **ChatML streaming (Bench C, `"What is the capital of France?"`, 48 tok)**: clean streamed thinking + `"The capital of France is **Paris**."` (`47 tokens in 1801.0 ms`, `26.1 tok/s` cold prompt).
+- **Tests**:
+  - `build/` (CPU LLVM-MinGW, `-Wall -Wextra -Werror`): **8/8 passed** (`1.74s`, zero warnings).
+  - `build-sycl-aot/` (SYCL AOT `bmg-g21`): **10/10 passed** (`4.71s`), including new `test_qwen4_gpu_parity` (`cos_sim=0.92424`, `max_diff=0.527851` vs `max_abs_cpu=1.26161`, **`reset_diff=0`** bit-exact).
+- **Usage**:
+  - `build-sycl-aot\bin\battlemage.exe --model models\qwen4\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --prompt "The capital of France" --tokens 40`
+  - `build-sycl-aot\bin\battlemage.exe --model models\qwen4\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --chat "What is the capital of France?" --tokens 48`
+- **Git**: committed locally on `experimental`; **`git push` is on hold** pending user clearance of the GitHub credential/rate-limit issue.
 
-### v0.8.1 — Complete Qwen4 CPU Reference (`battlemage-cpu/include/qwen4_cpu.h`, `src/qwen4_cpu.cpp`) (DONE)
-- Full single-token incremental forward + per-sequence state: Hyper-Connections (`hc_mix`/`hc_combine` with grouped RMSNorm, low-rank down/up, silu, `2*sigmoid` inject), Gated DeltaNet (fused `attn_qkv_gate`, depthwise `ssm_conv1d` with history, L2 norm, recurrent delta rule in tiled V-head order, gated output RMSNorm, `ssm_out`), QSA (`indexer.q_proj/k_proj` + q/k RMSNorm + partial NEOX RoPE, k-pool mean+norm+RoPE, lightning-indexer ReLU scoring, top-k block selection + tail, GQA attention with Q/gate sigmoid), PLE (n-gram hash with layer multipliers/head offsets/vocab sizes, EOS window reset, per-row paged table gather, grouped norms, signed-sqrt sigmoid gate, dilated depthwise causal conv with history), MoE (softmax router top-8 renormalized + shared expert with sigmoid gate), partial IMROPE (NEOX pairs on first 64 dims of 256), LM head.
-- Wired into `Runtime`: Qwen4 models bypass paged KV path; `forward_batch_paged_impl`, `forward_tokens`, `create_sequence`/`free_sequence` manage Qwen4 sequence state; CLI runs it automatically.
-- **Verified parity vs llama.cpp**: synthetic tiny `qwen4exp` GGUF (checked into `test_qwen4`) matches llama.cpp reference logits to `max_err = 1.3e-5` (3 tokens) and `1.7e-5` (11 tokens with sparse top-k active, kpool=4, top_k=4) with exact argmax; greedy sequence token-identical. Real 35 GB Qwen4-35B-A3B runs on CPU reference: `"The capital of France"` → `" is Paris"` (~9 s/token single-threaded CPU, ~7 GB RAM working set).
-- **Tests**: CPU `build/` `8/8` passed (new `battlemage-test-qwen4`: IQ4_NL/IQ4_XS dequant, config parse, single-shot vs incremental parity, sparse top-k path, multi-shard parity, qwen4 tokenizer + chat template).
-- **GPU backend (first cut, DONE)**: `battlemage-runtime/src/qwen4_gpu.h/.cpp` (`Qwen4GpuBackend`): 475 resident non-expert tensors as BMG-Q4 in VRAM (1241.86 MiB), LRU VRAM expert cache (8 GB budget, parallel row-chunk GGUF→BMG-Q4 convert), batched 8-expert gate+up / down launches, routed through existing B580 `kernel_linear_q4_f16_f32`. Wired in `Runtime` when `using_gpu()` + `is_qwen4()`. Real 35B Qwen4 on B580: `"The capital of France"` → `" is Paris, and the capital of Italy"`; token time improved from ~9 s (CPU) → ~550–870 ms (warm GPU) over 15 tokens.
-- **Profiling (`BATTLEMAGE_QWEN4_TIMING=1`, `BATTLEMAGE_QWEN4_TRACE=1`)**: per-token `hc≈8ms, attn≈25ms, ffn≈500–1200ms, ple≈3ms, lm≈23ms`; 95%+ of time is MoE FFN due to expert cache misses (3058 misses in 15 tokens at 8 GB cache; each miss ≈ read 1.5–2.5ms + conv 2.2–3ms + upload 0.5ms per matrix). Non-expert layer weights are lazily loaded on first token (~9 s one-time).
-- **Optimization pass 1 (DONE)**:
-  - `transcode_gguf_to_bmg_q4()` fused single-pass GGUF→BMG-Q4 for Q4_0/Q8_0/IQ4_NL/Q4_K/Q5_K/Q6_K/IQ4_XS/F16/BF16/F32 (no F32 intermediate).
-  - `gemv_gguf_quant()` AVX2-vectorized fused quantized GEMV directly from raw GGUF blocks (Q4_0/Q8_0/IQ4_NL/Q4_K/Q5_K/Q6_K/IQ4_XS) — verified `max_err=0` vs dequant+F32 dot on real Qwen4 expert slices; single-thread 15 GFLOP/s (512×2048 in 0.14 ms). Enabled `/arch:AVX2` for IntelLLVM builds.
-  - `Qwen4LinearBackend::expert_ffn_layer()` hybrid: VRAM-cached experts run batched on GPU; uncached experts run as a **parallel CPU micro-batch** (raw-slice reads in parallel, gate/up/down GEMVs parallelized across experts with single-thread AVX2 GEMV). 8 GB VRAM expert budget (auto `BATTLEMAGE_EXPERT_CACHE_MB`).
-  - Result: real Qwen4-35B-A3B token time down to **~312 ms warm** at token 24 (~3.2 tok/s single stream, ~29× faster than CPU ~9 s/tok); expert cache still warming (8 GB holds ~4,600 of 10,240 matrices). Non-expert compute is already tiny (`hc 7ms, attn 17ms, ple 3ms, lm 23ms` per token).
-- **Optimization pass 2 (DONE)**:
-  - **Zero-copy memory-mapped GGUF shards** (`GGUFReader` `MappedShard` via `CreateFileMapping`/`mmap`; `Model::tensor_raw_ptr`) — expert raw slices are pointer reads (no per-miss file open/copy). Measured slice load dropped from ~1.1 ms/layer to ~0.03 ms/layer.
-  - **Persistent `ExpertPool`** thread pool + per-expert fused CPU task (gate→up→SwiGLU→down in one task, no barriers between stages).
-  - **Promote-on-2nd-hit** VRAM expert policy (avoid paying transcode+upload for one-off experts; hot experts migrate to GPU).
-  - Measured: with 64 MB cache (almost all experts on AVX2 CPU path) real 35B Qwen4 runs **~278–380 ms/token (~3 tok/s)** from token 5; with default 8 GB VRAM cache + promote-on-2nd-hit, warmup tokens are 500–1100 ms while hot experts transcode to VRAM, trending down toward ~230–300 ms (60-token run).
-  - Note: during warmup, synchronous promotion costs ~7–25 ms per expert; an async prefetch/promote pipeline during GPU compute is the next easy win.
-
-### Immediate Next Steps (v0.8.x Qwen4 GPU Acceleration on B580)
-1. **Async expert promote / prefetch**: promote hot experts in a background thread (or during GPU busy time) instead of synchronously; persist transcoded BMG-Q4 cache on disk (`models/qwen4/*.bmq4`) so warm starts skip warmup entirely.
-2. **GPU kernels for Qwen4 state math**: Gated DeltaNet (128² recurrent per V-head), QSA attention (`head_dim=256`), Hyper-Connections, PLE, and MoE grouped GEMM via W4A8 XMX (`m>1` prefill) — currently these small ops run on CPU (~50 ms/token total).
-3. **MTP speculative decoding** using `blk.40.*` (`nextn_eh_proj`, etc.) + GDN state snapshot/rollback.
-4. **Benchmark vs llama.cpp SYCL, Strata, Basalt** on B580 with Qwen4-35B-A3B (`--moe-cache`, `--kv-q8`, etc.).
+### Possible Future Enhancements (v0.8.x+)
+1. **Disk-persisted BMG-Q4 expert cache** (`models/qwen4/*.bmq4`) to eliminate the ~16–19s startup warm-fill transcode.
+2. **MTP speculative decoding** using `blk.40.*` (`nextn_eh_proj`, etc.) + GDN/QSA state snapshot & rollback.
+3. **Faster cold CPU-miss path** (NVMe prefetch / larger RAM cache pinning) to raise cold-prompt averages closer to the 85–95 tok/s all-resident ceiling.
+4. **Head-to-head benchmark suite** vs `llama.cpp` SYCL, Strata, and Basalt on Qwen4-35B-A3B.
 
 ---
 

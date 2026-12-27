@@ -126,6 +126,11 @@ public:
     // Eagerly upload/initialize backend weights and caches (avoids lazy init during generation)
     bool prepare();
 
+    // Timing stats from the most recent generate_stream / chat call.
+    double last_prefill_ms() const { return last_prefill_ms_; }
+    double last_decode_ms() const { return last_decode_ms_; }
+    std::size_t last_decode_tokens() const { return last_decode_tokens_; }
+
 private:
     struct GPUModelWeights;
     struct GPUWorkspace;
@@ -165,6 +170,9 @@ private:
     bool use_gpu_ = true;
     QuantMode quant_mode_ = QuantMode::FP16;
     KVQuantMode kv_quant_ = KVQuantMode::FP16;
+    double last_prefill_ms_ = 0.0;
+    double last_decode_ms_ = 0.0;
+    std::size_t last_decode_tokens_ = 0;
 
     bool ensure_gpu_weights();
     bool ensure_kv_cache();

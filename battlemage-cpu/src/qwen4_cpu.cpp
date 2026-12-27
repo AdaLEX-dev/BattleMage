@@ -24,8 +24,8 @@ namespace battlemage {
 
 namespace {
 
-double g_gdn_proj_ms = 0, g_gdn_conv_ms = 0, g_gdn_state_ms = 0, g_gdn_out_ms = 0;
-double g_ple_emb_ms = 0, g_ple_proj_ms = 0, g_ple_rest_ms = 0;
+double g_gdn_proj_ms = 0, g_gdn_state_ms = 0, g_gdn_out_ms = 0;
+double g_ple_emb_ms = 0, g_ple_rest_ms = 0;
 double now_ms_dbg() {
     return std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now().time_since_epoch()).count();
@@ -874,20 +874,6 @@ void Qwen4CpuEngine::linear_attn_layer(const LayerWeights& lw, SeqState& st, int
     auto& state = st.ssm_state[static_cast<std::size_t>(il)];
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(hv_dim));
     std::vector<float> attn_out(static_cast<std::size_t>(val_dim), 0.0f);
-    bool gpu_gdn_tail = false;
-    if (backend_) {
-        auto* mbe = const_cast<Qwen4LinearBackend*>(backend_);
-        out.assign(static_cast<std::size_t>(embd), 0.0f);
-        gpu_gdn_tail = mbe->gdn_tail_step(il, st.num_tokens, qn.data(), kn.data(), v_conv,
-                                          z_raw, gate.data(), beta.data(), lw.ssm_norm.data(),
-                                          n_v, n_k, hv_dim, embd, cfg_.rms_eps, out.data());
-    }
-    if (gpu_gdn_tail) {
-        g_gdn_state_ms += now_ms_dbg() - d1;
-        return;
-    }
-    const bool gpu_gdn = false;
-    if (!gpu_gdn) {
     // Parallel over the n_v state heads; each head's SxS matrix is updated in a single
     // cache-resident pass per row (decay + dot + delta update + output dot) instead of four
     // separate full-matrix sweeps (4x63 MB -> ~63 MB of memory traffic per layer).
@@ -964,7 +950,6 @@ void Qwen4CpuEngine::linear_attn_layer(const LayerWeights& lw, SeqState& st, int
 #endif
         }
     });
-    }
 
     std::vector<float> normed(static_cast<std::size_t>(val_dim));
     {
@@ -1485,10 +1470,36 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
     }
 
     std::vector<float> res_hc(static_cast<std::size_t>(hc_dim));
-    for (int s = 0; s < hc; ++s) {
-        std::memcpy(res_hc.data() + static_cast<std::size_t>(s) * embd, emb.data(),
-                    static_cast<std::size_t>(embd) * sizeof(float));
+    bool res_on_dev = false;
+    auto ensure_res_on_dev = [&]() -> bool {
+        if (!backend_) return false;
+        if (res_on_dev) return true;
+        res_on_dev = backend_->upload_res_hc(res_hc.data(), hc, embd);
+        return res_on_dev;
+    };
+    auto ensure_res_on_host = [&]() {
+        if (!res_on_dev) return;
+        if (backend_ && backend_->download_res_hc(res_hc.data(), hc, embd)) {
+            res_on_dev = false;
+        }
+    };
+    if (backend_ && backend_->begin_token_res_hc(emb.data(), hc, embd)) {
+        res_on_dev = true;
+    } else {
+        for (int s = 0; s < hc; ++s) {
+            std::memcpy(res_hc.data() + static_cast<std::size_t>(s) * embd, emb.data(),
+                        static_cast<std::size_t>(embd) * sizeof(float));
+        }
     }
+
+    // Parse LocalMaxxer routing bias env vars once per token.
+    float moe_lam = 0.2f;
+    int moe_prot = 5;
+    if (const char* e = std::getenv("BATTLEMAGE_MOE_CBIAS")) moe_lam = std::max(0.0f, std::strtof(e, nullptr));
+    if (const char* e = std::getenv("BATTLEMAGE_MOE_CPROT")) moe_prot = std::max(0, std::atoi(e));
+    const int hc_lr = static_cast<int>(cfg_.hc_low_rank);
+    const int n_ff = static_cast<int>(cfg_.ffn_exp_dim);
+    const int n_ff_sh = static_cast<int>(cfg_.ffn_shexp_dim);
 
     std::vector<float> mixed, inject, block_out;
     double t_hc = 0.0, t_attn = 0.0, t_ffn = 0.0, t_ple = 0.0;
@@ -1508,44 +1519,206 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
 
         const std::string lpfx = "blk." + std::to_string(il) + ".";
         if (lw.is_ple) {
+            ensure_res_on_host();
             const double t0 = now_ms();
             ple_layer(lw, st, il, token, res_hc);
             t_ple += now_ms() - t0;
         }
 
-        {
+        // ---- Attention sub-block (GDN or QSA) ----
+        bool attn_done_dev = false;
+        if (lw.is_recurrent && backend_) {
             const double t0 = now_ms();
-            hc_mix(res_hc, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, lpfx + "hc_attn_",
-                   mixed, inject, true, hc, embd, cfg_.rms_eps);
-            t_hc += now_ms() - t0;
-        }
-        {
-            const double t0 = now_ms();
-            if (lw.is_recurrent) {
-                linear_attn_layer(lw, st, il, mixed.data(), block_out);
-                t_gdn += now_ms() - t0;
-            } else {
-                full_attn_layer(lw, st, il, mixed.data(), pos, block_out);
-                t_qsa += now_ms() - t0;
+            if (ensure_res_on_dev() &&
+                backend_->gdn_hc_dev_step(il, pos, lw.hc_attn_norm.data(),
+                                          lw.ssm_conv1d.data(), lw.ssm_dt.data(),
+                                          lw.ssm_a.data(), lw.ssm_norm.data(),
+                                          hc, embd, hc_lr,
+                                          static_cast<int>(cfg_.ssm_group_count),
+                                          static_cast<int>(cfg_.ssm_dt_rank),
+                                          static_cast<int>(cfg_.ssm_state_size),
+                                          static_cast<int>(cfg_.ssm_conv_kernel),
+                                          cfg_.rms_eps)) {
+                const double dt = now_ms() - t0;
+                t_gdn += dt;
+                t_attn += dt;
+                attn_done_dev = true;
             }
-            t_attn += now_ms() - t0;
-        }
-        hc_combine(res_hc, block_out, inject, hc, embd);
+        } else if (!lw.is_recurrent && backend_) {
+            const double t0 = now_ms();
+            const int n_heads = static_cast<int>(cfg_.n_heads);
+            const int n_kv = static_cast<int>(cfg_.n_kv_heads);
+            const int hd = static_cast<int>(cfg_.head_dim);
+            const int kv_dim = n_kv * hd;
+            const int qg_dim = 2 * n_heads * hd;
+            const int idx_dim = static_cast<int>(cfg_.indexer_head_dim);
+            const int idx_h = static_cast<int>(cfg_.indexer_n_head);
+            const int kpool = static_cast<int>(cfg_.indexer_kpool);
+            const int top_k = static_cast<int>(cfg_.indexer_top_k);
+            const int rope_dim = static_cast<int>(cfg_.rope_dim);
+            const int64_t total_tok = pos + 1;
 
-        {
-            const double t0 = now_ms();
-            hc_mix(res_hc, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, lpfx + "hc_ffn_",
-                   mixed, inject, true, hc, embd, cfg_.rms_eps);
-            t_hc += now_ms() - t0;
+            std::vector<float> qgate(static_cast<std::size_t>(qg_dim));
+            std::vector<float> kcur(static_cast<std::size_t>(kv_dim));
+            std::vector<float> vcur(static_cast<std::size_t>(kv_dim));
+            std::vector<float> idx_kraw, idx_q;
+            const bool do_idx = (idx_h > 0 && idx_dim > 0);
+            if (do_idx) {
+                idx_kraw.assign(static_cast<std::size_t>(idx_dim), 0.0f);
+                idx_q.assign(static_cast<std::size_t>(idx_h) * static_cast<std::size_t>(idx_dim), 0.0f);
+            }
+            if (ensure_res_on_dev() &&
+                backend_->qsa_hc_proj_dev_step(
+                    il, lw.hc_attn_norm.data(), hc, embd, hc_lr, cfg_.rms_eps,
+                    do_idx ? idx_kraw.data() : nullptr, do_idx ? idx_dim : 0,
+                    do_idx ? idx_q.data() : nullptr, do_idx ? (idx_h * idx_dim) : 0,
+                    qgate.data(), qg_dim, kcur.data(), kv_dim, vcur.data(), kv_dim)) {
+                MropeTable rope_pos;
+                rope_pos.build(rope_dim, cfg_.rope_theta, static_cast<double>(pos));
+                std::vector<std::uint8_t> keep_mask;
+                if (do_idx) {
+                    auto& idx_raw_cache = st.idx_raw[static_cast<std::size_t>(il)];
+                    idx_raw_cache.insert(idx_raw_cache.end(), idx_kraw.begin(), idx_kraw.end());
+                    auto& idx_pool = st.idx_pooled[static_cast<std::size_t>(il)];
+                    if (kpool > 0) {
+                        const std::size_t n_blocks_new = static_cast<std::size_t>(total_tok / kpool);
+                        const std::size_t n_blocks_old = idx_pool.size() / static_cast<std::size_t>(idx_dim);
+                        for (std::size_t b = n_blocks_old; b < n_blocks_new; ++b) {
+                            std::vector<float> pooled(static_cast<std::size_t>(idx_dim), 0.0f);
+                            for (int m = 0; m < kpool; ++m) {
+                                const std::size_t tok_i = b * static_cast<std::size_t>(kpool) + static_cast<std::size_t>(m);
+                                const float* rk = &idx_raw_cache[tok_i * static_cast<std::size_t>(idx_dim)];
+                                for (int d = 0; d < idx_dim; ++d) pooled[static_cast<std::size_t>(d)] += rk[d];
+                            }
+                            const float inv_k = 1.0f / static_cast<float>(kpool);
+                            for (int d = 0; d < idx_dim; ++d) pooled[static_cast<std::size_t>(d)] *= inv_k;
+                            rms_norm(pooled.data(), lw.idx_k_norm.data(), pooled.data(),
+                                     static_cast<std::size_t>(idx_dim), cfg_.rms_eps);
+                            MropeTable rope_b;
+                            rope_b.build(rope_dim, cfg_.rope_theta, static_cast<double>(b * static_cast<std::size_t>(kpool)));
+                            rope_b.apply(pooled.data());
+                            idx_pool.insert(idx_pool.end(), pooled.begin(), pooled.end());
+                        }
+                    }
+                    for (int h = 0; h < idx_h; ++h) {
+                        float* qh = idx_q.data() + static_cast<std::size_t>(h) * idx_dim;
+                        rms_norm(qh, lw.idx_q_norm.data(), qh, static_cast<std::size_t>(idx_dim), cfg_.rms_eps);
+                        rope_pos.apply(qh);
+                    }
+                    const std::size_t n_pool = idx_pool.size() / static_cast<std::size_t>(idx_dim);
+                    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(idx_dim));
+                    std::vector<std::pair<float, std::size_t>> scores(n_pool);
+                    for (std::size_t b = 0; b < n_pool; ++b) {
+                        const float* kb = &idx_pool[b * static_cast<std::size_t>(idx_dim)];
+                        float score = 0.0f;
+                        for (int h = 0; h < idx_h; ++h) {
+                            const float* qh = idx_q.data() + static_cast<std::size_t>(h) * static_cast<std::size_t>(idx_dim);
+                            const float dot = dot_f32_avx2(qh, kb, idx_dim);
+                            if (dot > 0.0f) score += dot;
+                        }
+                        scores[b] = {score * inv_sqrt_d, b};
+                    }
+                    const std::size_t n_top_blocks = std::min<std::size_t>(
+                        n_pool, static_cast<std::size_t>(top_k) / static_cast<std::size_t>(std::max(kpool, 1)));
+                    if (n_top_blocks > 0) {
+                        std::partial_sort(scores.begin(), scores.begin() + static_cast<std::ptrdiff_t>(n_top_blocks),
+                                          scores.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                    }
+                    keep_mask.assign(static_cast<std::size_t>(total_tok), 0);
+                    const std::size_t complete_cells = n_pool * static_cast<std::size_t>(std::max(kpool, 1));
+                    for (std::size_t c = complete_cells; c < static_cast<std::size_t>(total_tok); ++c) keep_mask[c] = 1;
+                    if (top_k >= static_cast<int>(complete_cells)) {
+                        std::fill(keep_mask.begin(), keep_mask.end(), 1);
+                    } else {
+                        for (std::size_t i = 0; i < n_top_blocks; ++i) {
+                            const std::size_t b = scores[i].second;
+                            for (int m = 0; m < kpool; ++m) {
+                                keep_mask[b * static_cast<std::size_t>(kpool) + static_cast<std::size_t>(m)] = 1;
+                            }
+                        }
+                        keep_mask[static_cast<std::size_t>(pos)] = 1;
+                    }
+                }
+                std::vector<float> qnorm_q(static_cast<std::size_t>(n_heads * hd));
+                std::vector<float> gate_q(static_cast<std::size_t>(n_heads * hd));
+                for (int h = 0; h < n_heads; ++h) {
+                    const float* qraw = qgate.data() + static_cast<std::size_t>(h) * 2 * hd;
+                    const float* graw = qraw + hd;
+                    float* qd = qnorm_q.data() + static_cast<std::size_t>(h) * hd;
+                    std::memcpy(gate_q.data() + static_cast<std::size_t>(h) * hd, graw,
+                                static_cast<std::size_t>(hd) * sizeof(float));
+                    rms_norm(qraw, lw.attn_q_norm.data(), qd, static_cast<std::size_t>(hd), cfg_.rms_eps);
+                    rope_pos.apply(qd);
+                }
+                std::vector<float> knorm(static_cast<std::size_t>(kv_dim));
+                for (int h = 0; h < n_kv; ++h) {
+                    float* kd = knorm.data() + static_cast<std::size_t>(h) * hd;
+                    rms_norm(kcur.data() + static_cast<std::size_t>(h) * hd, lw.attn_k_norm.data(), kd,
+                             static_cast<std::size_t>(hd), cfg_.rms_eps);
+                    rope_pos.apply(kd);
+                }
+                if (backend_->qsa_attn_out_combine_dev_step(
+                        il, pos, qnorm_q.data(), knorm.data(), vcur.data(), gate_q.data(),
+                        keep_mask.empty() ? nullptr : keep_mask.data(),
+                        static_cast<std::size_t>(total_tok), n_heads, n_kv, hd, hc, embd)) {
+                    const double dt = now_ms() - t0;
+                    t_qsa += dt;
+                    t_attn += dt;
+                    attn_done_dev = true;
+                }
+            }
         }
-        {
-            const double t0 = now_ms();
-            moe_ffn_layer(lw, il, mixed.data(), block_out);
-            t_ffn += now_ms() - t0;
+        if (!attn_done_dev) {
+            ensure_res_on_host();
+            {
+                const double t0 = now_ms();
+                hc_mix(res_hc, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, lpfx + "hc_attn_",
+                       mixed, inject, true, hc, embd, cfg_.rms_eps);
+                t_hc += now_ms() - t0;
+            }
+            {
+                const double t0 = now_ms();
+                if (lw.is_recurrent) {
+                    linear_attn_layer(lw, st, il, mixed.data(), block_out);
+                    t_gdn += now_ms() - t0;
+                } else {
+                    full_attn_layer(lw, st, il, mixed.data(), pos, block_out);
+                    t_qsa += now_ms() - t0;
+                }
+                t_attn += now_ms() - t0;
+            }
+            hc_combine(res_hc, block_out, inject, hc, embd);
         }
-        hc_combine(res_hc, block_out, inject, hc, embd);
+
+        // ---- FFN (MoE) sub-block ----
+        bool ffn_done_dev = false;
+        if (backend_ && backend_->has_experts()) {
+            const double t0 = now_ms();
+            if (ensure_res_on_dev() &&
+                backend_->moe_hc_dev_step(il, lw.hc_ffn_norm.data(), hc, embd, hc_lr,
+                                          cfg_.rms_eps, n_ff, n_ff_sh, moe_lam, moe_prot)) {
+                t_ffn += now_ms() - t0;
+                ffn_done_dev = true;
+            }
+        }
+        if (!ffn_done_dev) {
+            ensure_res_on_host();
+            {
+                const double t0 = now_ms();
+                hc_mix(res_hc, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, lpfx + "hc_ffn_",
+                       mixed, inject, true, hc, embd, cfg_.rms_eps);
+                t_hc += now_ms() - t0;
+            }
+            {
+                const double t0 = now_ms();
+                moe_ffn_layer(lw, il, mixed.data(), block_out);
+                t_ffn += now_ms() - t0;
+            }
+            hc_combine(res_hc, block_out, inject, hc, embd);
+        }
 
         if (verbose) {
+            ensure_res_on_host();
             double norm2 = 0.0;
             for (float v : res_hc) norm2 += static_cast<double>(v) * v;
             std::cout << "  layer " << il << " res_hc L2=" << std::sqrt(norm2)
@@ -1563,34 +1736,42 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
         }
         head_hc_loaded_ = true;
     }
-    hc_mix(res_hc, head_hc_norm_, head_hc_down_, head_hc_up_, "output_hc_",
-           mixed, inject, false, hc, embd, cfg_.rms_eps);
 
     const int vocab = static_cast<int>(cfg_.vocab_size);
     logits.assign(static_cast<std::size_t>(vocab), 0.0f);
-    if (backend_ && backend_->has_weight("output.weight")) {
-        Qwen4LinearJob j;
-        j.name = "output.weight";
-        j.x = mixed.data();
-        j.in_dim = static_cast<std::size_t>(embd);
-        j.out_dim = static_cast<std::size_t>(vocab);
-        j.y = logits.data();
-        if (!backend_->run_batch({j})) return false;
-    } else {
-        constexpr int chunk = 4096;
-        for (int r0 = 0; r0 < vocab; r0 += chunk) {
-            const int n = std::min<int>(chunk, vocab - r0);
-            std::vector<float> wrows;
-            if (!model_->load_tensor_f32_rows("output.weight", static_cast<std::uint64_t>(r0),
-                                              static_cast<std::uint64_t>(n), wrows)) {
-                std::cerr << "Qwen4CpuEngine: failed output.weight rows " << r0 << "\n";
-                return false;
-            }
-            for (int r = 0; r < n; ++r) {
-                const float* row = wrows.data() + static_cast<std::size_t>(r) * embd;
-                double acc = 0.0;
-                for (int i = 0; i < embd; ++i) acc += static_cast<double>(mixed[static_cast<std::size_t>(i)]) * row[i];
-                logits[static_cast<std::size_t>(r0 + r)] = static_cast<float>(acc);
+    bool lm_done_dev = false;
+    if (backend_ && ensure_res_on_dev()) {
+        lm_done_dev = backend_->output_hc_lm_dev_step(head_hc_norm_.data(), hc, embd, hc_lr,
+                                                      cfg_.rms_eps, vocab, logits.data());
+    }
+    if (!lm_done_dev) {
+        ensure_res_on_host();
+        hc_mix(res_hc, head_hc_norm_, head_hc_down_, head_hc_up_, "output_hc_",
+               mixed, inject, false, hc, embd, cfg_.rms_eps);
+        if (backend_ && backend_->has_weight("output.weight")) {
+            Qwen4LinearJob j;
+            j.name = "output.weight";
+            j.x = mixed.data();
+            j.in_dim = static_cast<std::size_t>(embd);
+            j.out_dim = static_cast<std::size_t>(vocab);
+            j.y = logits.data();
+            if (!backend_->run_batch({j})) return false;
+        } else {
+            constexpr int chunk = 4096;
+            for (int r0 = 0; r0 < vocab; r0 += chunk) {
+                const int n = std::min<int>(chunk, vocab - r0);
+                std::vector<float> wrows;
+                if (!model_->load_tensor_f32_rows("output.weight", static_cast<std::uint64_t>(r0),
+                                                  static_cast<std::uint64_t>(n), wrows)) {
+                    std::cerr << "Qwen4CpuEngine: failed output.weight rows " << r0 << "\n";
+                    return false;
+                }
+                for (int r = 0; r < n; ++r) {
+                    const float* row = wrows.data() + static_cast<std::size_t>(r) * embd;
+                    double acc = 0.0;
+                    for (int i = 0; i < embd; ++i) acc += static_cast<double>(mixed[static_cast<std::size_t>(i)]) * row[i];
+                    logits[static_cast<std::size_t>(r0 + r)] = static_cast<float>(acc);
+                }
             }
         }
     }
@@ -1624,10 +1805,10 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
                   << " backend=" << (backend_ ? "gpu" : "cpu") << "\n";
         std::cout << "    [sub] gdn_proj=" << g_gdn_proj_ms << " gdn_state=" << g_gdn_state_ms
                   << " gdn_out=" << g_gdn_out_ms
-                  << " ple_emb=" << g_ple_emb_ms << " ple_proj=" << g_ple_proj_ms
+                  << " ple_emb=" << g_ple_emb_ms
                   << " ple_rest=" << g_ple_rest_ms << "\n";
-        g_gdn_proj_ms = g_gdn_conv_ms = g_gdn_state_ms = g_gdn_out_ms = 0.0;
-        g_ple_emb_ms = g_ple_proj_ms = g_ple_rest_ms = 0.0;
+        g_gdn_proj_ms = g_gdn_state_ms = g_gdn_out_ms = 0.0;
+        g_ple_emb_ms = g_ple_rest_ms = 0.0;
     }
     return true;
 }

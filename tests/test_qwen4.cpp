@@ -1,12 +1,17 @@
 // Qwen4 (qwen4exp) loader, dequant, and CPU reference regression tests.
 #include <battlemage/memory.h>
 #include <battlemage/tokenizer.h>
+#ifdef BATTLEMAGE_USE_SYCL
+#include <battlemage/sycl_context.h>
+#endif
 #include "cpu_kernels.h"
 #include "qwen4_cpu.h"
+#include "runtime.h"
 #include "gguf_reader.h"
 #include "quant.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -15,6 +20,7 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace battlemage;
@@ -526,6 +532,94 @@ void test_qwen4_tokenizer_chat() {
     std::cout << "Qwen4 tokenizer + chat template OK\n";
 }
 
+#ifdef BATTLEMAGE_USE_SYCL
+void test_qwen4_gpu_parity() {
+    std::cout << "=== Test 5: Qwen4 GPU Device-Resident Pipeline Parity & Reset ===\n";
+    if (!has_sycl_gpu()) {
+        std::cout << "No SYCL GPU available; skipping.\n";
+        return;
+    }
+#ifdef _WIN32
+    _putenv_s("BATTLEMAGE_EXPERT_USAGE", "0");
+    _putenv_s("BATTLEMAGE_MOE_CBIAS", "0");
+#else
+    setenv("BATTLEMAGE_EXPERT_USAGE", "0", 1);
+    setenv("BATTLEMAGE_MOE_CBIAS", "0", 1);
+#endif
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto path = dir / "battlemage_tiny_qwen4_gpu.gguf";
+    TinyDims D;
+    D.embd = 64; D.n_heads = 2; D.n_kv = 1; D.head_dim = 32;
+    D.n_expert = 4; D.n_used = 2; D.n_ff = 32; D.n_ff_sh = 32;
+    D.d_conv = 4; D.hv = 32; D.n_k = 2; D.n_v = 4;
+    D.idx_h = 2; D.idx_dim = 32; D.idx_top_k = 4; D.kpool = 4;
+    D.hc = 2; D.hc_lr = 32; D.rope_dim = 16;
+    D.ple_kernel = 4; D.ple_ngram = 3; D.ple_heads_per_ngram = 2; D.ple_head_dim = 16; D.ple_eos = 2;
+
+    std::vector<KV> kvs;
+    std::vector<TEntry> ts;
+    build_tiny_qwen4(D, kvs, ts);
+    write_gguf(path, kvs, ts);
+
+    const std::vector<std::int32_t> toks = {1, 5, 12, 7, 3, 9, 4, 11, 2, 6};
+
+    Runtime rt_cpu;
+    rt_cpu.set_use_gpu(false);
+    BM_CHECK(rt_cpu.load_model(path.string()));
+    std::vector<float> cpu_logits;
+    BM_CHECK(rt_cpu.forward_tokens(toks, cpu_logits));
+
+    Runtime rt_gpu;
+    rt_gpu.set_use_gpu(true);
+    BM_CHECK(rt_gpu.load_model(path.string()));
+    std::vector<float> gpu_warm, gpu_logits1, gpu_logits2;
+    BM_CHECK(rt_gpu.forward_tokens(toks, gpu_warm)); // triggers background expert promotion on tiny model
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    BM_CHECK(rt_gpu.forward_tokens(toks, gpu_logits1));
+    BM_CHECK(rt_gpu.forward_tokens(toks, gpu_logits2)); // verifies GDN hist/state reset at pos==0
+
+    BM_CHECK(gpu_logits1.size() == cpu_logits.size());
+    BM_CHECK(gpu_logits2.size() == gpu_logits1.size());
+    float max_diff = 0.0f;
+    float reset_diff = 0.0f;
+    float max_abs_cpu = 0.0f;
+    double dot = 0.0, nc = 0.0, ng = 0.0;
+    for (std::size_t i = 0; i < cpu_logits.size(); ++i) {
+        BM_CHECK(std::isfinite(gpu_logits1[i]));
+        BM_CHECK(std::isfinite(gpu_logits2[i]));
+        const float c = cpu_logits[i];
+        const float g = gpu_logits1[i];
+        max_abs_cpu = std::max(max_abs_cpu, std::fabs(c));
+        max_diff = std::max(max_diff, std::fabs(g - c));
+        reset_diff = std::max(reset_diff, std::fabs(gpu_logits2[i] - g));
+        dot += static_cast<double>(c) * g;
+        nc += static_cast<double>(c) * c;
+        ng += static_cast<double>(g) * g;
+    }
+    const double cos_sim = (nc > 0.0 && ng > 0.0) ? (dot / (std::sqrt(nc) * std::sqrt(ng))) : 0.0;
+    const std::size_t last_off = (toks.size() - 1) * static_cast<std::size_t>(D.vocab);
+    auto argmax_at = [&](const std::vector<float>& v, std::size_t off) {
+        auto b = v.begin() + static_cast<std::ptrdiff_t>(off);
+        return static_cast<int>(std::distance(b, std::max_element(b, b + D.vocab)));
+    };
+    const int cpu_arg = argmax_at(cpu_logits, last_off);
+    const int gpu_arg = argmax_at(gpu_logits1, last_off);
+    const int gpu_arg2 = argmax_at(gpu_logits2, last_off);
+    std::cout << "Qwen4 GPU parity: max_diff=" << max_diff
+              << " (max_abs_cpu=" << max_abs_cpu << ", cos_sim=" << cos_sim << ")"
+              << " reset_diff=" << reset_diff
+              << " argmax(cpu=" << cpu_arg << ", gpu1=" << gpu_arg << ", gpu2=" << gpu_arg2 << ")\n";
+    BM_CHECK(reset_diff < 1e-5f);
+    BM_CHECK(gpu_arg == gpu_arg2);
+    // BMG-Q4 4-bit weights introduce ~10% per-matrix error on random Gaussian weights.
+    BM_CHECK(cos_sim > 0.90);
+    BM_CHECK(max_diff < 0.75f * max_abs_cpu);
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -535,6 +629,9 @@ int main() {
         test_qwen4_config_and_forward();
         test_multi_shard();
         test_qwen4_tokenizer_chat();
+#ifdef BATTLEMAGE_USE_SYCL
+        test_qwen4_gpu_parity();
+#endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;
     } catch (const std::exception& e) {

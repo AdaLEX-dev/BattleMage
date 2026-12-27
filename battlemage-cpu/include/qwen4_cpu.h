@@ -47,15 +47,43 @@ public:
     virtual std::size_t take_batch_calls() { return 0; }
     virtual double take_moe_ms() { return 0.0; }
     virtual std::size_t take_moe_syncs() { return 0; }
-    // Optional GPU GDN tail: state update + per-head RMSNorm/sigmoid(z) gate + ssm_out linear.
-    // Writes out[embd] fp32. Returns true if handled on GPU.
-    virtual bool gdn_tail_step(int /*il*/, std::int64_t /*pos*/,
-                               const float* /*qn*/, const float* /*kn*/,
-                               const float* /*v*/, const float* /*z_raw*/,
-                               const float* /*gate*/, const float* /*beta*/,
-                               const float* /*ssm_norm*/, int /*n_v*/, int /*n_k*/,
-                               int /*S*/, int /*embd*/, float /*eps*/,
-                               float* /*out*/) { return false; }
+    // Device-resident 4-stream residual (`res_hc`) pipeline hooks.
+    // All return false by default to fall back to the host-staged per-step path.
+    virtual bool begin_token_res_hc(const float* /*emb*/, int /*hc*/, int /*embd*/) { return false; }
+    virtual bool upload_res_hc(const float* /*res_hc*/, int /*hc*/, int /*embd*/) { return false; }
+    virtual bool download_res_hc(float* /*res_hc*/, int /*hc*/, int /*embd*/) { return false; }
+    // Fused HC-attn mix + GDN layer + HC combine entirely on device (0 syncs).
+    virtual bool gdn_hc_dev_step(int /*il*/, std::int64_t /*pos*/, const float* /*hc_norm*/,
+                                 const float* /*conv_w*/, const float* /*dt*/, const float* /*a*/,
+                                 const float* /*ssm_norm*/, int /*hc*/, int /*embd*/, int /*hc_lr*/,
+                                 int /*n_k*/, int /*n_v*/, int /*S*/, int /*d_conv*/, float /*eps*/) {
+        return false;
+    }
+    // Fused HC-attn mix + QSA input projections (keeps hc_inject & res_hc on device; 1 sync).
+    virtual bool qsa_hc_proj_dev_step(int /*il*/, const float* /*hc_norm*/, int /*hc*/, int /*embd*/,
+                                      int /*hc_lr*/, float /*eps*/,
+                                      float* /*idx_kraw*/, int /*idx_dim*/,
+                                      float* /*idx_q*/, int /*idx_q_dim*/,
+                                      float* /*qgate*/, int /*qg_dim*/,
+                                      float* /*kcur*/, int /*kv_dim*/,
+                                      float* /*vcur*/, int /*v_dim*/) { return false; }
+    // Fused QSA attention + attn_output projection + HC combine on device (0 syncs).
+    virtual bool qsa_attn_out_combine_dev_step(int /*il*/, std::int64_t /*pos*/,
+                                               const float* /*q_norm*/, const float* /*k_new*/,
+                                               const float* /*v_new*/, const float* /*gate_q*/,
+                                               const std::uint8_t* /*keep_mask*/,
+                                               std::size_t /*total_tok*/, int /*n_heads*/,
+                                               int /*n_kv*/, int /*hd*/, int /*hc*/, int /*embd*/) {
+        return false;
+    }
+    // Fused HC-FFN mix + MoE (router + shexp + BMG-Q4 hits + CPU misses) + HC combine on device.
+    virtual bool moe_hc_dev_step(int /*il*/, const float* /*hc_norm*/, int /*hc*/, int /*embd*/,
+                                 int /*hc_lr*/, float /*eps*/, int /*n_ff*/, int /*n_ff_sh*/,
+                                 float /*lam*/, int /*prot*/) { return false; }
+    // Fused output HC mix + LM head projection on device (1 sync).
+    virtual bool output_hc_lm_dev_step(const float* /*hc_norm*/, int /*hc*/, int /*embd*/,
+                                       int /*hc_lr*/, float /*eps*/, int /*vocab*/,
+                                       float* /*logits_out*/) { return false; }
     // Fully fused GPU GDN layer: projections -> conv+silu+l2norm+beta/gate -> state update ->
     // norm/gate -> ssm_out. All intermediate state (conv hist, recurrent state) stays on device.
     virtual bool gdn_layer_step(int /*il*/, std::int64_t /*pos*/, const float* /*cur*/,

@@ -106,11 +106,13 @@ add_executable(battlemage-test-qwen4
 )
 target_link_libraries(battlemage-test-qwen4 PRIVATE
     battlemage-core
+    battlemage-runtime
     battlemage-gguf
     battlemage-quant
     battlemage-cpu
 )
 target_include_directories(battlemage-test-qwen4 PRIVATE
+    ${CMAKE_SOURCE_DIR}/battlemage-runtime/include
     ${CMAKE_SOURCE_DIR}/battlemage-cpu/include
     ${CMAKE_SOURCE_DIR}/battlemage-gguf/include
     ${CMAKE_SOURCE_DIR}/battlemage-quant/include

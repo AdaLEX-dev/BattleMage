@@ -1821,6 +1821,30 @@ inline float dot_row_kquant(GGMLType type, const std::uint8_t* row_raw, const fl
 
 void gemv_gguf_quant(GGMLType type, const std::uint8_t* raw, std::size_t rows, std::size_t cols,
                      const float* x, float* y, int n_threads) {
+    if (type == GGMLType::F32) {
+        const float* wf = reinterpret_cast<const float*>(raw);
+        for (std::size_t r = 0; r < rows; ++r) {
+            const float* row = wf + r * cols;
+            double acc = 0.0;
+            for (std::size_t c = 0; c < cols; ++c) acc += static_cast<double>(row[c]) * x[c];
+            y[r] = static_cast<float>(acc);
+        }
+        return;
+    }
+    if (type == GGMLType::F16 || type == GGMLType::BF16) {
+        const auto* wu = reinterpret_cast<const std::uint16_t*>(raw);
+        const bool is_f16 = (type == GGMLType::F16);
+        for (std::size_t r = 0; r < rows; ++r) {
+            const auto* row = wu + r * cols;
+            double acc = 0.0;
+            for (std::size_t c = 0; c < cols; ++c) {
+                const float w = is_f16 ? fp16_bits_to_f32(row[c]) : bf16_bits_to_f32(row[c]);
+                acc += static_cast<double>(w) * x[c];
+            }
+            y[r] = static_cast<float>(acc);
+        }
+        return;
+    }
     std::size_t bs = 32, bb = 18;
     bool kquant = false;
     switch (type) {

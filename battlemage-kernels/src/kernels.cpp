@@ -959,6 +959,17 @@ void kernel_hc_down_post_f32(const float* down_out, std::uint16_t* lo_f16, float
 void kernel_hc_mix_final_f32(const float* xn, const float* gate, float* mixed, int hc, int embd) {
     (void)xn; (void)gate; (void)mixed; (void)hc; (void)embd;
 }
+void kernel_hc_mix_final_f32_f16(const float* xn, const float* gate, float* mixed,
+                                 std::uint16_t* mixed_f16, int hc, int embd) {
+    (void)xn; (void)gate; (void)mixed; (void)mixed_f16; (void)hc; (void)embd;
+}
+void kernel_hc_broadcast_f32(const float* emb, float* res_hc, int hc, int embd) {
+    (void)emb; (void)res_hc; (void)hc; (void)embd;
+}
+void kernel_hc_combine_f32(float* res_hc, const float* block_out, const float* inject,
+                           int hc, int embd) {
+    (void)res_hc; (void)block_out; (void)inject; (void)hc; (void)embd;
+}
 
 void kernel_hc_xn_f32_f16(const float* res_hc, const float* w_norm,
                           float* xn_f32, std::uint16_t* xn_f16,
@@ -970,10 +981,10 @@ void kernel_gdn_prep_f32(const float* qkvz, const float* ba, const float* conv_w
                          float* hist, const float* dt, const float* a,
                          float* qn, float* kn, float* v_conv, float* beta, float* gate,
                          int qkv_dim, int z_dim, int conv_channels, int n_k, int n_v,
-                         int S, int d_conv, float eps) {
+                         int S, int d_conv, float eps, bool reset_hist) {
     (void)qkvz; (void)ba; (void)conv_w; (void)hist; (void)dt; (void)a; (void)qn; (void)kn;
     (void)v_conv; (void)beta; (void)gate; (void)qkv_dim; (void)z_dim; (void)conv_channels;
-    (void)n_k; (void)n_v; (void)S; (void)d_conv; (void)eps;
+    (void)n_k; (void)n_v; (void)S; (void)d_conv; (void)eps; (void)reset_hist;
 }
 
 void kernel_moe_bmg_q4_f16(const std::uint16_t* x_f16,
@@ -1003,14 +1014,21 @@ void kernel_moe_combine_f32(const float* routed, const float* shexp_down, float 
     (void)routed; (void)shexp_down; (void)share; (void)out; (void)embd;
 }
 
+void kernel_moe_combine_share_f32(const float* routed, const float* shexp_down,
+                                  const float* x, const float* gate_vec,
+                                  float* out, std::size_t embd) {
+    (void)routed; (void)shexp_down; (void)x; (void)gate_vec; (void)out; (void)embd;
+}
+
 void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max_tok,
                                    const float* q_norm, const float* k_new, const float* v_new,
                                    const float* gate_q, const std::uint8_t* keep_mask,
                                    float* out_gated, std::size_t pos,
-                                   std::size_t n_heads, std::size_t n_kv, std::size_t hd) {
+                                   std::size_t n_heads, std::size_t n_kv, std::size_t hd,
+                                   std::uint16_t* out_gated_f16) {
     (void)kcache; (void)vcache; (void)max_tok; (void)q_norm; (void)k_new; (void)v_new;
     (void)gate_q; (void)keep_mask; (void)out_gated; (void)pos;
-    (void)n_heads; (void)n_kv; (void)hd;
+    (void)n_heads; (void)n_kv; (void)hd; (void)out_gated_f16;
 }
 
 } // namespace battlemage
