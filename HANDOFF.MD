@@ -529,10 +529,16 @@ Quantized paged KV cache (`KV-Q8`: symmetric INT8 codes + FP16 scale per 64-dim 
   - `gemv_gguf_quant()` AVX2-vectorized fused quantized GEMV directly from raw GGUF blocks (Q4_0/Q8_0/IQ4_NL/Q4_K/Q5_K/Q6_K/IQ4_XS) — verified `max_err=0` vs dequant+F32 dot on real Qwen4 expert slices; single-thread 15 GFLOP/s (512×2048 in 0.14 ms). Enabled `/arch:AVX2` for IntelLLVM builds.
   - `Qwen4LinearBackend::expert_ffn_layer()` hybrid: VRAM-cached experts run batched on GPU; uncached experts run as a **parallel CPU micro-batch** (raw-slice reads in parallel, gate/up/down GEMVs parallelized across experts with single-thread AVX2 GEMV). 8 GB VRAM expert budget (auto `BATTLEMAGE_EXPERT_CACHE_MB`).
   - Result: real Qwen4-35B-A3B token time down to **~312 ms warm** at token 24 (~3.2 tok/s single stream, ~29× faster than CPU ~9 s/tok); expert cache still warming (8 GB holds ~4,600 of 10,240 matrices). Non-expert compute is already tiny (`hc 7ms, attn 17ms, ple 3ms, lm 23ms` per token).
+- **Optimization pass 2 (DONE)**:
+  - **Zero-copy memory-mapped GGUF shards** (`GGUFReader` `MappedShard` via `CreateFileMapping`/`mmap`; `Model::tensor_raw_ptr`) — expert raw slices are pointer reads (no per-miss file open/copy). Measured slice load dropped from ~1.1 ms/layer to ~0.03 ms/layer.
+  - **Persistent `ExpertPool`** thread pool + per-expert fused CPU task (gate→up→SwiGLU→down in one task, no barriers between stages).
+  - **Promote-on-2nd-hit** VRAM expert policy (avoid paying transcode+upload for one-off experts; hot experts migrate to GPU).
+  - Measured: with 64 MB cache (almost all experts on AVX2 CPU path) real 35B Qwen4 runs **~278–380 ms/token (~3 tok/s)** from token 5; with default 8 GB VRAM cache + promote-on-2nd-hit, warmup tokens are 500–1100 ms while hot experts transcode to VRAM, trending down toward ~230–300 ms (60-token run).
+  - Note: during warmup, synchronous promotion costs ~7–25 ms per expert; an async prefetch/promote pipeline during GPU compute is the next easy win.
 
 ### Immediate Next Steps (v0.8.x Qwen4 GPU Acceleration on B580)
-1. **Steady-state expert residency**: hold all ~10,240 expert matrices (≈17 GB BMG-Q4) across VRAM (≈9.5 GB hot LRU) + host RAM (≈8–10 GB warm cache, already in OS page cache) with a persistent transcoded cache file (`models/qwen4/*.bmq4`) so cold starts skip conversion; measure hit rate and steady-state tok/s over 100+ tokens.
-2. **GPU kernels for Qwen4 state math**: Gated DeltaNet (128² recurrent per V-head), QSA attention (`head_dim=256`), Hyper-Connections, PLE, and MoE grouped GEMM via W4A8 XMX (`m>1` prefill batching) — currently these small ops run on CPU (~50 ms/token total).
+1. **Async expert promote / prefetch**: promote hot experts in a background thread (or during GPU busy time) instead of synchronously; persist transcoded BMG-Q4 cache on disk (`models/qwen4/*.bmq4`) so warm starts skip warmup entirely.
+2. **GPU kernels for Qwen4 state math**: Gated DeltaNet (128² recurrent per V-head), QSA attention (`head_dim=256`), Hyper-Connections, PLE, and MoE grouped GEMM via W4A8 XMX (`m>1` prefill) — currently these small ops run on CPU (~50 ms/token total).
 3. **MTP speculative decoding** using `blk.40.*` (`nextn_eh_proj`, etc.) + GDN state snapshot/rollback.
 4. **Benchmark vs llama.cpp SYCL, Strata, Basalt** on B580 with Qwen4-35B-A3B (`--moe-cache`, `--kv-q8`, etc.).
 
