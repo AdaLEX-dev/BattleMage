@@ -346,6 +346,10 @@ struct Qwen4GpuBackend::Impl {
            moe_gate_shexp_bias_dev;
     std::size_t moe_sh_cap = 0, moe_router_cap = 0;
     std::vector<float> moe_router_host, moe_out_host;
+    std::vector<std::uint32_t> moe_desc_host; // persistent staging for async desc upload
+    std::vector<float> moe_gate_shexp_cache;  // unused
+    // Cache of ffn_gate_inp_shexp vectors per layer (embd floats each).
+    std::vector<std::vector<float>> sh_gate_inp_vec;
 
     std::unique_ptr<ExpertPool> pool;
 
@@ -1864,31 +1868,30 @@ bool Qwen4GpuBackend::moe_layer_step(int il, const float* cur, int embd, int n_f
     }
     for (int k = 0; k < embd; ++k) im.x_host_f16[static_cast<std::size_t>(k)] = f32_to_fp16_bits(cur[k]);
     // Also compute shexp gate scalar share = sigmoid(dot(cur, ffn_gate_inp_shexp)) on host.
-    // Load the bias vector once per layer.
     float share = 1.0f;
     {
-        const std::string sn = "blk." + std::to_string(il) + ".ffn_gate_inp_shexp.weight";
-        if (im.model && im.model->has_tensor(sn)) {
-            // Cache the ffn_gate_inp_shexp host vector per layer in a small map.
-            static thread_local std::unordered_map<int, std::vector<float>> cache;
-            auto it = cache.find(il);
-            if (it == cache.end()) {
+        if (im.sh_gate_inp_vec.size() < static_cast<std::size_t>(im.n_layers)) {
+            im.sh_gate_inp_vec.resize(static_cast<std::size_t>(im.n_layers));
+        }
+        auto& gv = im.sh_gate_inp_vec[static_cast<std::size_t>(il)];
+        if (gv.empty() && im.model) {
+            const std::string sn = "blk." + std::to_string(il) + ".ffn_gate_inp_shexp.weight";
+            if (im.model->has_tensor(sn)) {
                 std::vector<float> v;
-                if (im.model->load_tensor_f32_rows(sn, 0, 1, v) && v.size() == embd_z) {
-                    it = cache.emplace(il, std::move(v)).first;
-                }
+                if (im.model->load_tensor_f32_rows(sn, 0, 1, v) && v.size() == embd_z) gv = std::move(v);
             }
-            if (it != cache.end()) {
-                double sg = 0.0;
-                for (int i = 0; i < embd; ++i) sg += static_cast<double>(cur[i]) * it->second[static_cast<std::size_t>(i)];
-                share = 1.0f / (1.0f + std::exp(-static_cast<float>(sg)));
-            }
+        }
+        if (!gv.empty()) {
+            double sg = 0.0;
+            for (int i = 0; i < embd; ++i) sg += static_cast<double>(cur[i]) * gv[static_cast<std::size_t>(i)];
+            share = 1.0f / (1.0f + std::exp(-static_cast<float>(sg)));
         }
     }
 
     auto& q = get_sycl_queue();
     const auto* cur16 = static_cast<const std::uint16_t*>(im.moe_cur_f16.data());
-    q.memcpy(im.moe_cur_f16.data(), im.x_host_f16.data(), embd_z * sizeof(std::uint16_t)).wait();
+    // Async copy (in-order queue orders subsequent kernels after it; host buffer is persistent).
+    q.memcpy(im.moe_cur_f16.data(), im.x_host_f16.data(), embd_z * sizeof(std::uint16_t));
 
     // Phase A: enqueue router + shared expert chain; get event on router D2H copy.
     auto* router_dev = static_cast<float*>(im.moe_router_dev.data());
@@ -1995,7 +1998,8 @@ bool Qwen4GpuBackend::moe_layer_step(int il, const float* cur, int embd, int n_f
     if (im.desc_dev.size() < desc_bytes) {
         im.desc_dev = Buffer(desc_bytes);
     }
-    std::vector<std::uint32_t> desc_vec(static_cast<std::size_t>(n_used) * 16, 0);
+    std::vector<std::uint32_t>& desc_vec = im.moe_desc_host;
+    desc_vec.assign(static_cast<std::size_t>(n_used) * 16, 0);
     for (int i = 0; i < n_used; ++i) {
         const int e = sel[static_cast<std::size_t>(i)];
         const int slot = L.expert_slot[static_cast<std::size_t>(e)];
@@ -2014,7 +2018,8 @@ bool Qwen4GpuBackend::moe_layer_step(int il, const float* cur, int embd, int n_f
         float w = wts[static_cast<std::size_t>(i)];
         std::memcpy(&desc_vec[static_cast<std::size_t>(i) * 16 + 13], &w, 4);
     }
-    q.memcpy(im.desc_dev.data(), desc_vec.data(), desc_vec.size() * sizeof(std::uint32_t)).wait();
+    // Async desc upload: in-order queue ensures the MoE kernel sees the copy; host vector persists.
+    q.memcpy(im.desc_dev.data(), desc_vec.data(), desc_vec.size() * sizeof(std::uint32_t));
     kernel_moe_bmg_q4_f16(cur16, static_cast<const std::uint8_t*>(im.raw_arena->data()),
                           static_cast<const std::uint32_t*>(im.desc_dev.data()),
                           static_cast<float*>(im.moe_routed_dev.data()),
