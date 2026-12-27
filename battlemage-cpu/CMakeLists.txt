@@ -9,9 +9,11 @@ target_include_directories(battlemage-cpu PUBLIC
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/battlemage-cpu/include
     ${CMAKE_SOURCE_DIR}/battlemage-gguf/include
+    ${CMAKE_SOURCE_DIR}/battlemage-quant/include
 )
 
 target_link_libraries(battlemage-cpu PUBLIC
     battlemage-core
     battlemage-gguf
+    battlemage-quant
 )

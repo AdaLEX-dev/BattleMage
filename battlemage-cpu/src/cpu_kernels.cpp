@@ -1,6 +1,6 @@
 #include "cpu_kernels.h"
 
-#include "gguf_reader.h"
+#include "quant.h"
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -179,6 +179,20 @@ bool Model::load_from_gguf(const std::string& path) {
             std::cerr << "Model: failed to load tensor " << ti.name << "\n";
             continue;
         }
+
+        // Dequantize quantized types to F32 for CPU inference
+        if (ti.type != GGMLType::F32 && ti.type != GGMLType::F16 &&
+            ti.type != GGMLType::BF16) {
+            Tensor dequantized;
+            // The raw quantized bytes are in t.data() as I8
+            const std::uint8_t* raw = static_cast<const std::uint8_t*>(t.data());
+            if (!dequantize_tensor(ti, raw, dequantized)) {
+                std::cerr << "Model: failed to dequantize tensor " << ti.name << "\n";
+                continue;
+            }
+            t = std::move(dequantized);
+        }
+
         tensors_[ti.name] = std::move(t);
     }
 

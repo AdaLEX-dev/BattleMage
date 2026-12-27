@@ -17,24 +17,47 @@ int main(int argc, char** argv) {
     }
 
     std::string model_path = "models/example.gguf";
-    if (argc > 1) model_path = argv[1];
+    std::string tokenizer_path;
+    std::string prompt = "Hello, Battlemage!";
+    int max_new_tokens = 32;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
+        else if (arg == "--tokenizer" && i + 1 < argc) tokenizer_path = argv[++i];
+        else if (arg == "--prompt" && i + 1 < argc) prompt = argv[++i];
+        else if (arg == "--tokens" && i + 1 < argc) max_new_tokens = std::stoi(argv[++i]);
+    }
 
     battlemage::Runtime rt;
     if (!rt.load_model(model_path)) {
         std::cerr << "Failed to load model: " << model_path << "\n";
-        std::cerr << "Usage: battlemage <path-to-gguf>\n";
         return 1;
     }
 
-    battlemage::InferenceRequest req;
-    req.model_path = model_path;
-    req.prompt = "Hello, Battlemage!";
-    req.input_tokens = {1, 2, 3, 4, 5};
-    req.max_tokens = 32;
+    if (!tokenizer_path.empty()) {
+        if (!rt.load_tokenizer(tokenizer_path)) {
+            std::cerr << "Warning: failed to load tokenizer: " << tokenizer_path << "\n";
+        }
+    }
 
-    battlemage::InferenceResponse resp = rt.infer(req);
-    std::cout << "Generated " << resp.total_tokens << " token(s)\n";
-    std::cout << "Prefill: " << resp.prefill_ms << " ms\n";
+    if (!tokenizer_path.empty()) {
+        battlemage::SamplingParams params;
+        params.temperature = 0.8f;
+        params.top_p = 0.9f;
+        std::string output = rt.generate(prompt, max_new_tokens, params);
+        std::cout << "\nGenerated: " << output << "\n";
+    } else {
+        battlemage::InferenceRequest req;
+        req.model_path = model_path;
+        req.prompt = prompt;
+        req.input_tokens = {1, 2, 3, 4, 5};
+        req.max_tokens = max_new_tokens;
+
+        battlemage::InferenceResponse resp = rt.infer(req);
+        std::cout << "Generated " << resp.total_tokens << " token(s)\n";
+        std::cout << "Prefill: " << resp.prefill_ms << " ms\n";
+    }
 
     return 0;
 }

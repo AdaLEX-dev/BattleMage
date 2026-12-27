@@ -6,10 +6,12 @@ add_library(battlemage-core STATIC
     src/memory.cpp
     src/scheduler.cpp
     src/tensor.cpp
+    src/tokenizer.cpp
 )
 
 target_include_directories(battlemage-core PUBLIC
     ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/battlemage-core/include
 )
 
 if(BATTLEMAGE_USE_SYCL)
