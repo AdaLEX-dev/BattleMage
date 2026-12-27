@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Battlemage — Intel Arc B580 LLM Inference Engine</title>
+<style>
+:root{--bg:#0b0f17;--card:#121826;--line:#1f2a40;--tx:#e6edf7;--mut:#8fa3c0;--acc:#38bdf8;--grn:#34d399;--amb:#fbbf24;--pur:#a78bfa;--red:#f87171}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 600px at 15% -10%,#172544 0%,var(--bg) 55%);color:var(--tx);font:14px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:1120px;margin:0 auto;padding:24px 18px 56px}
+header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:12px;border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:20px}
+h1{margin:0;font-size:26px;letter-spacing:-.02em}
+.sub{color:var(--mut);font-size:13px;margin-top:4px}
+.badge{display:inline-block;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--line);background:#0f1624;color:var(--acc)}
+.badge.wip{color:var(--amb);border-color:#5a4416;background:#1e180c}
+.badge.ok{color:var(--grn);border-color:#174b38;background:#0d1f19}
+nav{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
+button.tab{background:var(--card);color:var(--mut);border:1px solid var(--line);padding:8px 14px;border-radius:8px;cursor:pointer;font-weight:600;font-size:13px}
+button.tab.on,button.tab:hover{color:var(--tx);border-color:var(--acc);background:#152238}
+section.pane{display:none}section.pane.on{display:block}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:14px}
+.kpi{font-size:24px;font-weight:700;letter-spacing:-.02em;margin:4px 0}
+.ksub{color:var(--mut);font-size:12px}
+h2{margin:0 0 10px;font-size:16px}
+h3{margin:12px 0 6px;font-size:14px;color:var(--acc)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left}
+th{color:var(--mut);font-weight:600}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+.phase{border-left:3px solid var(--line);padding:8px 14px;margin-bottom:12px;background:#0f1522;border-radius:0 8px 8px 0}
+.phase.done{border-left-color:var(--grn)}
+.phase.wip{border-left-color:var(--amb)}
+.phase.plan{border-left-color:var(--pur)}
+.note{background:#151d2e;border:1px solid #263554;border-radius:8px;padding:10px 12px;color:#cdd8ea;font-size:12.5px;margin-bottom:14px}
+code{background:#0b1220;padding:1px 5px;border-radius:4px;font-size:12px;color:#93c5fd}
+svg{width:100%;height:auto;display:block}
+footer{margin-top:26px;padding-top:12px;border-top:1px solid var(--line);color:var(--mut);font-size:12px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Battlemage <span class="badge ok">v0.8.0 verified</span> <span class="badge wip">v0.9.0 WIP paused</span></h1>
+      <div class="sub">From-scratch C++20 / SYCL / ESIMD XMX LLM inference engine for Intel Arc B580 (Xe2-HPG, <code>bmg-g21</code>, 12 GB VRAM)</div>
+    </div>
+    <div class="sub">Branch: <code>experimental</code> &middot; Source: Fortress Occidant HQ</div>
+  </header>
+
+  <nav>
+    <button class="tab on" data-t="ov">Overview &amp; Benchmarks</button>
+    <button class="tab" data-t="ar">Qwen4 Architecture</button>
+    <button class="tab" data-t="mm">Memory Map</button>
+    <button class="tab" data-t="rm">Roadmap v0.9&rarr;v1.2</button>
+  </nav>
+
+  <section id="ov" class="pane on">
+    <div class="note"><strong>Status notice:</strong> All numbers below are real verified Arc B580 measurements from <code>v0.8.0</code> (Qwen4-35B-A3B) and <code>v0.7</code> (dense Llama 1B/3B/8B). <code>v0.9.0</code> (disk caches, zero-waste CPU load, pinned spillover) is uncommitted WIP paused mid-debug; no projected numbers are shown as measured.</div>
+    <div class="grid">
+      <div class="card"><div class="ksub">Qwen4-35B-A3B Peak Warm</div><div class="kpi" style="color:var(--grn)">85.5&ndash;95.0 tok/s</div><div class="ksub">10.52&ndash;11.69 ms/tok all-resident (v0.8.0)</div></div>
+      <div class="card"><div class="ksub">Qwen4-35B-A3B Warm Avg</div><div class="kpi" style="color:var(--acc)">58.0 tok/s</div><div class="ksub">39 tok in 672.8 ms, no timing overhead</div></div>
+      <div class="card"><div class="ksub">Dense Llama 3.1 8B Q4</div><div class="kpi">89.3 / 3,973</div><div class="ksub">decode / pp512 tok/s (+35% pp vs llama.cpp)</div></div>
+      <div class="card"><div class="ksub">Tests (v0.8.0 baseline)</div><div class="kpi" style="color:var(--grn)">8/8 &middot; 10/10</div><div class="ksub">CPU (-Werror) &amp; SYCL AOT bmg-g21</div></div>
+    </div>
+
+    <div class="card">
+      <h2>Qwen4-35B-A3B Progression on Arc B580 (tok/s, higher is better)</h2>
+      <svg viewBox="0 0 760 220" role="img" aria-label="Qwen4-35B-A3B decode throughput progression">
+        <g fill="#8fa3c0" font-size="11">
+          <text x="190" y="34" text-anchor="end">CPU baseline (~9000 ms)</text>
+          <text x="190" y="66" text-anchor="end">GPU pass 1 (~312 ms)</text>
+          <text x="190" y="98" text-anchor="end">BMG-Q4 arena (v0.8 early)</text>
+          <text x="190" y="130" text-anchor="end">LocalMaxxer reference</text>
+          <text x="190" y="162" text-anchor="end">v0.8.0 warm sustained avg</text>
+          <text x="190" y="194" text-anchor="end" fill="#e6edf7" font-weight="700">v0.8.0 warm peak (dev-res)</text>
+        </g>
+        <g fill="#1f2a40">
+          <rect x="200" y="21" width="500" height="18" rx="4"/>
+          <rect x="200" y="53" width="500" height="18" rx="4"/>
+          <rect x="200" y="85" width="500" height="18" rx="4"/>
+          <rect x="200" y="117" width="500" height="18" rx="4"/>
+          <rect x="200" y="149" width="500" height="18" rx="4"/>
+          <rect x="200" y="181" width="500" height="18" rx="4"/>
+        </g>
+        <rect x="200" y="21" width="2" height="18" rx="2" fill="#f87171"/>
+        <rect x="200" y="53" width="16" height="18" rx="3" fill="#fbbf24"/>
+        <rect x="200" y="85" width="215" height="18" rx="4" fill="#38bdf8"/>
+        <rect x="200" y="117" width="205" height="18" rx="4" fill="#a78bfa"/>
+        <rect x="200" y="149" width="290" height="18" rx="4" fill="#38bdf8"/>
+        <rect x="200" y="181" width="475" height="18" rx="4" fill="#34d399"/>
+        <g fill="#e6edf7" font-size="11" font-weight="600">
+          <text x="208" y="34">0.1 tok/s</text>
+          <text x="222" y="66">3.2 tok/s</text>
+          <text x="421" y="98">~41&ndash;43 tok/s</text>
+          <text x="411" y="130">~41 tok/s</text>
+          <text x="496" y="162">58.0 tok/s</text>
+          <text x="681" y="194" fill="#34d399">95.0</text>
+        </g>
+      </svg>
+      <div class="ksub" style="margin-top:6px">Cold prompts in <code>v0.8.0</code>: long 96-tok GPU memory hierarchy prompt <b>17.4 tok/s</b> (coherent past token 65); ChatML streaming <b>26.1 tok/s</b>. Warm peak per-token breakdown: <code>hc=0</code>, <code>attn=3.66&ndash;4.19 ms</code>, <code>ffn=4.77&ndash;5.89 ms</code>, <code>ple=0.17&ndash;0.83 ms</code>, <code>lm=0.87&ndash;0.91 ms</code>.</div>
+    </div>
+
+    <div class="card">
+      <h2>Dense Models vs <code>llama.cpp</code> SYCL (Verified <code>v0.7</code> AOT <code>bmg-g21</code>, BS=1)</h2>
+      <table>
+        <thead><tr><th>Model</th><th class="num">Battlemage pp512</th><th class="num">llama.cpp pp512</th><th class="num">Battlemage tg128</th><th class="num">llama.cpp tg128</th><th class="num">VRAM (BMG / ref)</th></tr></thead>
+        <tbody>
+          <tr><td>Llama 3.2 1B (Q4)</td><td class="num" style="color:var(--grn)">23,886 tok/s</td><td class="num">13,887 tok/s</td><td class="num" style="color:var(--grn)">438.1 tok/s</td><td class="num">329.6 tok/s</td><td class="num">663 / 730 MiB</td></tr>
+          <tr><td>Llama 3.2 3B (Q4)</td><td class="num" style="color:var(--grn)">8,815 tok/s</td><td class="num">4,705 tok/s</td><td class="num" style="color:var(--grn)">177.8 tok/s</td><td class="num">138.6 tok/s</td><td class="num">1,724 / 1,823 MiB</td></tr>
+          <tr><td>Llama 3.1 8B (Q4_K_M)</td><td class="num" style="color:var(--grn)">3,973 tok/s</td><td class="num">2,952 tok/s</td><td class="num" style="color:var(--grn)">89.3 tok/s</td><td class="num">78.1 tok/s</td><td class="num">4,309 / 4,685 MiB</td></tr>
+        </tbody>
+      </table>
+      <div class="ksub" style="margin-top:6px">Standalone microbenchmarks: ESIMD FP16 GEMM <b>84.25 TFLOPS</b>, W4A8 <code>s4&times;s8</code> XMX <b>71.5 TOPS</b>, INT8 XMX <b>74.4 TOPS</b>, BMG-Q4 GEMV <b>658 GB/s</b> effective.</div>
+    </div>
+  </section>
+
+  <section id="ar" class="pane">
+    <div class="card">
+      <h2>Qwen4-35B-A3B Device-Resident 4-Stream HC Pipeline</h2>
+      <svg viewBox="0 0 820 265" role="img" aria-label="Qwen4 device-resident architecture">
+        <defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#38bdf8"/></marker></defs>
+        <g font-size="11" text-anchor="middle" fill="#e6edf7">
+          <rect x="14" y="24" width="128" height="58" rx="8" fill="#152238" stroke="#38bdf8"/><text x="78" y="49" font-weight="700">Token Embed</text><text x="78" y="66" fill="#8fa3c0" font-size="10">begin_token_res_hc</text>
+          <rect x="172" y="16" width="176" height="74" rx="8" fill="#102420" stroke="#34d399"/><text x="260" y="40" font-weight="700">GDN (30 layers)</text><text x="260" y="56" fill="#8fa3c0" font-size="10">HC mix &rarr; QKVZ/BA &rarr; conv1d</text><text x="260" y="72" fill="#34d399" font-size="10">0 host syncs</text>
+          <rect x="172" y="106" width="176" height="74" rx="8" fill="#1a1f36" stroke="#a78bfa"/><text x="260" y="130" font-weight="700">QSA (10 layers)</text><text x="260" y="146" fill="#8fa3c0" font-size="10">proj (1 sync) &rarr; top-k idx</text><text x="260" y="162" fill="#a78bfa" font-size="10">attn+out+HC (0 syncs)</text>
+          <rect x="380" y="24" width="190" height="104" rx="8" fill="#1b2234" stroke="#38bdf8"/><text x="475" y="48" font-weight="700">MoE FFN (40 layers)</text><text x="475" y="66" fill="#8fa3c0" font-size="10">Router (1 sync) overlaps</text><text x="475" y="81" fill="#8fa3c0" font-size="10">shared expert SwiGLU</text><text x="475" y="101" fill="#38bdf8" font-size="10">kernel_moe_bmg_q4_f16</text><text x="475" y="116" fill="#34d399" font-size="10">LocalMaxxer bias + HC combine</text>
+          <rect x="606" y="44" width="196" height="64" rx="8" fill="#152238" stroke="#38bdf8"/><text x="704" y="70" font-weight="700">Output HC + LM Head</text><text x="704" y="88" fill="#8fa3c0" font-size="10">248K vocab logits (1 sync)</text>
+
+          <rect x="172" y="198" width="144" height="52" rx="7" fill="#0d1f19" stroke="#34d399"/><text x="244" y="220" font-weight="700" fill="#34d399">Tier 1: VRAM Arena</text><text x="244" y="236" fill="#8fa3c0" font-size="10">5,280 slots (8.91 GiB)</text>
+          <rect x="330" y="198" width="144" height="52" rx="7" fill="#1e180c" stroke="#fbbf24"/><text x="402" y="220" font-weight="700" fill="#fbbf24">Tier 2: Pinned Spill</text><text x="402" y="236" fill="#8fa3c0" font-size="10">&le;2.5 GiB &rarr; 8 scratch</text>
+          <rect x="488" y="198" width="144" height="52" rx="7" fill="#1e180c" stroke="#fbbf24"/><text x="560" y="220" font-weight="700" fill="#fbbf24">Tier 3: .bmgq4 Disk</text><text x="560" y="236" fill="#8fa3c0" font-size="10">BMGE0001 (&gt;4 GiB Win32)</text>
+          <rect x="646" y="198" width="156" height="52" rx="7" fill="#231618" stroke="#f87171"/><text x="724" y="220" font-weight="700" fill="#f87171">Tier 4: CPU AVX2 Q8_K</text><text x="724" y="236" fill="#8fa3c0" font-size="10">Cold miss + bg transcode</text>
+        </g>
+        <g stroke="#38bdf8" stroke-width="1.6" fill="none" marker-end="url(#a)">
+          <path d="M142 53H172"/><path d="M348 53H380"/><path d="M348 143C368 143 364 90 380 90"/><path d="M570 76H606"/>
+          <path d="M475 128V178H244V198"/><path d="M475 178H402V198"/><path d="M475 178H560V198"/><path d="M475 178H724V198"/>
+        </g>
+      </svg>
+      <div class="ksub" style="margin-top:8px">See <code>docs/ARCHITECTURE.md</code> for the full kernel catalog, CLI flags, and <code>BATTLEMAGE_*</code> environment variables. Tiers 2 &amp; 3 are part of the paused <code>v0.9.0</code> WIP.</div>
+    </div>
+  </section>
+
+  <section id="mm" class="pane">
+    <div class="card">
+      <h2>Intel Arc B580 VRAM Map (11,875 MiB Allocatable)</h2>
+      <svg viewBox="0 0 820 110" role="img" aria-label="Arc B580 VRAM allocation bar">
+        <rect x="10" y="20" width="800" height="38" rx="6" fill="#0f1624" stroke="#1f2a40"/>
+        <rect x="10" y="20" width="84" height="38" rx="4" fill="#38bdf8"/>
+        <rect x="94" y="20" width="600" height="38" fill="#34d399"/>
+        <rect x="694" y="20" width="5" height="38" fill="#fbbf24"/>
+        <rect x="699" y="20" width="12" height="38" fill="#a78bfa"/>
+        <rect x="711" y="20" width="99" height="38" rx="4" fill="#1f2a40"/>
+        <g font-size="11" fill="#0b0f17" font-weight="700" text-anchor="middle">
+          <text x="52" y="43">Res 1.2G</text>
+          <text x="394" y="43">BMG-Q4 Expert Arena: 5,280 slots (8,910 MiB)</text>
+        </g>
+        <g font-size="10.5" fill="#8fa3c0">
+          <text x="10" y="76">&#9632; <tspan fill="#38bdf8">Resident (1,242 MiB)</tspan> &nbsp; &#9632; <tspan fill="#34d399">Experts (8,910 MiB)</tspan> &nbsp; &#9632; <tspan fill="#fbbf24">Scratch 8 (13.5 MiB, v0.9 WIP)</tspan> &nbsp; &#9632; <tspan fill="#a78bfa">GDN+QSA+Staging (~111&ndash;180 MiB)</tspan> &nbsp; &#9632; Headroom (~1.5 GiB)</text>
+          <text x="10" y="96">Per-expert slot: 1,769,472 B (1.6875 MiB) &mdash; gate 589,824 B + up 589,824 B + down 589,824 B (256B-aligned, 4.5 bpw group-32 SOA)</text>
+        </g>
+      </svg>
+    </div>
+
+    <div class="card">
+      <h2>16.65 GiB Windows 11 RAM Budget (<code>v0.8.0</code> vs <code>v0.9.0</code> WIP)</h2>
+      <table>
+        <thead><tr><th>Region</th><th class="num">v0.8.0 (verified)</th><th class="num">v0.9.0 WIP (coded)</th></tr></thead>
+        <tbody>
+          <tr><td>CPU FP32 copies of GPU-resident weights</td><td class="num" style="color:var(--red)">~5.0 GiB (wasted)</td><td class="num" style="color:var(--grn)">~0 GiB (skipped)</td></tr>
+          <tr><td>Pinned <code>BMG-Q4</code> spillover pool (<code>sycl::malloc_host</code>)</td><td class="num">0</td><td class="num">&le;2.5 GiB adaptive</td></tr>
+          <tr><td>Raw GGUF CPU-fallback slice cache</td><td class="num">up to 10 GiB</td><td class="num">&le;1.5 GiB cap</td></tr>
+          <tr><td>Disk cache files (<code>.bmgq4</code>, gitignored)</td><td class="num">none</td><td class="num"><code>BMGR0001</code> 1.2G + <code>BMGE0001</code> 8.9&ndash;17.3G</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="rm" class="pane">
+    <div class="card">
+      <h2>Innovation Roadmap (<code>v0.9.0 &rarr; v1.2.0</code>)</h2>
+      <div class="phase done"><b>v0.8.0 &mdash; Verified Baseline (<code>bf7e149</code>)</b><div class="ksub">Device-resident 4-stream HC pipeline, 5,280 BMG-Q4 VRAM slots, pinned staging, parallel PLE, 85.5&ndash;95.0 tok/s warm peak (58.0 avg), 8/8 CPU &amp; 10/10 SYCL tests.</div></div>
+      <div class="phase wip"><b>Phase 1: v0.9.0 &mdash; Instant Boot, Zero-Waste TTFT &amp; Pinned Spillover (WIP paused ~95% coded)</b><div class="ksub">Skip CPU FP32 weight load (8/8 CPU pass), <code>qwen4-resident.bmgq4</code> + <code>qwen4-experts.bmgq4</code>, 8-slot scratch ring, &le;2.5 GiB pinned spillover. 1 open bug: <code>test_qwen4_bmg_cache</code> round-trip diff (<code>1.307</code>, argmax 53==53).</div></div>
+      <div class="phase plan"><b>Phase 2: v0.9.5 &mdash; Zero-Sync Decode Pipeline (target 135&ndash;165 tok/s)</b><div class="ksub">GPU router + device pointer table (-40 syncs), GPU QSA indexer/RMSNorm/mRoPE (-10 syncs), hidden Layer-0 PLE prefetch, GPU argmax, <code>SYCL command_graph</code>, <code>ROWS_PER_SG=2</code> MoE, FP16/BF16 GDN state.</div></div>
+      <div class="phase plan"><b>Phase 3: v1.0.0 &mdash; Precision-by-Temperature (target 150&ndash;185 tok/s)</b><div class="ksub">Coalesced SOA <code>BMG-Q3</code> arena (~6,700+ VRAM slots), 3-tier Q4/Q3/pinned-Q3 hierarchy, entropy-aware <code>LocalMaxxer++</code> bias.</div></div>
+      <div class="phase plan"><b>Phase 4: v1.0.5 &mdash; Native <code>blk.40</code> MTP Speculative Decode (target 200&ndash;300+ tok/s lossless)</b><div class="ksub">All 31 <code>blk.40</code> MTP tensors verified in shard 1 + zero-VRAM suffix n-gram lookup + low-M W4A8 XMX verify + zero-copy GDN rollback.</div></div>
+      <div class="phase plan"><b>Phase 5: v1.1.0 &mdash; Chunked XMX Prefill &amp; Long Context (2.5&ndash;5K pp, 128K&ndash;1M ctx)</b><div class="ksub">Chunked WY GDN + token-sorted grouped MoE XMX + quantized paged QSA KV (<code>KV-Q8</code>/<code>KV-K8V4</code>) + pinned RAM overflow.</div></div>
+      <div class="phase plan"><b>Phase 6: v1.2.0 &mdash; Serving, <code>.bmg</code> Bundle &amp; Ecosystem</b><div class="ksub"><code>battlemage-serve</code> OpenAI HTTP/SSE server, hybrid prefix caching, single-file <code>.bmg</code>, dense Llama backports, Qwen4 Vision (<code>mmproj-BF16.gguf</code>).</div></div>
+    </div>
+  </section>
+
+  <footer>
+    <span>Battlemage Engine &middot; Intel Arc B580 (Xe2-HPG)</span>
+    <span>Docs: <a href="ARCHITECTURE.md">ARCHITECTURE.md</a> &middot; <a href="MEMORY_MAP.md">MEMORY_MAP.md</a> &middot; <a href="ROADMAP_V09_V12.md">ROADMAP_V09_V12.md</a></span>
+  </footer>
+</div>
+<script>
+document.querySelectorAll('button.tab').forEach(b=>b.addEventListener('click',()=>{
+  document.querySelectorAll('button.tab').forEach(x=>x.classList.remove('on'));
+  document.querySelectorAll('section.pane').forEach(x=>x.classList.remove('on'));
+  b.classList.add('on');document.getElementById(b.dataset.t).classList.add('on');
+}));
+</script>
+</body>
+</html>

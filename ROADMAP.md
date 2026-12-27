@@ -1,5 +1,7 @@
 # ROADMAP.md — Battlemage: Bleeding-Edge Arc B580 Inference Engine (v0.6 → v1.0)
 
+> **Updated Master Roadmap (`v0.9.0 → v1.2.0`, Qwen4-35B-A3B focus):** See [`docs/ROADMAP_V09_V12.md`](docs/ROADMAP_V09_V12.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/MEMORY_MAP.md`](docs/MEMORY_MAP.md), and the live HQ Pages portal [`docs/index.html`](docs/index.html). Development is currently **paused mid-`v0.9.0`** — see the **Next Agent Quick-Start** in [`HANDOFF.MD`](HANDOFF.MD). The historical `v0.5 → v1.0` dense roadmap is preserved below.
+
 ## Baseline (v0.5, committed `1dc798f`)
 
 Battlemage already sweeps `llama.cpp` SYCL on every metric across 1B, 3B, and 8B dense models on **Intel Arc B580 (Xe2-HPG, 160 CUs, 18 MiB L2, 456 GB/s GDDR6, SIMD16, XMX)**:

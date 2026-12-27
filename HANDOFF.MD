@@ -14,6 +14,87 @@
 
 ---
 
+## NEXT AGENT QUICK-START — HOW TO PROCEED (PAUSED MID-`v0.9.0`)
+
+> **READ THIS FIRST.** Development was intentionally paused mid-`v0.9.0` at the user's request (low credits) to write full documentation and hand off cleanly. **Do NOT revert the uncommitted C++ WIP files** — they are ~95% done and compile cleanly.
+
+### 1. Exact Repository & Working Tree State
+- **Branch**: `experimental` (sole remote: Fortress Occidant HQ `https://foccidant.pages.dev/git/Battlemage.git`, web UI `https://foccidant.pages.dev/handoff/Battlemage`, live Pages site `https://foccidant.pages.dev/sites/Battlemage/`).
+- **Last committed code baseline**: `bf7e149` (`v0.8.0` + `SERVER_USAGE.md`), followed by the docs-only pause commit on top.
+- **5 uncommitted `v0.9.0` C++ WIP files left intact in the working tree** (DO NOT revert!):
+  1. `battlemage-cpu/include/qwen4_cpu.h` + `battlemage-cpu/src/qwen4_cpu.cpp` — Zero-waste CPU layer load (`need_vec` vs `need_mat` skips FP32 dequant for GPU-resident 2D matrices; fixes `moe_ffn_layer` shared-expert guard; skips `output_hc_up/down` when on GPU; out-of-line `set_linear_backend()` clears layers only on backend pointer change). **Verified: CPU suite `8/8` passed (`-Wall -Wextra -Werror`, 1.87 s, zero warnings).**
+  2. `tools/main.cpp` — Banner bumped `v0.8.0 → v0.9.0`.
+  3. `battlemage-runtime/src/qwen4_gpu.cpp` — Parallel fast resident transcode (`transcode_gguf_to_bmg_q4` via `ExpertPool`), Win32 64-bit `LargeBinaryFile` (>4 GiB safe), `qwen4-resident.bmgq4` (`BMGR0001`) + indexed append-only `qwen4-experts.bmgq4` (`BMGE0001`) with FNV-1a fingerprint, 8-slot VRAM scratch ring inside `raw_arena`, 16 GB-safe adaptive `PinnedBuf` spillover LRU pool (`<=2.5 GiB`), 4-tier `moe_hc_dev_step` (VRAM → Pinned Spillover → Disk `.bmgq4` → CPU AVX2 `Q8_K`), destructor `[Qwen4GpuBackend stats]`. **Compiled cleanly with `icx 2026.3.0`; `9/10` SYCL AOT tests passed (`test_qwen4_gpu_parity`: `cos_sim=0.92424`, `reset_diff=0`).**
+  4. `tests/test_qwen4.cpp` — Added `BATTLEMAGE_BMG_CACHE=0` in `test_qwen4_gpu_parity()`, added Test 6 `test_qwen4_bmg_cache()` (with diagnostic isolation already added right before pause; also switched `BATTLEMAGE_EXPERT_USAGE` from `"1"` to `cache_dir/expert-usage.bin` so no stray `1` file is created).
+- Note: `.gitignore` already has `*.bmgq4` committed so disk caches will never be tracked.
+
+### 2. Exact First Action When Resuming (Finish `v0.9.0`)
+**Step A — Diagnose the 1 open bug in `test_qwen4_bmg_cache()`:**
+- Before pausing, `test_qwen4_bmg_cache()` successfully loaded `52` resident tensors from cache (`1.64–2.0 ms`), opened `qwen4-experts.bmgq4` (`16/16` experts, `0.09–0.11 ms`), ran `vram_hits=80 cpu_misses=0`, and matched **`argmax(53 vs 53)`**, **but** failed `max_diff < 1e-4f` with **`max_diff = 1.30728`**.
+- The diagnostic edit in `tests/test_qwen4.cpp` is ALREADY written (just not yet rebuilt/run). Run this first:
+  ```powershell
+  cmd.exe /c "call F:\ProgrammingToolsLocal\oneAPI\2026.3\oneapi-vars.bat >nul 2>&1 && cmake --build F:\Programming\Battlemage\build-sycl-aot --target battlemage-test-qwen4 -j && F:\Programming\Battlemage\build-sycl-aot\bin\battlemage-test-qwen4.exe"
+  ```
+- Read the printed lines `rt1 self-reset diff=...`, `worst at tok=... dim=...`, `isolate: d(rt1,rt3_nocache)=... d(rt2_cache,rt3_nocache)=...` to pinpoint whether the diff is in:
+  1. `rt1` self-determinism / background promotion order,
+  2. `qwen4-resident.bmgq4` (`load_or_build_residents()` in `qwen4_gpu.cpp`), or
+  3. `qwen4-experts.bmgq4` (`warm_fill_from_usage()` / `append_expert_to_disk()` / `read_expert_from_disk()`).
+
+**Step B — Fix, clean debug prints, and run full test suites:**
+- Fix the root cause, remove temporary diagnostic `std::cout` lines from `tests/test_qwen4.cpp`.
+- CPU (`build/`, `-Wall -Wextra -Werror`): must pass **8/8**:
+  ```powershell
+  cmake --build F:\Programming\Battlemage\build -j; if ($LASTEXITCODE -eq 0) { ctest --test-dir F:\Programming\Battlemage\build --output-on-failure }
+  ```
+- SYCL AOT (`build-sycl-aot/`, `icx 2026.3.0`, `bmg-g21`): must pass **10/10**:
+  ```powershell
+  cmd.exe /c "call F:\ProgrammingToolsLocal\oneAPI\2026.3\oneapi-vars.bat >nul 2>&1 && cmake --build F:\Programming\Battlemage\build-sycl-aot -j && ctest --test-dir F:\Programming\Battlemage\build-sycl-aot --output-on-failure"
+  ```
+
+**Step C — Run the 5 real Arc B580 `Qwen4-35B-A3B-UD-Q4_K_M` benchmarks:**
+*(Save logs ONLY to your scratch dir, never inside `F:\Programming\Battlemage\`. In PowerShell, inner-quote multi-word prompts if using `Start-Process`.)*
+1. Cold cache creation + TTFT check (target TTFT `12 s → <0.5 s`):
+   `F:\Programming\Battlemage\build-sycl-aot\bin\battlemage.exe --model F:\Programming\Battlemage\models\qwen4\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --prompt "The capital of France" --tokens 40`
+2. Cached fast boot (warm prompt; target startup `~42 s → ~2.5 s`, verify sustained tok/s): repeat command #1.
+3. Long cold prompt >65 tok (verify coherence past token 65 + spillover tier stats; run twice to compare cold vs warm spillover):
+   `... --prompt "Explain the memory hierarchy of modern GPUs in detail, covering registers, shared local memory, L1/L2 caches, and VRAM bandwidth:" --tokens 96`
+4. ChatML streaming: `... --chat "What is the capital of France?" --tokens 48`
+5. Per-token breakdown: `$env:BATTLEMAGE_QWEN4_TIMING='1'; ... --prompt "The capital of France" --tokens 12`
+
+**Step D — Record verified `v0.9.0` numbers & publish to HQ:**
+- Update `docs/ROADMAP_V09_V12.md`, `docs/index.html`, `docs/MEMORY_MAP.md`, and `HANDOFF.MD` with ONLY real measured numbers.
+- Commit all `v0.9.0` C++ + doc changes on `experimental`.
+- Push ONLY to Fortress Occidant HQ (never print `$url`!):
+  ```powershell
+  $url = python F:\ProgrammingToolsLocal\toolkit\hq.py --as battlemage git-url Battlemage
+  git -C F:\Programming\Battlemage push $url experimental
+  ```
+- Post milestone via `python F:\ProgrammingToolsLocal\toolkit\hq.py --as battlemage say "..."` and verify `https://foccidant.pages.dev/sites/Battlemage/` returns HTTP 200 (custom `User-Agent` header required for Cloudflare).
+
+**Step E — Continue to Phase 2 (`v0.9.5`)** in [`docs/ROADMAP_V09_V12.md`](docs/ROADMAP_V09_V12.md) (GPU-side router + device pointer table `-40` syncs, GPU QSA indexer/RMSNorm/mRoPE `-10` syncs, hidden Layer-0 PLE prefetch, GPU argmax, `SYCL command_graph`, `ROWS_PER_SG=2` MoE, FP16/BF16 GDN state).
+
+### 3. Hard Rules & Gotchas for Next Agent
+- **NEVER use GitHub (`origin`)** — forbidden by user. **Fortress Occidant HQ (`hq`)** is the sole remote. Never embed creds in `.git/config`, and **never print `hq.py git-url` output**.
+- **Use `python` (not `python3`)** for `hq.py` (`python3` hits the WindowsApps stub).
+- **Cloudflare Pages POST cap is 8 MB** — keep git push packs well under 8 MB; never commit `*.bmgq4`, `*.gguf`, binaries, or logs.
+- **Custom `User-Agent` header** required when fetching `foccidant.pages.dev` via Python `urllib` (default gets Cloudflare 403).
+- **F: drive only** for all builds, caches, and code; transient scratch logs go in the conversation artifact scratch dir.
+- **Windows PowerShell 5.1**: no `&&` chaining; wrap SYCL builds in `cmd.exe /c "call F:\ProgrammingToolsLocal\oneAPI\2026.3\oneapi-vars.bat >nul 2>&1 && ..."`.
+- **16 GB Windows RAM + `PinnedBuf` safety**: never make `PinnedBuf<T>` `static` (must be an `Impl` member destroyed before `SYCLContext` teardown); keep pinned host memory bounded (`<=2.5 GiB` default).
+- **No fabricated metrics**: clearly separate verified measurements from targets.
+
+### Documentation Index
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — module map, full SYCL/ESIMD/XMX kernel catalog, Qwen4 dataflow diagram, CLI flags & env vars
+- [`docs/MEMORY_MAP.md`](docs/MEMORY_MAP.md) — Arc B580 11,875 MiB VRAM layout, 16 GiB RAM budget, BMG-Q4 slot layout, `.bmgq4` binary specs
+- [`docs/ROADMAP_V09_V12.md`](docs/ROADMAP_V09_V12.md) — 6-phase master plan (`v0.9.0 → v1.2.0`), roofline math, 31 verified `blk.40` MTP tensors
+- [`docs/index.html`](docs/index.html) — static zero-CDN portal auto-published at `https://foccidant.pages.dev/sites/Battlemage/`
+- [`SERVER_USAGE.md`](SERVER_USAGE.md) — Fortress Occidant HQ git/loop/pages guide
+- [`BENCHMARKS.md`](BENCHMARKS.md) & [`FRONTIER_COMPARISON.md`](FRONTIER_COMPARISON.md) — dense benchmarks & 10-engine matrix
+
+---
+
+---
+
 ## What This Is
 
 Battlemage is a from-scratch LLM inference engine targeting **only** Intel Battlemage (Xe HPG) GPUs via oneAPI Level Zero / SYCL. It is **not** a fork of llama.cpp. It studies reference engines for ideas, then builds its own clean implementation. NVIDIA CUDA, Apple MLX, and generic CPU fallback are explicitly **not** the primary path — Battlemage/Xe HPG XMX is the target.
@@ -244,11 +325,11 @@ See `F:\ProgrammingToolsLocal\README.MD` for the full reference and `F:\Programm
 
 ## Git State
 
-- Remote: `origin` → `https://github.com/AdaLEX-dev/Battlemage`
-- Branch: `main`
-- Last commit: `414d013` "feat: CPU-side text generation pipeline" (pushed)
-- Previous commits: `7a7388a` (M2), `3a8238a` (M1), `16c083a` (initial sketch)
-- References stored as gitlinks (submodules) — `git submodule init/update` needed on fresh clone
+- **Active remote (sole source of truth)**: `hq` → `https://foccidant.pages.dev/git/Battlemage.git` (web UI `https://foccidant.pages.dev/handoff/Battlemage`; guide: [`SERVER_USAGE.md`](SERVER_USAGE.md))
+- **Retired remote (DO NOT USE)**: `origin` (GitHub — forbidden by user)
+- **Active branch**: `experimental`
+- **Last committed code baseline**: `bf7e149` (`v0.8.0` + `SERVER_USAGE.md`), with `v0.9.0` C++ WIP left uncommitted locally during pause — see **Next Agent Quick-Start** at the top of this file.
+- References stored as gitlinks (submodules) — `git submodule init/update` needed on fresh clone.
 
 ---
 

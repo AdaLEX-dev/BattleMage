@@ -1,0 +1,170 @@
+# Battlemage Architecture Reference
+
+> **Status:** `v0.8.0` is verified and committed on `experimental` (`bf7e149`). `v0.9.0` changes (zero-waste CPU layer load, `.bmgq4` disk caches, VRAM scratch ring, and pinned host spillover pool) are **in-progress uncommitted WIP** in the local working tree — see [`HANDOFF.MD`](../HANDOFF.MD) for exact continuation steps.
+
+Battlemage is a from-scratch C++20 LLM inference engine targeting **Intel Arc Battlemage (`bmg-g21`, Xe2-HPG)** discrete GPUs via oneAPI Level Zero / SYCL and ESIMD XMX kernels.
+
+---
+
+## 1. Repository & Module Map
+
+| Module | Path | Responsibility |
+|---|---|---|
+| Core | [`battlemage-core/`](../battlemage-core/) | Device detection (`device_sycl.cpp`, `device.cpp`), device USM `Buffer` & paged `KVCache` (`memory.cpp`), `Tensor`, `Scheduler`, GGUF byte-level BPE tokenizer & sampling (`tokenizer.cpp`), `SYCLContext` & scratch allocator (`sycl_context.h`). |
+| GGUF | [`battlemage-gguf/`](../battlemage-gguf/) | Official GGUF v3 reader (`gguf_reader.cpp`), multi-shard auto-discovery (`split.no`/`split.count`, `-0000N-of-0000M`), zero-copy mmap (`MappedShard`), raw byte range reads, metadata arrays. |
+| Quant | [`battlemage-quant/`](../battlemage-quant/) | GGUF dequantizers (`Q4_0`, `Q4_1`, `Q8_0`, `Q8_1`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `F16`, `BF16`, `F32`), Battlemage SOA formats (`BMG-Q4`, `BMG-Q3`, `FP8 E4M3FN`), single-pass `transcode_gguf_to_bmg_q4()`, AVX2 `Q8_K` fused `gemv_gguf_quant()` / `dot_gguf_q8k_row()`. |
+| CPU | [`battlemage-cpu/`](../battlemage-cpu/) | `Model` loader (`cpu_kernels.cpp`), `Qwen4Config` parser, complete `Qwen4CpuEngine` reference (`qwen4_cpu.cpp`: 4-stream HC, GDN, QSA indexer + top-k, PLE n-gram + dilated conv, MoE top-8 + shared expert, IMROPE). |
+| Kernels | [`battlemage-kernels/`](../battlemage-kernels/) | All SYCL/ESIMD/XMX GPU kernels (`src/kernels_sycl.cpp`), CPU reference fallbacks (`src/kernels.cpp`), public declarations ([`include/kernels.h`](../battlemage-kernels/include/kernels.h)). |
+| Runtime | [`battlemage-runtime/`](../battlemage-runtime/) | Dense Llama/Qwen/Gemma GPU runtime + prefix CoW cache + `SYCL command_graph` (`runtime.cpp`), `ContinuousBatchScheduler` (`batch_scheduler.cpp`), Qwen4 Arc B580 backend (`src/qwen4_gpu.h`, `src/qwen4_gpu.cpp`). |
+| CLI & Bench | [`tools/`](../tools/) | `battlemage.exe` interactive CLI & ChatML streaming ([`main.cpp`](../tools/main.cpp)), `battlemage-bench.exe` benchmark harness (`bench.cpp`). |
+| Tests | [`tests/`](../tests/) | Unit & parity suites: device, memory, tokenizer, sampling, quant, `quant_sycl`, `sycl_kernels`, `gpu_inference`, `paged_kv`, `qwen4` (CPU: 8 tests; SYCL AOT: 10 tests with v0.9.0 WIP). |
+| Docs | [`docs/`](../docs/) | Architecture, memory map, `v0.9–v1.2` master roadmap, and static HQ Pages portal ([`index.html`](index.html)). |
+
+---
+
+## 2. SYCL / ESIMD / XMX Kernel Catalog
+
+All public kernel entry points live in [`battlemage-kernels/include/kernels.h`](../battlemage-kernels/include/kernels.h).
+
+### 2.1 Xe2-HPG XMX GEMM & Linear
+| Kernel | Description |
+|---|---|
+| `kernel_matmul_xmx_f16_f32` | FP16 → FP32 `joint_matrix` GEMM (`8×16×16` DPAS tiles; ESIMD `load_2d`/`prefetch_2d` fast path up to 84.25 TFLOPS standalone). |
+| `kernel_linear_xmx_f16_f32` | `Y = XW^T + b` with SIMD16 GEMV for `M=1` and tiled XMX / ESIMD 2D-block-load GEMM for `M>1`. |
+| `kernel_matmul_xmx_i8_i32` | Hardware Xe2 INT8 DPAS GEMM (`8×16×32` tiles, up to 74.85 TOPS standalone). |
+
+### 2.2 Quantized Linear & W4A8 (`s4 × s8` XMX)
+| Kernel | Description |
+|---|---|
+| `kernel_linear_q4_f16_f32` | `BMG-Q4` (group-32 SOA INT4) linear: fused SIMD16 GEMV (`M=1`, 658 GB/s effective) and W4A8 / W4A16 XMX (`M>1`). |
+| `kernel_quantize_rows_q8_tile_f16` | Dynamic per-32-group INT8 activation quantization into VNNI tile layout `[ceil(M/8)][K/32][64 int32]` + FP32 scales. |
+| `kernel_linear_q4_w4a8_f16_f32` | Direct ESIMD `load_2d` `s4 × s8` DPAS GEMM (`XOR 0x88888888` excess-8 → signed `s4`), up to 71.5 TOPS standalone. |
+| `kernel_linear_q4_w4a8_gate_up_swiglu_f16` | Concatenated `[gate; up]` W4A8 GEMM with fused SwiGLU epilogue directly to FP16. |
+| `kernel_linear_q4_gate_up_swiglu_f16` | Fused `BMG-Q4` Gate+Up+SwiGLU → FP16 (4-in-1 decode kernel for `M=1`, paired-tile XMX for `M>1`). |
+| `kernel_linear_q3_f16_f32` | `BMG-Q3` (group-32 SOA INT3, 12B/group + FP16 scale) decode GEMV & dequant-to-XMX prefill. |
+| `kernel_linear_fp8_f16_f32` | OCP FP8 E4M3FN + per-row FP32 scale linear. |
+| `kernel_dequant_{q4,q3,fp8}_to_f16` | Standalone SOA dequantizers to IEEE FP16. |
+
+### 2.3 Paged Attention & KV-Q8
+| Kernel | Description |
+|---|---|
+| `kernel_rope_qkv_and_kv_write_f16` | Fused strided RoPE (NORM or NeoX + `rope_freqs`) + direct FP16 paged KV pool write. |
+| `kernel_paged_attention_f32` / `kernel_paged_attention_f16_out` | Unified causal GQA PagedAttention (FlashDecode split-K for low `M`, Xe2 FlashAttention-2 XMX for prefill `D∈{64,128}`). |
+| `kernel_rope_qkv_and_kv_write_q8` | Fused RoPE + symmetric per-64-dim INT8 KV quantization + FP16 group scale write. |
+| `kernel_paged_attention_q8_f16_out` | Direct INT8-reading paged attention (FlashDecode split-K + scalar subgroup prefill). |
+| `kernel_rope_batched_f32`, `kernel_kv_cache_write_f16` | Standalone batched RoPE and KV cache write helpers. |
+
+### 2.4 Qwen4-35B-A3B (`qwen4exp`) Kernels
+| Kernel | Description |
+|---|---|
+| `kernel_hc_broadcast_f32` | Broadcasts token embedding `[embd]` into 4 Hyper-Connection streams `[hc × embd]` on device. |
+| `kernel_hc_xn_f32_f16` | Per-stream RMSNorm producing both FP32 (for final mix) and FP16 (for low-rank down projection). |
+| `kernel_hc_down_post_f32` | Divides by `hc`, applies SiLU → FP16 for `lo`, computes `2 * sigmoid(...)` for `inject[hc]`. |
+| `kernel_hc_mix_final_f32` / `_f16` | Final weighted mix across `hc` streams (optional FP32 output pointer + FP16 output). |
+| `kernel_hc_combine_f32` | In-place residual combine `res_hc[s,i] += block_out[i] * inject[s]`. |
+| `kernel_gdn_prep_f32` | Causal depthwise `conv1d` + SiLU + `conv_hist` shift (`reset_hist` at `pos==0`) + beta/gate + L2 Q/K norms. |
+| `kernel_gdn_state_update_f32` | Single-pass in-place recurrent delta-rule update on FP32 state `[n_v, S, S]` (`reset_state` at `pos==0`). |
+| `kernel_gdn_norm_gate_f16` | Per-head RMSNorm + `sigmoid(z)` gate → FP16 activation for `ssm_out`. |
+| `kernel_qsa_attention_step_f32` | Device-resident QSA KV append + masked causal GQA attention + `sigmoid(gate_q)` → optional FP16 output. |
+| `kernel_moe_bmg_q4_f16` | Descriptor-driven `BMG-Q4` routed expert FFN executor over `raw_arena` byte offsets (shared by VRAM resident slots & scratch ring). |
+| `kernel_moe_shexp_swiglu_f16` | Shared expert SwiGLU activation → FP16. |
+| `kernel_moe_combine_share_f32` / `kernel_moe_combine_f32` | Combines routed MoE output with sigmoid-gated shared expert (null-safe for CPU-only misses). |
+| `kernel_add_inplace_f32` | In-place vector add (`moe_out_dev += moe_cpu_dev` for hybrid GPU+CPU miss overlap). |
+
+### 2.5 Core Utility & Embedding Kernels
+`kernel_f32_to_f16`, `kernel_f16_to_f32`, `kernel_rms_norm_f32`, `kernel_rms_norm_to_f16`, `kernel_add_rms_norm_to_f16`, `kernel_swiglu_f32`, `kernel_swiglu_split_to_f16`, `kernel_split_qkv_f32`, `kernel_add_f32`, `kernel_embedding_{f32,f16,q4,q3,fp8}_to_f32`, `kernel_gather_rows_f32`, `kernel_argmax_f32`.
+
+---
+
+## 3. Qwen4-35B-A3B Device-Resident Dataflow
+
+The 4-stream Hyper-Connection residual (`res_hc`) stays resident in GPU VRAM across all 40 decoder layers (30 Gated DeltaNet + 10 Qwen Sparse Attention + Per-Layer Embeddings). Host transfers use RAII `PinnedBuf<T>` (`sycl::malloc_host`) staging owned by `Qwen4GpuBackend::Impl`.
+
+```mermaid
+flowchart TD
+    EMB["Token Embed (CPU mmap gather) -> begin_token_res_hc"] --> LOOP["40 Layers (res_hc stays on GPU)"]
+    LOOP --> PLE{"PLE Layer?"}
+    PLE -- Yes --> PSTEP["PLE: 16-row parallel mmap + 1 GPU batch (ple_key/val)"]
+    PLE -- No --> ATTN
+    PSTEP --> ATTN{"Recurrent?"}
+    ATTN -- "GDN (30 layers)" --> GDN["gdn_hc_dev_step (0 host syncs)<br/>HC mix -> QKVZ/BA -> conv1d -> state update -> ssm_out -> HC combine"]
+    ATTN -- "QSA (10 layers)" --> QSAP["qsa_hc_proj_dev_step (1 sync)<br/>HC mix -> idx_k/idx_q/Q/K/V"]
+    QSAP --> QSAIDX["CPU Indexer / RMSNorm / mRoPE / top-k mask"]
+    QSAIDX --> QSAO["qsa_attn_out_combine_dev_step (0 syncs)<br/>KV append -> gated attn -> attn_out -> HC combine"]
+    GDN --> MOE
+    QSAO --> MOE["moe_hc_dev_step<br/>HC mix -> router (1 sync, overlaps shared expert)"]
+    MOE --> ROUTE["Host Top-8 Routing + LocalMaxxer Bias"]
+    ROUTE --> T1["Tier 1: VRAM Arena (5,280 slots)<br/>0 extra sync"]
+    ROUTE --> T2["Tier 2 (v0.9.0 WIP): Pinned Spillover -> async DMA scratch ring"]
+    ROUTE --> T3["Tier 3 (v0.9.0 WIP): .bmgq4 Disk -> Spillover -> async DMA"]
+    ROUTE --> T4["Tier 4: CPU AVX2 Q8_K Microbatch + bg transcode"]
+    T1 --> COMB["kernel_moe_bmg_q4_f16 -> combine_share -> HC combine"]
+    T2 --> COMB
+    T3 --> COMB
+    T4 --> COMB
+    COMB --> LOOP
+    LOOP --> LM["output_hc_lm_dev_step (1 sync)<br/>HC mix -> LM Head (248K vocab) -> logits"]
+```
+
+```
+Token 0..N per step (v0.8.0 verified warm all-resident):
+  hc        = 0.00 ms  (fused inside dev-steps)
+  attn      = 3.66 - 4.19 ms  (30 GDN: 2.09 - 2.52 ms | 10 QSA: 1.57 - 1.68 ms)
+  ffn (MoE) = 4.77 - 5.89 ms  (40 layers × 8 experts + shared expert)
+  ple       = 0.17 - 0.83 ms  (16-row parallel mmap + 1 gpu_batch/token)
+  lm head   = 0.87 - 0.91 ms
+  total     = 10.52 - 11.69 ms/tok  (85.5 - 95.0 tok/s warm peak!)
+```
+
+### Expert Resolution Hierarchy (`v0.9.0` WIP in `qwen4_gpu.cpp`)
+1. **Tier 1 — VRAM Resident Arena (`raw_arena`)**: 5,280 `BMG-Q4` slots (`132/layer × 40 layers`). Zero copy, zero extra sync.
+2. **Tier 2 — Pinned Host `BMG-Q4` Spillover Pool → VRAM Scratch Ring**: Adaptive LRU pool (`sycl::malloc_host`, capped for 16 GB RAM). Streams over PCIe 4.0 asynchronously into 8 scratch slots inside `raw_arena` with zero extra sync.
+3. **Tier 3 — Indexed Append-Only Disk Cache (`qwen4-experts.bmgq4`)**: Loaded into an LRU pinned spillover slot via Win32 64-bit random-access I/O, then async-DMA'd to a VRAM scratch slot.
+4. **Tier 4 — CPU AVX2 `Q8_K` Microbatch**: Only brand-new cold experts fall back to CPU, overlapped with GPU hits and shared expert, and queued for background transcoding to `.bmgq4` + VRAM/spillover promotion.
+
+---
+
+## 4. Dense Model Pipeline (Llama / Qwen / Gemma)
+
+Used for standard dense GGUF models (`!model->is_qwen4()`):
+- Streaming layer-by-layer GGUF load (`< 500 MB` host RAM, bit-exact `Q4_0 → BMG-Q4` transcoder).
+- GPU-resident contiguous paged KV pool (`KV-FP16` or `--kv-q8` symmetric INT8 + FP16 per-64 group scale, `0.52×` VRAM).
+- Copy-on-write prefix KV cache reuse via `KVCache::retain_page()` / `free_page()`.
+- Multi-token prefill via fused `W4A8 s4×s8` ESIMD DPAS / `W4A16` XMX + FlashAttention-2 XMX (`D∈{64,128}`).
+- Decode via `PAIRS_PER_WG=8` `BMG-Q4`/`BMG-Q3` GEMVs, FlashDecode split-K, and `SYCL command_graph` replay.
+- `ContinuousBatchScheduler` supports mixed prefill+decode steps with KV-page admission control and zero leaks.
+
+---
+
+## 5. CLI Flags & Environment Variables
+
+### `battlemage.exe` CLI Flags ([`tools/main.cpp`](../tools/main.cpp))
+| Flag | Default | Description |
+|---|---|---|
+| `--model <path>` | `models/example.gguf` | Path to GGUF (for sharded models, shard 1 or 2 auto-discovers the rest). |
+| `--tokenizer <path>` | auto from GGUF | Optional external tokenizer path. |
+| `--prompt <text>` | `"Hello, Battlemage!"` | Raw completion prompt. |
+| `--chat <msg>` | off | Format with model chat template (ChatML+thinking on Qwen4, Instruct on Llama-3) and stream. |
+| `--system <text>` | `"You are a helpful assistant."` | System prompt for `--chat`. |
+| `--tokens <n>` | `64` | Maximum new tokens to generate. |
+| `--temp <f>` | `0.0` | Sampling temperature (`0.0` = greedy). |
+| `--top-p <f>` | `0.9` | Nucleus sampling threshold. |
+| `--ctx <n>` | `4096` | Context length for dense paged KV pool. |
+| `--quant <mode>` | `q4` | Dense weight mode: `fp16 \| fp8 \| q4 \| q3`. |
+| `--kv-q8` | off | Enable quantized `KV-Q8` paged KV cache (dense path). |
+| `--cpu` | off | Force CPU reference backend. |
+| `--info` | off | Print detected compute device info and exit. |
+| `--show-tokens` | off | Print tokenized prompt IDs and exit. |
+
+### `BATTLEMAGE_*` Environment Variables (Qwen4 Backend)
+| Variable | Default | Description |
+|---|---|---|
+| `BATTLEMAGE_EXPERT_CACHE_MB` | `8960` | VRAM budget in MiB for `BMG-Q4` expert arena (+ scratch ring in v0.9.0 WIP). |
+| `BATTLEMAGE_PINNED_EXPERT_MB` | adaptive `<=2560` | *(v0.9.0 WIP)* Pinned host `BMG-Q4` spillover pool budget in MiB (`0` disables). |
+| `BATTLEMAGE_RAM_CACHE_MB` | adaptive (capped `1536` w/ spill) | Raw GGUF CPU-fallback slice cache budget in MiB. |
+| `BATTLEMAGE_BMG_CACHE` | `1` (enabled) | *(v0.9.0 WIP)* Set `0` to disable `qwen4-resident.bmgq4` and `qwen4-experts.bmgq4` disk caches. |
+| `BATTLEMAGE_EXPERT_USAGE` | `<model_dir>/expert-usage.bin` | Usage persistence file path (`0` disables loading/saving). |
+| `BATTLEMAGE_MOE_CBIAS` | `0.2` | LocalMaxxer resident-expert routing bias multiplier (`0` disables). |
+| `BATTLEMAGE_MOE_CPROT` | `5` | Number of top raw-probability experts protected from residency bias. |
+| `BATTLEMAGE_QWEN4_TIMING` | `0` | Set `1` for per-token timing breakdown (`hc`, `attn[gdn,qsa]`, `ffn`, `ple`, `lm`, `gpu_batch`). |
+| `BATTLEMAGE_VERBOSE_LOAD` | `0` | *(v0.9.0 WIP)* Set `1` to print all 475 individual `[GPU resident]` tensor lines on load. |
