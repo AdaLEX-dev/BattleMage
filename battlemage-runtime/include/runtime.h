@@ -5,6 +5,7 @@
 #include <battlemage/scheduler.h>
 #include <battlemage/tokenizer.h>
 #include "cpu_kernels.h"
+#include "qwen4_cpu.h"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -142,6 +143,7 @@ private:
     std::unique_ptr<Device> device_;
     std::unique_ptr<Model> model_;
     std::unique_ptr<Tokenizer> tokenizer_;
+    std::unique_ptr<Qwen4CpuEngine> qwen4_engine_;
     std::unique_ptr<GPUModelWeights> gpu_weights_;
     std::unique_ptr<GPUWorkspace> gpu_workspace_;
     std::unique_ptr<KVCache> kv_cache_;

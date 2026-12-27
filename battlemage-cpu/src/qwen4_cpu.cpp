@@ -1,0 +1,949 @@
+#include "qwen4_cpu.h"
+
+#include "quant.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <numeric>
+
+namespace battlemage {
+
+namespace {
+
+float sigmoidf_fast(float x) {
+    if (x >= 0.0f) {
+        return 1.0f / (1.0f + std::exp(-x));
+    }
+    const float e = std::exp(x);
+    return e / (1.0f + e);
+}
+
+float silu_f(float x) { return x * sigmoidf_fast(x); }
+
+float softplus_f(float x) {
+    if (x > 20.0f) return x;
+    if (x < -20.0f) return std::exp(x);
+    return std::log1p(std::exp(x));
+}
+
+void linear_f32(const float* x, const float* w, float* y,
+                std::size_t in_dim, std::size_t out_dim) {
+    for (std::size_t o = 0; o < out_dim; ++o) {
+        const float* row = w + o * in_dim;
+        double acc = 0.0;
+        for (std::size_t i = 0; i < in_dim; ++i) acc += static_cast<double>(x[i]) * row[i];
+        y[o] = static_cast<float>(acc);
+    }
+}
+
+void rms_norm(const float* x, const float* w, float* y, std::size_t n, float eps) {
+    double ss = 0.0;
+    for (std::size_t i = 0; i < n; ++i) ss += static_cast<double>(x[i]) * x[i];
+    const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(n)) + eps);
+    if (w) {
+        for (std::size_t i = 0; i < n; ++i) y[i] = x[i] * inv * w[i];
+    } else {
+        for (std::size_t i = 0; i < n; ++i) y[i] = x[i] * inv;
+    }
+}
+
+// ggml build_gdn_l2_norm: rms_norm(x, eps/n) * 1/sqrt(n) == x / sqrt(sum(x^2) + eps)
+void l2_norm_gdn(const float* x, float* y, std::size_t n, float eps) {
+    double ss = 0.0;
+    for (std::size_t i = 0; i < n; ++i) ss += static_cast<double>(x[i]) * x[i];
+    const float inv = 1.0f / std::sqrt(static_cast<float>(ss) + eps);
+    for (std::size_t i = 0; i < n; ++i) y[i] = x[i] * inv;
+}
+
+bool load_f32(const Model* model, const std::string& name, std::vector<float>& out) {
+    Tensor t;
+    if (!model->load_tensor_f32(name, t)) return false;
+    if (t.dtype() != Tensor::DType::F32) return false;
+    const std::size_t n = static_cast<std::size_t>(t.numel());
+    out.resize(n);
+    std::memcpy(out.data(), t.data(), n * sizeof(float));
+    return true;
+}
+
+} // namespace
+
+struct Qwen4CpuEngine::LayerWeights {
+    std::vector<float> hc_attn_norm, hc_attn_up, hc_attn_down_inject;
+    std::vector<float> hc_ffn_norm, hc_ffn_up, hc_ffn_down_inject;
+
+    bool is_recurrent = false;
+    std::vector<float> wqkv_gate;
+    std::vector<float> ssm_conv1d, ssm_dt, ssm_a, ssm_ba, ssm_norm, ssm_out;
+
+    std::vector<float> wq, wk, wv, wo;
+    std::vector<float> attn_q_norm, attn_k_norm;
+    std::vector<float> idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm;
+
+    bool is_ple = false;
+    std::vector<float> ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv1d;
+
+    std::vector<float> ffn_gate_inp, ffn_gate_inp_shexp;
+    std::vector<float> ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
+};
+
+Qwen4CpuEngine::Qwen4CpuEngine() = default;
+Qwen4CpuEngine::~Qwen4CpuEngine() = default;
+
+bool Qwen4CpuEngine::init(const Model* model) {
+    if (!model || !model->is_qwen4()) {
+        std::cerr << "Qwen4CpuEngine: model is not qwen4exp\n";
+        return false;
+    }
+    model_ = model;
+    cfg_ = model->qwen4_config();
+    layers_.clear();
+    layers_.resize(static_cast<std::size_t>(cfg_.n_layers));
+    seqs_.clear();
+    return true;
+}
+
+Qwen4CpuEngine::SeqState& Qwen4CpuEngine::ensure_seq(int seq_id) {
+    auto it = seqs_.find(seq_id);
+    if (it != seqs_.end()) return it->second;
+    SeqState st;
+    const auto nl = static_cast<std::size_t>(cfg_.n_layers);
+    st.ssm_state.resize(nl);
+    st.conv_hist.resize(nl);
+    st.k_cache.resize(nl);
+    st.v_cache.resize(nl);
+    st.idx_raw.resize(nl);
+    st.idx_pooled.resize(nl);
+    st.ple_hist.resize(nl);
+    for (std::size_t il = 0; il < nl; ++il) {
+        if (il < cfg_.is_recurrent.size() && cfg_.is_recurrent[il]) {
+            const std::size_t n_v = static_cast<std::size_t>(cfg_.ssm_dt_rank);
+            const std::size_t hv = static_cast<std::size_t>(cfg_.ssm_state_size);
+            st.ssm_state[il].assign(n_v * hv * hv, 0.0f);
+            const std::size_t n_k = static_cast<std::size_t>(cfg_.ssm_group_count);
+            const std::size_t conv_channels = 2 * n_k * hv + n_v * hv;
+            st.conv_hist[il].assign(static_cast<std::size_t>(std::max<std::int64_t>(cfg_.ssm_conv_kernel - 1, 0)) * conv_channels, 0.0f);
+        }
+    }
+    auto res = seqs_.emplace(seq_id, std::move(st));
+    return res.first->second;
+}
+
+void Qwen4CpuEngine::reset_sequence(int seq_id) {
+    seqs_.erase(seq_id);
+}
+
+bool Qwen4CpuEngine::load_layer(int il, LayerWeights& lw, bool verbose) const {
+    const std::string p = "blk." + std::to_string(il) + ".";
+    auto need = [&](const std::string& name, std::vector<float>& out) -> bool {
+        if (!load_f32(model_, p + name, out)) {
+            std::cerr << "Qwen4CpuEngine: missing/failed tensor " << p + name << "\n";
+            return false;
+        }
+        return true;
+    };
+
+    if (!need("hc_attn_norm.weight", lw.hc_attn_norm)) return false;
+    if (!need("hc_attn_up.weight", lw.hc_attn_up)) return false;
+    if (!need("hc_attn_down_inject.weight", lw.hc_attn_down_inject)) return false;
+    if (!need("hc_ffn_norm.weight", lw.hc_ffn_norm)) return false;
+    if (!need("hc_ffn_up.weight", lw.hc_ffn_up)) return false;
+    if (!need("hc_ffn_down_inject.weight", lw.hc_ffn_down_inject)) return false;
+
+    lw.is_recurrent = (il < static_cast<int>(cfg_.is_recurrent.size())) && cfg_.is_recurrent[static_cast<std::size_t>(il)] != 0;
+
+    if (lw.is_recurrent) {
+        if (!need("attn_qkv_gate.weight", lw.wqkv_gate)) return false;
+        if (!need("ssm_conv1d.weight", lw.ssm_conv1d)) return false;
+        if (!need("ssm_dt.bias", lw.ssm_dt)) return false;
+        if (!need("ssm_a", lw.ssm_a)) return false;
+        if (!need("ssm_beta_alpha.weight", lw.ssm_ba)) return false;
+        if (!need("ssm_norm.weight", lw.ssm_norm)) return false;
+        if (!need("ssm_out.weight", lw.ssm_out)) return false;
+    } else {
+        if (!need("attn_q.weight", lw.wq)) return false;
+        if (!need("attn_k.weight", lw.wk)) return false;
+        if (!need("attn_v.weight", lw.wv)) return false;
+        if (!need("attn_output.weight", lw.wo)) return false;
+        if (!need("attn_q_norm.weight", lw.attn_q_norm)) return false;
+        if (!need("attn_k_norm.weight", lw.attn_k_norm)) return false;
+        if (cfg_.indexer_n_head > 0) {
+            if (!need("indexer.q_proj.weight", lw.idx_q_proj)) return false;
+            if (!need("indexer.k_proj.weight", lw.idx_k_proj)) return false;
+            if (!need("indexer.q_norm.weight", lw.idx_q_norm)) return false;
+            if (!need("indexer.k_norm.weight", lw.idx_k_norm)) return false;
+        }
+    }
+
+    lw.is_ple = false;
+    for (std::int64_t pl : cfg_.ple_layers) {
+        if (pl == il) lw.is_ple = true;
+    }
+    if (lw.is_ple) {
+        if (!need("ple_key.weight", lw.ple_key)) return false;
+        if (!need("ple_value.weight", lw.ple_value)) return false;
+        if (!need("ple_norm_key.weight", lw.ple_norm_key)) return false;
+        if (!need("ple_norm_query.weight", lw.ple_norm_query)) return false;
+        if (!need("ple_norm_conv.weight", lw.ple_norm_conv)) return false;
+        if (!need("ple_conv1d.weight", lw.ple_conv1d)) return false;
+    }
+
+    if (!need("ffn_gate_inp.weight", lw.ffn_gate_inp)) return false;
+    if (!need("ffn_gate_inp_shexp.weight", lw.ffn_gate_inp_shexp)) return false;
+    if (!need("ffn_gate_shexp.weight", lw.ffn_gate_shexp)) return false;
+    if (!need("ffn_up_shexp.weight", lw.ffn_up_shexp)) return false;
+    if (!need("ffn_down_shexp.weight", lw.ffn_down_shexp)) return false;
+
+    if (verbose) {
+        std::cout << "  loaded layer " << il << (lw.is_recurrent ? " [GDN]" : " [QSA]")
+                  << (lw.is_ple ? " [PLE]" : "") << "\n";
+    }
+    return true;
+}
+
+static void compute_expert_ffn(const Model* model, int il, int expert,
+                               const float* x, float weight,
+                               std::vector<float>& acc_out,
+                               int embd, int n_ff) {
+    const std::string p = "blk." + std::to_string(il) + ".";
+    std::vector<float> wg, wu, wd;
+    // ffn_gate_exps / ffn_up_exps: row-major [n_expert, n_ff, embd]
+    if (!model->load_tensor_f32_rows(p + "ffn_gate_exps.weight",
+                                     static_cast<std::uint64_t>(expert) * static_cast<std::uint64_t>(n_ff),
+                                     static_cast<std::uint64_t>(n_ff), wg)) {
+        return;
+    }
+    if (!model->load_tensor_f32_rows(p + "ffn_up_exps.weight",
+                                     static_cast<std::uint64_t>(expert) * static_cast<std::uint64_t>(n_ff),
+                                     static_cast<std::uint64_t>(n_ff), wu)) {
+        return;
+    }
+    // ffn_down_exps: row-major [n_expert, embd, n_ff]
+    if (!model->load_tensor_f32_rows(p + "ffn_down_exps.weight",
+                                     static_cast<std::uint64_t>(expert) * static_cast<std::uint64_t>(embd),
+                                     static_cast<std::uint64_t>(embd), wd)) {
+        return;
+    }
+
+    std::vector<float> gate(static_cast<std::size_t>(n_ff));
+    std::vector<float> up(static_cast<std::size_t>(n_ff));
+    std::vector<float> act(static_cast<std::size_t>(n_ff));
+    std::vector<float> down(static_cast<std::size_t>(embd), 0.0f);
+    linear_f32(x, wg.data(), gate.data(), static_cast<std::size_t>(embd), static_cast<std::size_t>(n_ff));
+    linear_f32(x, wu.data(), up.data(), static_cast<std::size_t>(embd), static_cast<std::size_t>(n_ff));
+    for (int i = 0; i < n_ff; ++i) act[static_cast<std::size_t>(i)] = silu_f(gate[static_cast<std::size_t>(i)]) * up[static_cast<std::size_t>(i)];
+    linear_f32(act.data(), wd.data(), down.data(), static_cast<std::size_t>(n_ff), static_cast<std::size_t>(embd));
+    for (int i = 0; i < embd; ++i) acc_out[static_cast<std::size_t>(i)] += weight * down[static_cast<std::size_t>(i)];
+}
+
+void Qwen4CpuEngine::hc_mix(const std::vector<float>& res_hc,
+                            const std::vector<float>& w_norm,
+                            const std::vector<float>& w_down,
+                            const std::vector<float>& w_up,
+                            std::vector<float>& mixed,
+                            std::vector<float>& inject,
+                            bool has_inject,
+                            int hc, int embd, float eps) const {
+    const std::size_t hc_dim = static_cast<std::size_t>(hc) * embd;
+    const std::size_t hc_lr = static_cast<std::size_t>(cfg_.hc_low_rank);
+    std::vector<float> xn(hc_dim);
+    for (int s = 0; s < hc; ++s) {
+        const float* xs = res_hc.data() + static_cast<std::size_t>(s) * embd;
+        float* ys = xn.data() + static_cast<std::size_t>(s) * embd;
+        const float* ws = w_norm.data() + static_cast<std::size_t>(s) * embd;
+        double ss = 0.0;
+        for (int i = 0; i < embd; ++i) ss += static_cast<double>(xs[i]) * xs[i];
+        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(embd)) + eps);
+        for (int i = 0; i < embd; ++i) ys[i] = xs[i] * inv * ws[i];
+    }
+
+    const std::size_t n_lo = hc_lr;
+    const std::size_t n_total = hc_lr + (has_inject ? static_cast<std::size_t>(hc) : 0);
+    std::vector<float> lo_inject(n_total, 0.0f);
+    for (std::size_t r = 0; r < n_total; ++r) {
+        const float* row = w_down.data() + r * hc_dim;
+        double acc = 0.0;
+        for (std::size_t i = 0; i < hc_dim; ++i) acc += static_cast<double>(xn[i]) * row[i];
+        lo_inject[r] = static_cast<float>(acc) / static_cast<float>(hc);
+    }
+    inject.assign(static_cast<std::size_t>(hc), 0.0f);
+    if (has_inject) {
+        for (int s = 0; s < hc; ++s) {
+            inject[static_cast<std::size_t>(s)] = 2.0f * sigmoidf_fast(lo_inject[hc_lr + static_cast<std::size_t>(s)]);
+        }
+    }
+
+    std::vector<float> lo(n_lo);
+    for (std::size_t i = 0; i < n_lo; ++i) lo[i] = silu_f(lo_inject[i]);
+
+    // w_up is [hc_dim, hc_lr] row-major
+    std::vector<float> gate(hc_dim, 0.0f);
+    for (std::size_t r = 0; r < hc_dim; ++r) {
+        const float* row = w_up.data() + r * hc_lr;
+        double acc = 0.0;
+        for (std::size_t i = 0; i < hc_lr; ++i) acc += static_cast<double>(lo[i]) * row[i];
+        gate[r] = static_cast<float>(acc);
+    }
+
+    mixed.assign(static_cast<std::size_t>(embd), 0.0f);
+    for (int s = 0; s < hc; ++s) {
+        const float* xs = xn.data() + static_cast<std::size_t>(s) * embd;
+        const float* gs = gate.data() + static_cast<std::size_t>(s) * embd;
+        for (int i = 0; i < embd; ++i) {
+            mixed[static_cast<std::size_t>(i)] += xs[i] * sigmoidf_fast(gs[i]);
+        }
+    }
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    for (int i = 0; i < embd; ++i) mixed[static_cast<std::size_t>(i)] *= inv_hc;
+}
+
+void Qwen4CpuEngine::hc_combine(std::vector<float>& res_hc,
+                                const std::vector<float>& block_out,
+                                const std::vector<float>& inject,
+                                int hc, int embd) const {
+    for (int s = 0; s < hc; ++s) {
+        const float w = inject.empty() ? 1.0f : inject[static_cast<std::size_t>(s)];
+        float* rs = res_hc.data() + static_cast<std::size_t>(s) * embd;
+        for (int i = 0; i < embd; ++i) rs[i] += block_out[static_cast<std::size_t>(i)] * w;
+    }
+}
+
+void Qwen4CpuEngine::apply_imrope_head(float* x, int head_dim, int rope_dim,
+                                       float freq_base, double pos) {
+    (void)head_dim;
+    const int half = rope_dim / 2;
+    const double inv_base = 1.0 / static_cast<double>(freq_base);
+    for (int i = 0; i < half; ++i) {
+        const double freq = std::pow(inv_base, (2.0 * static_cast<double>(i)) / static_cast<double>(rope_dim));
+        const double theta = pos * freq;
+        const float c = static_cast<float>(std::cos(theta));
+        const float s = static_cast<float>(std::sin(theta));
+        const float x0 = x[i];
+        const float x1 = x[i + half];
+        x[i] = x0 * c - x1 * s;
+        x[i + half] = x0 * s + x1 * c;
+    }
+}
+
+bool Qwen4CpuEngine::forward(const std::vector<std::int32_t>& tokens,
+                             std::vector<float>& last_logits,
+                             int seq_id,
+                             std::vector<float>* all_logits,
+                             bool verbose) {
+    if (!model_ || tokens.empty()) return false;
+    if (all_logits) all_logits->clear();
+    for (const auto tok : tokens) {
+        std::vector<float> logits;
+        if (!forward_token(seq_id, tok, logits, verbose)) return false;
+        if (all_logits) {
+            all_logits->insert(all_logits->end(), logits.begin(), logits.end());
+        }
+        last_logits = std::move(logits);
+    }
+    return true;
+}
+
+void Qwen4CpuEngine::ple_layer(const LayerWeights& lw, SeqState& st, int il,
+                               std::int32_t token, std::vector<float>& res_hc) const {
+    const int embd = static_cast<int>(cfg_.embd_dim);
+    const int hc = static_cast<int>(cfg_.hc_count);
+    const int hc_dim = hc * embd;
+    const int n_heads = static_cast<int>(cfg_.ple_n_heads);
+    const int head_dim = static_cast<int>(cfg_.ple_head_dim);
+    const int ngram = static_cast<int>(cfg_.ple_ngram_size);
+    const int eos = static_cast<int>(cfg_.ple_eos_token_id);
+    const int per_gram = static_cast<int>(cfg_.ple_heads_per_ngram);
+
+    // n-gram hashes
+    std::vector<std::int64_t> ctx(static_cast<std::size_t>(ngram), 0);
+    ctx[0] = token;
+    const int n_prev = static_cast<int>(st.prev_tokens.size());
+    bool cut = false;
+    for (int s = 1; s < ngram; ++s) {
+        const int pidx = n_prev - s;
+        const std::int32_t t = (pidx >= 0) ? st.prev_tokens[static_cast<std::size_t>(pidx)] : -1;
+        if (t < 0 || t == eos) cut = true;
+        ctx[static_cast<std::size_t>(s)] = cut ? eos : t;
+    }
+
+    std::vector<std::int64_t> rows(static_cast<std::size_t>(n_heads), 0);
+    for (int n = 2; n <= ngram; ++n) {
+        std::uint64_t mixed = static_cast<std::uint64_t>(ctx[0]) * cfg_.ple_layer_multipliers[0];
+        for (int j = 1; j < n; ++j) {
+            mixed ^= static_cast<std::uint64_t>(ctx[static_cast<std::size_t>(j)]) *
+                     cfg_.ple_layer_multipliers[static_cast<std::size_t>(j)];
+        }
+        const int base = (n - 2) * per_gram;
+        for (int g = 0; g < per_gram; ++g) {
+            const int h_i = base + g;
+            rows[static_cast<std::size_t>(h_i)] = static_cast<std::int64_t>(
+                mixed % cfg_.ple_head_vocab_sizes[static_cast<std::size_t>(h_i)] +
+                cfg_.ple_head_offsets[static_cast<std::size_t>(h_i)]);
+        }
+    }
+
+    std::vector<float> emb(static_cast<std::size_t>(n_heads) * head_dim, 0.0f);
+    for (int h = 0; h < n_heads; ++h) {
+        const std::int64_t r = rows[static_cast<std::size_t>(h)];
+        if (r < 0 || r >= cfg_.ple_rows) continue;
+        std::vector<float> row_f;
+        if (model_->load_tensor_f32_rows("per_layer_token_embd.weight",
+                                         static_cast<std::uint64_t>(r), 1, row_f)) {
+            std::memcpy(emb.data() + static_cast<std::size_t>(h) * head_dim,
+                        row_f.data(), static_cast<std::size_t>(head_dim) * sizeof(float));
+        }
+    }
+
+    const int ple_in = n_heads * head_dim;
+    std::vector<float> key(static_cast<std::size_t>(hc_dim), 0.0f);
+    std::vector<float> value(static_cast<std::size_t>(embd), 0.0f);
+    linear_f32(emb.data(), lw.ple_key.data(), key.data(),
+               static_cast<std::size_t>(ple_in), static_cast<std::size_t>(hc_dim));
+    linear_f32(emb.data(), lw.ple_value.data(), value.data(),
+               static_cast<std::size_t>(ple_in), static_cast<std::size_t>(embd));
+
+    std::vector<float> key_n(static_cast<std::size_t>(hc_dim));
+    std::vector<float> query_n(static_cast<std::size_t>(hc_dim));
+    const float eps = cfg_.rms_eps;
+    for (int s = 0; s < hc; ++s) {
+        rms_norm(key.data() + static_cast<std::size_t>(s) * embd,
+                 lw.ple_norm_key.data() + static_cast<std::size_t>(s) * embd,
+                 key_n.data() + static_cast<std::size_t>(s) * embd, static_cast<std::size_t>(embd), eps);
+        rms_norm(res_hc.data() + static_cast<std::size_t>(s) * embd,
+                 lw.ple_norm_query.data() + static_cast<std::size_t>(s) * embd,
+                 query_n.data() + static_cast<std::size_t>(s) * embd, static_cast<std::size_t>(embd), eps);
+    }
+
+    // gated[s, i] = value[i] * sigmoid(sgn(s_dot)*sqrt(max(|s_dot|,1e-6))), s_dot = dot(key_n_s, query_n_s)/sqrt(embd)
+    std::vector<float> gated(static_cast<std::size_t>(hc_dim), 0.0f);
+    const float inv_sqrt_embd = 1.0f / std::sqrt(static_cast<float>(embd));
+    for (int s = 0; s < hc; ++s) {
+        const float* ks = key_n.data() + static_cast<std::size_t>(s) * embd;
+        const float* qs = query_n.data() + static_cast<std::size_t>(s) * embd;
+        double acc = 0.0;
+        for (int i = 0; i < embd; ++i) acc += static_cast<double>(ks[i]) * qs[i];
+        const float sv = static_cast<float>(acc) * inv_sqrt_embd;
+        const float mag = std::sqrt(std::max(std::fabs(sv), 1e-6f));
+        const float sgn = (sv > 0.0f) ? 1.0f : ((sv < 0.0f) ? -1.0f : 0.0f);
+        const float g = sigmoidf_fast(sgn * mag);
+        float* gs = gated.data() + static_cast<std::size_t>(s) * embd;
+        for (int i = 0; i < embd; ++i) gs[i] = value[static_cast<std::size_t>(i)] * g;
+    }
+
+    // grouped norm per stream with ple_norm_conv
+    std::vector<float> normed(static_cast<std::size_t>(hc_dim));
+    for (int s = 0; s < hc; ++s) {
+        rms_norm(gated.data() + static_cast<std::size_t>(s) * embd,
+                 lw.ple_norm_conv.data() + static_cast<std::size_t>(s) * embd,
+                 normed.data() + static_cast<std::size_t>(s) * embd, static_cast<std::size_t>(embd), eps);
+    }
+
+    // dilated depthwise causal conv: P[0..hist-1] = hist, P[hist] = normed
+    // conv_out[c] = sum_{k=0..kern-1} w[c*kern + k] * P[k*dil]
+    const int kern = static_cast<int>(cfg_.ple_conv_kernel);
+    const int dil = ngram;
+    const int hist_len = (kern - 1) * dil;
+    auto& hist = st.ple_hist[static_cast<std::size_t>(il)];
+    const std::size_t want_hist = static_cast<std::size_t>(hist_len);
+    if (hist.size() > want_hist) {
+        hist.erase(hist.begin(), hist.begin() + static_cast<std::ptrdiff_t>(hist.size() - want_hist));
+    }
+    while (hist.size() < want_hist) {
+        hist.insert(hist.begin(), std::vector<float>(static_cast<std::size_t>(hc_dim), 0.0f));
+    }
+
+    std::vector<float> conv_out(static_cast<std::size_t>(hc_dim), 0.0f);
+    for (int c = 0; c < hc_dim; ++c) {
+        const float* wc = &lw.ple_conv1d[static_cast<std::size_t>(c) * kern];
+        double acc = 0.0;
+        for (int k = 0; k < kern; ++k) {
+            const int idx = k * dil;
+            const float v = (idx == hist_len) ? normed[static_cast<std::size_t>(c)]
+                                              : hist[static_cast<std::size_t>(idx)][static_cast<std::size_t>(c)];
+            acc += static_cast<double>(wc[k]) * v;
+        }
+        conv_out[static_cast<std::size_t>(c)] = silu_f(static_cast<float>(acc));
+    }
+
+    if (hist_len > 0) {
+        hist.erase(hist.begin());
+        hist.push_back(normed);
+    }
+
+    for (int i = 0; i < hc_dim; ++i) {
+        res_hc[static_cast<std::size_t>(i)] += gated[static_cast<std::size_t>(i)] + conv_out[static_cast<std::size_t>(i)];
+    }
+}
+
+void Qwen4CpuEngine::linear_attn_layer(const LayerWeights& lw, SeqState& st, int il,
+                                       const float* cur, std::vector<float>& out) const {
+    const int embd = static_cast<int>(cfg_.embd_dim);
+    const int n_k = static_cast<int>(cfg_.ssm_group_count);
+    const int n_v = static_cast<int>(cfg_.ssm_dt_rank);
+    const int hk_dim = static_cast<int>(cfg_.ssm_state_size);
+    const int hv_dim = static_cast<int>(cfg_.ssm_state_size);
+    const int key_dim = n_k * hk_dim;
+    const int val_dim = n_v * hv_dim;
+    const int qkv_dim = 2 * key_dim + val_dim;
+    const int z_dim = val_dim;
+    const int conv_channels = qkv_dim;
+    const int d_conv = static_cast<int>(cfg_.ssm_conv_kernel);
+
+    const int qkvz_rows = qkv_dim + z_dim;
+    std::vector<float> qkvz(static_cast<std::size_t>(qkvz_rows));
+    linear_f32(cur, lw.wqkv_gate.data(), qkvz.data(),
+               static_cast<std::size_t>(embd), static_cast<std::size_t>(qkvz_rows));
+    const float* qkv_raw = qkvz.data();
+    const float* z_raw = qkvz.data() + qkv_dim;
+
+    std::vector<float> ba(static_cast<std::size_t>(2 * n_v));
+    linear_f32(cur, lw.ssm_ba.data(), ba.data(),
+               static_cast<std::size_t>(embd), static_cast<std::size_t>(2 * n_v));
+    std::vector<float> beta(static_cast<std::size_t>(n_v));
+    std::vector<float> gate(static_cast<std::size_t>(n_v));
+    for (int h = 0; h < n_v; ++h) {
+        beta[static_cast<std::size_t>(h)] = sigmoidf_fast(ba[static_cast<std::size_t>(h)]);
+        const float alpha = ba[static_cast<std::size_t>(n_v + h)];
+        const float sp = softplus_f(alpha + lw.ssm_dt[static_cast<std::size_t>(h)]);
+        gate[static_cast<std::size_t>(h)] = sp * lw.ssm_a[static_cast<std::size_t>(h)];
+    }
+
+    // conv1d over [hist_old (d_conv-1 rows); qkv_raw]
+    auto& hist = st.conv_hist[static_cast<std::size_t>(il)];
+    const int hist_rows = std::max(d_conv - 1, 0);
+    std::vector<float> conv_buf(static_cast<std::size_t>(hist_rows + 1) * conv_channels);
+    for (int t = 0; t < hist_rows; ++t) {
+        std::memcpy(conv_buf.data() + static_cast<std::size_t>(t) * conv_channels,
+                    hist.data() + static_cast<std::size_t>(t) * conv_channels,
+                    static_cast<std::size_t>(conv_channels) * sizeof(float));
+    }
+    std::memcpy(conv_buf.data() + static_cast<std::size_t>(hist_rows) * conv_channels,
+                qkv_raw, static_cast<std::size_t>(conv_channels) * sizeof(float));
+
+    std::vector<float> conv_out(static_cast<std::size_t>(conv_channels));
+    for (int c = 0; c < conv_channels; ++c) {
+        const float* wc = &lw.ssm_conv1d[static_cast<std::size_t>(c) * d_conv];
+        double acc = 0.0;
+        for (int k = 0; k < d_conv; ++k) {
+            acc += static_cast<double>(wc[k]) * conv_buf[static_cast<std::size_t>(k) * conv_channels + c];
+        }
+        conv_out[static_cast<std::size_t>(c)] = silu_f(static_cast<float>(acc));
+    }
+    if (hist_rows > 0) {
+        for (int t = 0; t < hist_rows - 1; ++t) {
+            std::memcpy(hist.data() + static_cast<std::size_t>(t) * conv_channels,
+                        hist.data() + static_cast<std::size_t>(t + 1) * conv_channels,
+                        static_cast<std::size_t>(conv_channels) * sizeof(float));
+        }
+        std::memcpy(hist.data() + static_cast<std::size_t>(hist_rows - 1) * conv_channels,
+                    qkv_raw, static_cast<std::size_t>(conv_channels) * sizeof(float));
+    }
+
+    const float* q_conv = conv_out.data();
+    const float* k_conv = conv_out.data() + key_dim;
+    const float* v_conv = conv_out.data() + 2 * key_dim;
+
+    std::vector<float> qn(static_cast<std::size_t>(key_dim));
+    std::vector<float> kn(static_cast<std::size_t>(key_dim));
+    for (int h = 0; h < n_k; ++h) {
+        l2_norm_gdn(q_conv + h * hk_dim, qn.data() + h * hk_dim, static_cast<std::size_t>(hk_dim), cfg_.rms_eps);
+        l2_norm_gdn(k_conv + h * hk_dim, kn.data() + h * hk_dim, static_cast<std::size_t>(hk_dim), cfg_.rms_eps);
+    }
+
+    auto& state = st.ssm_state[static_cast<std::size_t>(il)];
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(hv_dim));
+    std::vector<float> attn_out(static_cast<std::size_t>(val_dim), 0.0f);
+    std::vector<float> delta(static_cast<std::size_t>(hv_dim));
+    for (int h = 0; h < n_v; ++h) {
+        const float g = std::exp(gate[static_cast<std::size_t>(h)]);
+        const float b = beta[static_cast<std::size_t>(h)];
+        const int kh = h % n_k;
+        const float* qh = qn.data() + kh * hk_dim;
+        const float* khp = kn.data() + kh * hk_dim;
+        const float* vh = v_conv + h * hv_dim;
+        float* M = state.data() + static_cast<std::size_t>(h) * hv_dim * hv_dim;
+        const int S = hv_dim;
+        for (int idx = 0; idx < S * S; ++idx) M[idx] *= g;
+        for (int j = 0; j < S; ++j) {
+            const float* row = M + j * S;
+            double dot = 0.0;
+            for (int i = 0; i < S; ++i) dot += static_cast<double>(row[i]) * khp[i];
+            delta[static_cast<std::size_t>(j)] = (vh[j] - static_cast<float>(dot)) * b;
+        }
+        for (int j = 0; j < S; ++j) {
+            float* row = M + j * S;
+            const float dj = delta[static_cast<std::size_t>(j)];
+            for (int i = 0; i < S; ++i) row[i] += khp[i] * dj;
+        }
+        float* oh = attn_out.data() + h * hv_dim;
+        for (int j = 0; j < S; ++j) {
+            const float* row = M + j * S;
+            double dot = 0.0;
+            for (int i = 0; i < S; ++i) dot += static_cast<double>(row[i]) * qh[i];
+            oh[j] = static_cast<float>(dot) * q_scale;
+        }
+    }
+
+    std::vector<float> normed(static_cast<std::size_t>(val_dim));
+    for (int h = 0; h < n_v; ++h) {
+        const float* oh = attn_out.data() + h * hv_dim;
+        const float* zh = z_raw + h * hv_dim;
+        float* nh = normed.data() + h * hv_dim;
+        double ss = 0.0;
+        for (int i = 0; i < hv_dim; ++i) ss += static_cast<double>(oh[i]) * oh[i];
+        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(hv_dim)) + cfg_.rms_eps);
+        for (int i = 0; i < hv_dim; ++i) {
+            nh[i] = oh[i] * inv * lw.ssm_norm[static_cast<std::size_t>(i)] * sigmoidf_fast(zh[i]);
+        }
+    }
+
+    out.assign(static_cast<std::size_t>(embd), 0.0f);
+    linear_f32(normed.data(), lw.ssm_out.data(), out.data(),
+               static_cast<std::size_t>(val_dim), static_cast<std::size_t>(embd));
+}
+
+void Qwen4CpuEngine::full_attn_layer(const LayerWeights& lw, SeqState& st, int il,
+                                     const float* cur, std::int64_t pos, std::vector<float>& out) const {
+    const int embd = static_cast<int>(cfg_.embd_dim);
+    const int n_heads = static_cast<int>(cfg_.n_heads);
+    const int n_kv = static_cast<int>(cfg_.n_kv_heads);
+    const int hd = static_cast<int>(cfg_.head_dim);
+    const int kv_dim = n_kv * hd;
+    const int qg_dim = 2 * n_heads * hd;
+    const int gqa = n_heads / n_kv;
+    const int idx_dim = static_cast<int>(cfg_.indexer_head_dim);
+    const int idx_h = static_cast<int>(cfg_.indexer_n_head);
+    const int kpool = static_cast<int>(cfg_.indexer_kpool);
+    const int top_k = static_cast<int>(cfg_.indexer_top_k);
+    const int rope_dim = static_cast<int>(cfg_.rope_dim);
+
+    const int64_t total_tok = st.num_tokens + 1;
+    std::vector<std::uint8_t> keep_mask;
+
+    if (idx_h > 0 && idx_dim > 0) {
+        std::vector<float> k_raw(static_cast<std::size_t>(idx_dim), 0.0f);
+        linear_f32(cur, lw.idx_k_proj.data(), k_raw.data(),
+                   static_cast<std::size_t>(embd), static_cast<std::size_t>(idx_dim));
+        auto& idx_raw_cache = st.idx_raw[static_cast<std::size_t>(il)];
+        idx_raw_cache.insert(idx_raw_cache.end(), k_raw.begin(), k_raw.end());
+
+        auto& idx_pool = st.idx_pooled[static_cast<std::size_t>(il)];
+        if (kpool > 0) {
+            const std::size_t n_blocks_new = static_cast<std::size_t>(total_tok / kpool);
+            const std::size_t n_blocks_old = idx_pool.size() / static_cast<std::size_t>(idx_dim);
+            for (std::size_t b = n_blocks_old; b < n_blocks_new; ++b) {
+                std::vector<float> pooled(static_cast<std::size_t>(idx_dim), 0.0f);
+                for (int m = 0; m < kpool; ++m) {
+                    const std::size_t tok_i = b * static_cast<std::size_t>(kpool) + static_cast<std::size_t>(m);
+                    const float* rk = &idx_raw_cache[tok_i * static_cast<std::size_t>(idx_dim)];
+                    for (int d = 0; d < idx_dim; ++d) pooled[static_cast<std::size_t>(d)] += rk[d];
+                }
+                const float inv_k = 1.0f / static_cast<float>(kpool);
+                for (int d = 0; d < idx_dim; ++d) pooled[static_cast<std::size_t>(d)] *= inv_k;
+                rms_norm(pooled.data(), lw.idx_k_norm.data(), pooled.data(),
+                         static_cast<std::size_t>(idx_dim), cfg_.rms_eps);
+                apply_imrope_head(pooled.data(), idx_dim, rope_dim, cfg_.rope_theta,
+                                  static_cast<double>(b * static_cast<std::size_t>(kpool)));
+                idx_pool.insert(idx_pool.end(), pooled.begin(), pooled.end());
+            }
+        }
+
+        std::vector<float> idx_q(static_cast<std::size_t>(idx_h) * static_cast<std::size_t>(idx_dim), 0.0f);
+        linear_f32(cur, lw.idx_q_proj.data(), idx_q.data(),
+                   static_cast<std::size_t>(embd),
+                   static_cast<std::size_t>(idx_h) * static_cast<std::size_t>(idx_dim));
+        for (int h = 0; h < idx_h; ++h) {
+            float* qh = idx_q.data() + static_cast<std::size_t>(h) * idx_dim;
+            rms_norm(qh, lw.idx_q_norm.data(), qh, static_cast<std::size_t>(idx_dim), cfg_.rms_eps);
+            apply_imrope_head(qh, idx_dim, rope_dim, cfg_.rope_theta, static_cast<double>(pos));
+        }
+
+        const std::size_t n_pool = idx_pool.size() / static_cast<std::size_t>(idx_dim);
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(idx_dim));
+        std::vector<std::pair<float, std::size_t>> scores(n_pool);
+        for (std::size_t b = 0; b < n_pool; ++b) {
+            const float* kb = &idx_pool[b * static_cast<std::size_t>(idx_dim)];
+            double score = 0.0;
+            for (int h = 0; h < idx_h; ++h) {
+                const float* qh = idx_q.data() + static_cast<std::size_t>(h) * static_cast<std::size_t>(idx_dim);
+                double dot = 0.0;
+                for (int d = 0; d < idx_dim; ++d) dot += static_cast<double>(qh[d]) * kb[d];
+                if (dot > 0.0) score += dot;
+            }
+            scores[b] = {static_cast<float>(score) * inv_sqrt_d, b};
+        }
+        const std::size_t n_top_blocks = std::min<std::size_t>(
+            n_pool, std::max<std::size_t>(0, static_cast<std::size_t>(top_k) / static_cast<std::size_t>(std::max(kpool, 1))));
+        if (n_top_blocks > 0) {
+            std::partial_sort(scores.begin(), scores.begin() + static_cast<std::ptrdiff_t>(n_top_blocks),
+                              scores.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        }
+
+        keep_mask.assign(static_cast<std::size_t>(total_tok), 0);
+        const std::size_t complete_cells = n_pool * static_cast<std::size_t>(std::max(kpool, 1));
+        for (std::size_t c = complete_cells; c < static_cast<std::size_t>(total_tok); ++c) {
+            keep_mask[c] = 1;
+        }
+        if (top_k >= static_cast<int>(complete_cells)) {
+            std::fill(keep_mask.begin(), keep_mask.end(), 1);
+        } else {
+            for (std::size_t i = 0; i < n_top_blocks; ++i) {
+                const std::size_t b = scores[i].second;
+                for (int m = 0; m < kpool; ++m) {
+                    keep_mask[b * static_cast<std::size_t>(kpool) + static_cast<std::size_t>(m)] = 1;
+                }
+            }
+            keep_mask[static_cast<std::size_t>(pos)] = 1;
+        }
+    }
+
+    std::vector<float> qgate(static_cast<std::size_t>(qg_dim));
+    linear_f32(cur, lw.wq.data(), qgate.data(), static_cast<std::size_t>(embd), static_cast<std::size_t>(qg_dim));
+    std::vector<float> kcur(static_cast<std::size_t>(kv_dim));
+    std::vector<float> vcur(static_cast<std::size_t>(kv_dim));
+    linear_f32(cur, lw.wk.data(), kcur.data(), static_cast<std::size_t>(embd), static_cast<std::size_t>(kv_dim));
+    linear_f32(cur, lw.wv.data(), vcur.data(), static_cast<std::size_t>(embd), static_cast<std::size_t>(kv_dim));
+
+    std::vector<float> qnorm_q(static_cast<std::size_t>(n_heads * hd));
+    std::vector<float> gate_q(static_cast<std::size_t>(n_heads * hd));
+    for (int h = 0; h < n_heads; ++h) {
+        const float* qraw = qgate.data() + static_cast<std::size_t>(h) * 2 * hd;
+        const float* graw = qraw + hd;
+        float* qd = qnorm_q.data() + static_cast<std::size_t>(h) * hd;
+        std::memcpy(gate_q.data() + static_cast<std::size_t>(h) * hd, graw,
+                    static_cast<std::size_t>(hd) * sizeof(float));
+        rms_norm(qraw, lw.attn_q_norm.data(), qd, static_cast<std::size_t>(hd), cfg_.rms_eps);
+        apply_imrope_head(qd, hd, rope_dim, cfg_.rope_theta, static_cast<double>(pos));
+    }
+    std::vector<float> knorm(static_cast<std::size_t>(kv_dim));
+    for (int h = 0; h < n_kv; ++h) {
+        float* kd = knorm.data() + static_cast<std::size_t>(h) * hd;
+        rms_norm(kcur.data() + static_cast<std::size_t>(h) * hd, lw.attn_k_norm.data(), kd,
+                 static_cast<std::size_t>(hd), cfg_.rms_eps);
+        apply_imrope_head(kd, hd, rope_dim, cfg_.rope_theta, static_cast<double>(pos));
+    }
+
+    auto& kc = st.k_cache[static_cast<std::size_t>(il)];
+    auto& vc = st.v_cache[static_cast<std::size_t>(il)];
+    kc.insert(kc.end(), knorm.begin(), knorm.end());
+    vc.insert(vc.end(), vcur.begin(), vcur.end());
+
+    const float kq_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::vector<float> attn_out(static_cast<std::size_t>(n_heads * hd), 0.0f);
+    std::vector<float> scores_all;
+    for (int h = 0; h < n_heads; ++h) {
+        const int kv_h = h / gqa;
+        const float* qh = qnorm_q.data() + static_cast<std::size_t>(h) * hd;
+        scores_all.assign(static_cast<std::size_t>(total_tok), -std::numeric_limits<float>::infinity());
+        float max_s = -std::numeric_limits<float>::infinity();
+        for (int64_t t = 0; t < total_tok; ++t) {
+            if (!keep_mask.empty() && !keep_mask[static_cast<std::size_t>(t)]) continue;
+            const float* kt = &kc[static_cast<std::size_t>(t) * kv_dim + kv_h * hd];
+            double dot = 0.0;
+            for (int d = 0; d < hd; ++d) dot += static_cast<double>(qh[d]) * kt[d];
+            const float s = static_cast<float>(dot) * kq_scale;
+            scores_all[static_cast<std::size_t>(t)] = s;
+            if (s > max_s) max_s = s;
+        }
+        double sum = 0.0;
+        for (int64_t t = 0; t < total_tok; ++t) {
+            float& s = scores_all[static_cast<std::size_t>(t)];
+            if (s == -std::numeric_limits<float>::infinity()) continue;
+            s = std::exp(s - max_s);
+            sum += s;
+        }
+        const float inv_sum = sum > 0.0 ? static_cast<float>(1.0 / sum) : 0.0f;
+        float* oh = attn_out.data() + static_cast<std::size_t>(h) * hd;
+        for (int64_t t = 0; t < total_tok; ++t) {
+            const float e = scores_all[static_cast<std::size_t>(t)];
+            if (e == -std::numeric_limits<float>::infinity() || e == 0.0f) continue;
+            const float p = e * inv_sum;
+            const float* vt = &vc[static_cast<std::size_t>(t) * kv_dim + kv_h * hd];
+            for (int d = 0; d < hd; ++d) oh[d] += p * vt[d];
+        }
+    }
+
+    std::vector<float> gated(static_cast<std::size_t>(n_heads * hd));
+    for (std::size_t i = 0; i < gated.size(); ++i) {
+        gated[i] = attn_out[i] * sigmoidf_fast(gate_q[i]);
+    }
+
+    out.assign(static_cast<std::size_t>(embd), 0.0f);
+    linear_f32(gated.data(), lw.wo.data(), out.data(),
+               static_cast<std::size_t>(n_heads * hd), static_cast<std::size_t>(embd));
+}
+
+void Qwen4CpuEngine::moe_ffn_layer(const LayerWeights& lw, int il, const float* cur,
+                                   std::vector<float>& out) const {
+    const int embd = static_cast<int>(cfg_.embd_dim);
+    const int n_exp = static_cast<int>(cfg_.n_expert);
+    const int n_used = static_cast<int>(cfg_.n_expert_used);
+    const int n_ff = static_cast<int>(cfg_.ffn_exp_dim);
+    const int n_ff_sh = static_cast<int>(cfg_.ffn_shexp_dim);
+
+    std::vector<float> router(static_cast<std::size_t>(n_exp));
+    linear_f32(cur, lw.ffn_gate_inp.data(), router.data(),
+               static_cast<std::size_t>(embd), static_cast<std::size_t>(n_exp));
+    float max_r = -std::numeric_limits<float>::infinity();
+    for (float r : router) max_r = std::max(max_r, r);
+    double sum_e = 0.0;
+    for (float& r : router) {
+        r = std::exp(r - max_r);
+        sum_e += r;
+    }
+    const float inv_sum = sum_e > 0.0 ? static_cast<float>(1.0 / sum_e) : 0.0f;
+    for (float& r : router) r *= inv_sum;
+
+    std::vector<int> order(static_cast<std::size_t>(n_exp));
+    std::iota(order.begin(), order.end(), 0);
+    std::partial_sort(order.begin(), order.begin() + n_used, order.end(),
+                      [&](int a, int b) {
+                          const float ra = router[static_cast<std::size_t>(a)];
+                          const float rb = router[static_cast<std::size_t>(b)];
+                          if (ra != rb) return ra > rb;
+                          return a < b;
+                      });
+
+    std::vector<int> sel(static_cast<std::size_t>(n_used));
+    std::vector<float> wts(static_cast<std::size_t>(n_used));
+    double wsum = 0.0;
+    for (int i = 0; i < n_used; ++i) {
+        sel[static_cast<std::size_t>(i)] = order[static_cast<std::size_t>(i)];
+        wts[static_cast<std::size_t>(i)] = router[static_cast<std::size_t>(order[static_cast<std::size_t>(i)])];
+        wsum += wts[static_cast<std::size_t>(i)];
+    }
+    if (wsum > 0.0) {
+        for (float& w : wts) w = static_cast<float>(w / wsum);
+    }
+
+    out.assign(static_cast<std::size_t>(embd), 0.0f);
+    for (int i = 0; i < n_used; ++i) {
+        compute_expert_ffn(model_, il, sel[static_cast<std::size_t>(i)], cur,
+                           wts[static_cast<std::size_t>(i)], out, embd, n_ff);
+    }
+
+    if (!lw.ffn_gate_shexp.empty()) {
+        std::vector<float> gate(static_cast<std::size_t>(n_ff_sh));
+        std::vector<float> up(static_cast<std::size_t>(n_ff_sh));
+        std::vector<float> act(static_cast<std::size_t>(n_ff_sh));
+        std::vector<float> down(static_cast<std::size_t>(embd), 0.0f);
+        linear_f32(cur, lw.ffn_gate_shexp.data(), gate.data(),
+                   static_cast<std::size_t>(embd), static_cast<std::size_t>(n_ff_sh));
+        linear_f32(cur, lw.ffn_up_shexp.data(), up.data(),
+                   static_cast<std::size_t>(embd), static_cast<std::size_t>(n_ff_sh));
+        for (int i = 0; i < n_ff_sh; ++i) {
+            act[static_cast<std::size_t>(i)] = silu_f(gate[static_cast<std::size_t>(i)]) * up[static_cast<std::size_t>(i)];
+        }
+        linear_f32(act.data(), lw.ffn_down_shexp.data(), down.data(),
+                   static_cast<std::size_t>(n_ff_sh), static_cast<std::size_t>(embd));
+        double sg = 0.0;
+        for (int i = 0; i < embd; ++i) {
+            sg += static_cast<double>(cur[i]) * lw.ffn_gate_inp_shexp[static_cast<std::size_t>(i)];
+        }
+        const float share = sigmoidf_fast(static_cast<float>(sg));
+        for (int i = 0; i < embd; ++i) out[static_cast<std::size_t>(i)] += down[static_cast<std::size_t>(i)] * share;
+    }
+}
+
+bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
+                                   std::vector<float>& logits, bool verbose) {
+    SeqState& st = ensure_seq(seq_id);
+    const int embd = static_cast<int>(cfg_.embd_dim);
+    const int hc = static_cast<int>(cfg_.hc_count);
+    const int hc_dim = hc * embd;
+    const std::int64_t pos = st.num_tokens;
+
+    std::vector<float> emb;
+    if (!model_->load_tensor_f32_rows("token_embd.weight", static_cast<std::uint64_t>(token), 1, emb)) {
+        std::cerr << "Qwen4CpuEngine: failed embedding gather for token " << token << "\n";
+        return false;
+    }
+    if (static_cast<int>(emb.size()) != embd) {
+        std::cerr << "Qwen4CpuEngine: unexpected embedding size " << emb.size() << "\n";
+        return false;
+    }
+
+    std::vector<float> res_hc(static_cast<std::size_t>(hc_dim));
+    for (int s = 0; s < hc; ++s) {
+        std::memcpy(res_hc.data() + static_cast<std::size_t>(s) * embd, emb.data(),
+                    static_cast<std::size_t>(embd) * sizeof(float));
+    }
+
+    std::vector<float> mixed, inject, block_out;
+
+    for (int il = 0; il < static_cast<int>(cfg_.n_layers); ++il) {
+        if (!layers_[static_cast<std::size_t>(il)]) {
+            auto lw = std::make_unique<LayerWeights>();
+            if (!load_layer(il, *lw, verbose)) return false;
+            layers_[static_cast<std::size_t>(il)] = std::move(lw);
+        }
+        const LayerWeights& lw = *layers_[static_cast<std::size_t>(il)];
+
+        if (lw.is_ple) {
+            ple_layer(lw, st, il, token, res_hc);
+        }
+
+        hc_mix(res_hc, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
+               mixed, inject, true, hc, embd, cfg_.rms_eps);
+        if (lw.is_recurrent) {
+            linear_attn_layer(lw, st, il, mixed.data(), block_out);
+        } else {
+            full_attn_layer(lw, st, il, mixed.data(), pos, block_out);
+        }
+        hc_combine(res_hc, block_out, inject, hc, embd);
+
+        hc_mix(res_hc, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up,
+               mixed, inject, true, hc, embd, cfg_.rms_eps);
+        moe_ffn_layer(lw, il, mixed.data(), block_out);
+        hc_combine(res_hc, block_out, inject, hc, embd);
+
+        if (verbose) {
+            double norm2 = 0.0;
+            for (float v : res_hc) norm2 += static_cast<double>(v) * v;
+            std::cout << "  layer " << il << " res_hc L2=" << std::sqrt(norm2)
+                      << " first=" << res_hc[0] << "\n";
+        }
+    }
+
+    std::vector<float> hc_head_norm, hc_head_up, hc_head_down;
+    if (!load_f32(model_, "output_hc_norm.weight", hc_head_norm) ||
+        !load_f32(model_, "output_hc_up.weight", hc_head_up) ||
+        !load_f32(model_, "output_hc_down.weight", hc_head_down)) {
+        std::cerr << "Qwen4CpuEngine: missing output HC mixer weights\n";
+        return false;
+    }
+    hc_mix(res_hc, hc_head_norm, hc_head_down, hc_head_up,
+           mixed, inject, false, hc, embd, cfg_.rms_eps);
+
+    const int vocab = static_cast<int>(cfg_.vocab_size);
+    logits.assign(static_cast<std::size_t>(vocab), 0.0f);
+    constexpr int chunk = 4096;
+    for (int r0 = 0; r0 < vocab; r0 += chunk) {
+        const int n = std::min<int>(chunk, vocab - r0);
+        std::vector<float> wrows;
+        if (!model_->load_tensor_f32_rows("output.weight", static_cast<std::uint64_t>(r0),
+                                          static_cast<std::uint64_t>(n), wrows)) {
+            std::cerr << "Qwen4CpuEngine: failed output.weight rows " << r0 << "\n";
+            return false;
+        }
+        for (int r = 0; r < n; ++r) {
+            const float* row = wrows.data() + static_cast<std::size_t>(r) * embd;
+            double acc = 0.0;
+            for (int i = 0; i < embd; ++i) acc += static_cast<double>(mixed[static_cast<std::size_t>(i)]) * row[i];
+            logits[static_cast<std::size_t>(r0 + r)] = static_cast<float>(acc);
+        }
+    }
+
+    st.num_tokens++;
+    const int n_prev_keep = std::max<int>(static_cast<int>(cfg_.ple_ngram_size) - 1, 0);
+    st.prev_tokens.push_back(token);
+    if (static_cast<int>(st.prev_tokens.size()) > n_prev_keep) {
+        st.prev_tokens.erase(st.prev_tokens.begin(),
+                             st.prev_tokens.begin() + static_cast<std::ptrdiff_t>(st.prev_tokens.size() - n_prev_keep));
+    }
+    return true;
+}
+
+} // namespace battlemage

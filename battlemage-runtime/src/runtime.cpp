@@ -471,6 +471,13 @@ void Runtime::reset_kv_cache() {
     kv_cache_.reset();
     kv_q8_scales_.reset();
     kv_q8_scale_page_bytes_ = 0;
+    if (qwen4_engine_) {
+        qwen4_engine_.reset();
+        if (model_ && model_->is_qwen4()) {
+            qwen4_engine_ = std::make_unique<Qwen4CpuEngine>();
+            qwen4_engine_->init(model_.get());
+        }
+    }
 }
 
 void Runtime::clear_prefix_cache() {
@@ -485,6 +492,7 @@ void Runtime::clear_prefix_cache() {
 }
 
 std::size_t Runtime::reuse_prefix_cache(int seq_id, const std::vector<std::int32_t>& prompt_tokens) {
+    if (model_ && model_->is_qwen4()) return 0;
     auto it_seq = sequences_.find(seq_id);
     if (it_seq == sequences_.end() || !kv_cache_ || prompt_tokens.size() <= 1) return 0;
     auto& seq = it_seq->second;
@@ -526,6 +534,7 @@ std::size_t Runtime::reuse_prefix_cache(int seq_id, const std::vector<std::int32
 }
 
 void Runtime::commit_prefix_cache(int seq_id, const std::vector<std::int32_t>& prompt_tokens) {
+    if (model_ && model_->is_qwen4()) return;
     auto it = sequences_.find(seq_id);
     if (it == sequences_.end() || !kv_cache_) return;
     const auto& seq = it->second;
@@ -562,6 +571,20 @@ bool Runtime::init_kv_cache(std::size_t max_pages, std::size_t page_tokens) {
     if (!model_ || !model_loaded_ || max_pages == 0 || page_tokens == 0) {
         return false;
     }
+    sequences_.clear();
+    clear_prefix_cache();
+    prefix_cache_.clear();
+    kv_q8_scales_.reset();
+    kv_q8_scale_page_bytes_ = 0;
+    kv_page_tokens_ = page_tokens;
+
+    // Qwen4 (qwen4exp) keeps hybrid recurrent/KV/PLE state per sequence in Qwen4CpuEngine
+    if (model_->is_qwen4()) {
+        if (qwen4_engine_) qwen4_engine_->reset_sequence(0);
+        kv_cache_.reset();
+        return true;
+    }
+
     const std::int64_t embd_dim = model_->embedding_dim();
     const std::int64_t n_layers = model_->n_layers();
     const std::int64_t n_heads = model_->n_heads();
@@ -569,14 +592,8 @@ bool Runtime::init_kv_cache(std::size_t max_pages, std::size_t page_tokens) {
     const std::int64_t head_dim = embd_dim / n_heads;
     const std::size_t kv_dim = static_cast<std::size_t>(n_kv_heads * head_dim);
 
-    sequences_.clear();
-    clear_prefix_cache();
-    prefix_cache_.clear();
-    kv_q8_scales_.reset();
-    kv_q8_scale_page_bytes_ = 0;
     kv_q8_ng_ = (static_cast<std::size_t>(head_dim) + 63u) / 64u;
     if (kv_q8_ng_ == 0) kv_q8_ng_ = 1;
-    kv_page_tokens_ = page_tokens;
 
     if (kv_quant_ == KVQuantMode::Q8) {
         const std::size_t code_page_bytes =
@@ -600,6 +617,7 @@ bool Runtime::init_kv_cache(std::size_t max_pages, std::size_t page_tokens) {
 
 bool Runtime::ensure_kv_cache() {
     if (kv_cache_) return true;
+    if (model_ && model_->is_qwen4()) return true;
     return init_kv_cache(256, 16);
 }
 
@@ -618,6 +636,7 @@ void Runtime::free_sequence(int seq_id) {
             kv_cache_->free_page(phys);
         }
     }
+    if (qwen4_engine_) qwen4_engine_->reset_sequence(seq_id);
     sequences_.erase(it);
 }
 
@@ -652,6 +671,15 @@ bool Runtime::load_model(const std::string& path) {
     }
     model_loaded_ = true;
     std::cout << "Runtime: model loaded from " << path << "\n";
+    qwen4_engine_.reset();
+    if (model_->is_qwen4()) {
+        qwen4_engine_ = std::make_unique<Qwen4CpuEngine>();
+        if (!qwen4_engine_->init(model_.get())) {
+            std::cerr << "Runtime: failed to init Qwen4 engine\n";
+            return false;
+        }
+        std::cout << "Runtime: Qwen4 (qwen4exp) architecture detected — using Qwen4 reference engine (CPU)\n";
+    }
     if (const auto* meta = model_->gguf_meta()) {
         TokenizerGGUFConfig cfg;
         bool has_tokens = false;
@@ -674,6 +702,8 @@ bool Runtime::load_model(const std::string& path) {
                 cfg.eos_id = static_cast<std::int32_t>(kv.int_value);
             } else if (kv.key == "tokenizer.ggml.unknown_token_id") {
                 cfg.unk_id = static_cast<std::int32_t>(kv.int_value);
+            } else if (kv.key == "tokenizer.ggml.add_bos_token") {
+                cfg.add_bos_token = kv.bool_value;
             } else if (kv.key == "tokenizer.chat_template") {
                 cfg.chat_template = kv.string_value;
             }
@@ -1154,6 +1184,28 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
     if (!model_ || !model_loaded_) return false;
     const std::size_t B = batch.seq_ids.size();
     if (B == 0 || B != batch.token_chunks.size()) return false;
+
+    // Qwen4 (qwen4exp) hybrid model path: Hyper-Connections, Gated DeltaNet, QSA, PLE, MoE
+    if (model_->is_qwen4() && qwen4_engine_) {
+        if (last_logits_per_seq) last_logits_per_seq->resize(B);
+        if (next_tokens_per_seq) next_tokens_per_seq->resize(B);
+        for (std::size_t s = 0; s < B; ++s) {
+            const int seq_id = batch.seq_ids[s];
+            auto it = sequences_.find(seq_id);
+            if (it == sequences_.end() || batch.token_chunks[s].empty()) return false;
+            std::vector<float> last_logits;
+            if (!qwen4_engine_->forward(batch.token_chunks[s], last_logits, seq_id)) return false;
+            it->second.num_cached_tokens += batch.token_chunks[s].size();
+            if (last_logits_per_seq) {
+                (*last_logits_per_seq)[s] = last_logits;
+            }
+            if (next_tokens_per_seq) {
+                auto mit = std::max_element(last_logits.begin(), last_logits.end());
+                (*next_tokens_per_seq)[s] = static_cast<std::int32_t>(std::distance(last_logits.begin(), mit));
+            }
+        }
+        return true;
+    }
     if (!ensure_kv_cache()) return false;
 
     const std::size_t page_tokens = kv_page_tokens_;
@@ -1747,6 +1799,12 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
 }
 
 bool Runtime::forward_tokens(const std::vector<std::int32_t>& tokens, std::vector<float>& logits) {
+    if (model_ && model_->is_qwen4() && qwen4_engine_) {
+        qwen4_engine_->reset_sequence(0);
+        std::vector<float> last;
+        if (!qwen4_engine_->forward(tokens, last, 0, &logits)) return false;
+        return true;
+    }
     if (using_gpu()) {
         return forward_gpu(tokens, logits);
     }
@@ -1802,6 +1860,9 @@ std::string Runtime::format_chat_prompt(const std::string& system_prompt,
 
 bool Runtime::prepare() {
     if (!model_loaded_ || !model_) return false;
+    if (model_->is_qwen4()) {
+        return qwen4_engine_ != nullptr;
+    }
     if (!ensure_kv_cache()) return false;
     if (using_gpu()) {
         return ensure_gpu_weights();

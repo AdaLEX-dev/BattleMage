@@ -53,6 +53,57 @@ public:
                               std::size_t seq_len, std::size_t head_dim);
 };
 
+// Qwen4 / Qwen3.8-Flash-Next (qwen4exp) architecture configuration parsed from GGUF metadata
+struct Qwen4Config {
+    bool valid = false;
+    std::int64_t n_layers_all = 0;       // block_count including MTP block(s)
+    std::int64_t n_layers = 0;           // trunk decoder layers (block_count - nextn)
+    std::int64_t embd_dim = 0;
+    std::int64_t vocab_size = 0;
+    std::int64_t n_heads = 0;
+    std::int64_t n_kv_heads = 0;
+    std::int64_t head_dim = 0;
+    std::int64_t n_heads_per_kv = 1;
+    std::int64_t n_expert = 0;
+    std::int64_t n_expert_used = 0;
+    std::int64_t ffn_exp_dim = 0;
+    std::int64_t ffn_shexp_dim = 0;
+    std::int64_t n_nextn = 0;
+    float rms_eps = 1e-6f;
+    float rope_theta = 10000000.0f;
+    std::int64_t rope_dim = 0;           // partial rotary dimension (e.g. 64)
+    std::vector<std::int64_t> rope_sections; // e.g. {11, 11, 10, 0}
+    std::int64_t full_attn_interval = 4;
+    std::vector<std::uint8_t> is_recurrent;  // per layer (size n_layers_all)
+    std::vector<std::int64_t> compress_ratios;
+    std::int64_t indexer_n_head = 0;
+    std::int64_t indexer_head_dim = 0;
+    std::int64_t indexer_top_k = 0;
+    std::int64_t indexer_kpool = 0;
+    // SSM / Gated DeltaNet
+    std::int64_t ssm_conv_kernel = 4;
+    std::int64_t ssm_state_size = 128;
+    std::int64_t ssm_group_count = 16;
+    std::int64_t ssm_dt_rank = 32;
+    std::int64_t ssm_inner_size = 4096;
+    // Hyper-connections
+    std::int64_t hc_count = 4;
+    std::int64_t hc_low_rank = 256;
+    // PLE (n-gram) table
+    std::vector<std::int64_t> ple_layers;
+    std::int64_t ple_ngram_size = 3;
+    std::int64_t ple_heads_per_ngram = 8;
+    std::int64_t ple_conv_kernel = 4;
+    std::int64_t ple_eos_token_id = 0;
+    std::int64_t ple_image_token_id = 0;
+    std::int64_t ple_head_dim = 128;
+    std::int64_t ple_n_heads = 16;
+    std::int64_t ple_rows = 0;
+    std::vector<std::uint64_t> ple_layer_multipliers;
+    std::vector<std::uint64_t> ple_head_offsets;
+    std::vector<std::uint64_t> ple_head_vocab_sizes;
+};
+
 // Model: collection of named tensors loaded from GGUF
 class Model {
 public:
@@ -94,6 +145,17 @@ public:
     // Raw GGUF metadata access (for tokenizer / chat template extraction)
     const GGUFMeta* gguf_meta() const;
 
+    // Qwen4 (qwen4exp) architecture support
+    bool is_qwen4() const { return qwen4_.valid; }
+    const Qwen4Config& qwen4_config() const { return qwen4_; }
+    const std::string& architecture() const { return arch_; }
+
+    // Range read: raw quantized bytes / dequantized F32 rows for any tensor (incl. huge paged PLE table)
+    bool load_tensor_raw_range(const std::string& name, std::uint64_t byte_offset,
+                               std::size_t len, std::vector<std::uint8_t>& raw) const;
+    bool load_tensor_f32_rows(const std::string& name, std::uint64_t row_start,
+                              std::uint64_t row_count, std::vector<float>& out) const;
+
 private:
     std::map<std::string, Tensor> tensors_;
     std::unique_ptr<GGUFReader> reader_;
@@ -108,6 +170,8 @@ private:
     float rms_norm_eps_ = 1e-5f;
     bool rope_neox_ = false;
     std::vector<float> rope_freqs_;
+    std::string arch_ = "llama";
+    Qwen4Config qwen4_;
 };
 
 } // namespace battlemage

@@ -79,6 +79,7 @@ struct GGUFMetaKV {
     std::uint64_t array_count = 0;
     std::vector<std::string> array_values;
     std::vector<std::int64_t> int_array_values;
+    std::vector<std::uint64_t> u64_array_values;
 };
 
 struct TensorInfo {
@@ -87,6 +88,14 @@ struct TensorInfo {
     GGMLType type = GGMLType::F32;
     std::uint64_t offset = 0;
     std::size_t size_bytes = 0;
+    std::uint32_t shard = 0; // index into GGUFReader::shards()
+};
+
+struct GGUFShardInfo {
+    std::string path;
+    std::size_t file_size = 0;
+    std::uint64_t tensor_data_start = 0;
+    std::uint64_t alignment = 32;
 };
 
 struct GGUFMeta {
@@ -102,22 +111,29 @@ public:
     ~GGUFReader() = default;
 
     bool load(const std::string& path);
+    // Load one or more split GGUF shards explicitly (shard 0 first for metadata precedence).
+    bool load_files(const std::vector<std::string>& paths);
     bool load_tensor_data(std::size_t tensor_idx, Tensor& out) const;
     bool load_tensor_raw(std::size_t tensor_idx, std::vector<std::uint8_t>& out_bytes) const;
+    bool load_tensor_raw_range(std::size_t tensor_idx, std::uint64_t byte_offset,
+                               std::size_t len, std::vector<std::uint8_t>& out_bytes) const;
 
     const GGUFMeta& meta() const { return meta_; }
+    const std::vector<GGUFShardInfo>& shards() const { return shards_; }
     std::size_t file_size() const { return file_size_; }
     int find_tensor(const std::string& name) const;
 
+    // GGML quantization block geometry (elements per block / bytes per block)
+    static std::size_t ggml_type_block_size(GGMLType type);
+    static std::size_t ggml_type_block_bytes(GGMLType type);
+
 private:
     GGUFMeta meta_;
+    std::vector<GGUFShardInfo> shards_;
     std::size_t file_size_ = 0;
     std::uint64_t alignment_ = 32;
     std::streampos tensor_data_start_ = 0;
     std::string file_path_;
-
-    static std::size_t ggml_type_block_size(GGMLType type);
-    static std::size_t ggml_type_block_bytes(GGMLType type);
 };
 
 } // namespace battlemage

@@ -3,6 +3,7 @@
 
 add_library(battlemage-cpu STATIC
     src/cpu_kernels.cpp
+    src/qwen4_cpu.cpp
 )
 
 target_include_directories(battlemage-cpu PUBLIC

@@ -218,6 +218,41 @@ void dequantize_gguf_q6_k(const std::uint8_t* block, float* out) {
     }
 }
 
+// IQ4_NL: 32-weight block (18 bytes): fp16 d + 16 bytes of nibbles; 16-entry non-linear table
+static const std::int8_t kValuesIQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+    1, 13, 25, 38, 53, 69, 89, 113,
+};
+
+void dequantize_gguf_iq4_nl(const std::uint8_t* block, float* out) {
+    const float d = fp16_to_f32(block);
+    const std::uint8_t* qs = block + 2;
+    for (int j = 0; j < 16; ++j) {
+        out[j]      = d * static_cast<float>(kValuesIQ4NL[qs[j] & 0x0Fu]);
+        out[j + 16] = d * static_cast<float>(kValuesIQ4NL[qs[j] >> 4]);
+    }
+}
+
+// IQ4_XS: 256-weight super-block (136 bytes): fp16 d, u16 scales_h, u8 scales_l[4], u8 qs[128]
+void dequantize_gguf_iq4_xs(const std::uint8_t* block, float* out) {
+    const float d = fp16_to_f32(block);
+    std::uint16_t scales_h = 0;
+    std::memcpy(&scales_h, block + 2, sizeof(scales_h));
+    const std::uint8_t* scales_l = block + 4;
+    const std::uint8_t* qs = block + 8;
+    for (int ib = 0; ib < 8; ++ib) {
+        const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) |
+                       (((scales_h >> (2 * ib)) & 3) << 4);
+        const float dl = d * static_cast<float>(ls - 32);
+        for (int j = 0; j < 16; ++j) {
+            out[j]      = dl * static_cast<float>(kValuesIQ4NL[qs[j] & 0x0Fu]);
+            out[j + 16] = dl * static_cast<float>(kValuesIQ4NL[qs[j] >> 4]);
+        }
+        out += 32;
+        qs += 16;
+    }
+}
+
 // ----- Generic dequantizer -----
 
 bool dequantize_tensor(const TensorInfo& info, const std::uint8_t* raw, Tensor& out) {
@@ -300,6 +335,22 @@ bool dequantize_tensor(const TensorInfo& info, const std::uint8_t* raw, Tensor& 
             float* f32 = static_cast<float*>(out.data());
             for (std::size_t b = 0; b * 256 < numel; ++b) {
                 dequantize_gguf_q6_k(raw + b * 210, f32 + b * 256);
+            }
+            return true;
+        }
+        case GGMLType::IQ4_NL: {
+            out = Tensor(Tensor::DType::F32, info.dims);
+            float* f32 = static_cast<float*>(out.data());
+            for (std::size_t b = 0; b * 32 < numel; ++b) {
+                dequantize_gguf_iq4_nl(raw + b * 18, f32 + b * 32);
+            }
+            return true;
+        }
+        case GGMLType::IQ4_XS: {
+            out = Tensor(Tensor::DType::F32, info.dims);
+            float* f32 = static_cast<float*>(out.data());
+            for (std::size_t b = 0; b * 256 < numel; ++b) {
+                dequantize_gguf_iq4_xs(raw + b * 136, f32 + b * 256);
             }
             return true;
         }

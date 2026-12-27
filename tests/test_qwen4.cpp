@@ -1,0 +1,544 @@
+// Qwen4 (qwen4exp) loader, dequant, and CPU reference regression tests.
+#include <battlemage/memory.h>
+#include <battlemage/tokenizer.h>
+#include "cpu_kernels.h"
+#include "qwen4_cpu.h"
+#include "gguf_reader.h"
+#include "quant.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace battlemage;
+
+#define BM_CHECK(cond)                                                                  \
+    do {                                                                                \
+        if (!(cond)) {                                                                  \
+            std::cerr << "CHECK FAILED: " #cond " (" << __FILE__ << ":" << __LINE__ << ")\n"; \
+            std::exit(1);                                                               \
+        }                                                                               \
+    } while (0)
+
+namespace {
+
+struct KV {
+    std::string key;
+    GGUFValueType type;
+    std::uint32_t u32 = 0;
+    float f32 = 0.0f;
+    bool b = false;
+    std::string str;
+    std::vector<std::int64_t> i32s; // used for I32 arrays
+    std::vector<std::uint64_t> u64s;
+    std::vector<std::string> strs;
+    std::uint32_t elem_type = 0;
+};
+
+struct TEntry {
+    std::string name;
+    std::vector<std::int64_t> dims; // row-major
+    std::vector<float> data;
+    GGMLType type = GGMLType::F32;
+    std::uint64_t offset = 0;
+};
+
+std::uint64_t align32(std::uint64_t v) { return (v + 31u) & ~31u; }
+
+void w_str(std::ofstream& os, const std::string& s) {
+    std::uint64_t n = s.size();
+    os.write(reinterpret_cast<const char*>(&n), 8);
+    os.write(s.data(), static_cast<std::streamsize>(n));
+}
+
+void write_gguf(const std::filesystem::path& path, const std::vector<KV>& kvs,
+                std::vector<TEntry>& tensors) {
+    std::uint64_t off = 0;
+    for (auto& t : tensors) {
+        off = align32(off);
+        t.offset = off;
+        std::size_t numel = 1;
+        for (auto d : t.dims) numel *= static_cast<std::size_t>(d);
+        off += numel * sizeof(float);
+    }
+    std::ofstream os(path, std::ios::binary);
+    BM_CHECK(os.is_open());
+    GGUFHeader hdr{0x46554747, 3, tensors.size(), kvs.size()};
+    os.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    for (const auto& kv : kvs) {
+        w_str(os, kv.key);
+        std::uint32_t t = static_cast<std::uint32_t>(kv.type);
+        os.write(reinterpret_cast<const char*>(&t), 4);
+        switch (kv.type) {
+            case GGUFValueType::UINT32: os.write(reinterpret_cast<const char*>(&kv.u32), 4); break;
+            case GGUFValueType::FLOAT32: os.write(reinterpret_cast<const char*>(&kv.f32), 4); break;
+            case GGUFValueType::BOOL: {
+                std::uint8_t b = kv.b ? 1 : 0;
+                os.write(reinterpret_cast<const char*>(&b), 1);
+                break;
+            }
+            case GGUFValueType::STRING: w_str(os, kv.str); break;
+            case GGUFValueType::ARRAY: {
+                os.write(reinterpret_cast<const char*>(&kv.elem_type), 4);
+                std::uint64_t n = 0;
+                if (kv.elem_type == static_cast<std::uint32_t>(GGUFValueType::STRING)) n = kv.strs.size();
+                else if (kv.elem_type == static_cast<std::uint32_t>(GGUFValueType::UINT64)) n = kv.u64s.size();
+                else n = kv.i32s.size();
+                os.write(reinterpret_cast<const char*>(&n), 8);
+                if (kv.elem_type == static_cast<std::uint32_t>(GGUFValueType::STRING)) {
+                    for (const auto& s : kv.strs) w_str(os, s);
+                } else if (kv.elem_type == static_cast<std::uint32_t>(GGUFValueType::UINT64)) {
+                    os.write(reinterpret_cast<const char*>(kv.u64s.data()),
+                             static_cast<std::streamsize>(kv.u64s.size() * 8));
+                } else if (kv.elem_type == static_cast<std::uint32_t>(GGUFValueType::BOOL)) {
+                    for (auto v : kv.i32s) {
+                        std::uint8_t b = v ? 1 : 0;
+                        os.write(reinterpret_cast<const char*>(&b), 1);
+                    }
+                } else {
+                    for (auto v : kv.i32s) {
+                        std::int32_t x = static_cast<std::int32_t>(v);
+                        os.write(reinterpret_cast<const char*>(&x), 4);
+                    }
+                }
+                break;
+            }
+            default: BM_CHECK(false);
+        }
+    }
+    for (const auto& t : tensors) {
+        w_str(os, t.name);
+        std::uint32_t nd = static_cast<std::uint32_t>(t.dims.size());
+        os.write(reinterpret_cast<const char*>(&nd), 4);
+        for (auto it = t.dims.rbegin(); it != t.dims.rend(); ++it) {
+            std::uint64_t d = static_cast<std::uint64_t>(*it);
+            os.write(reinterpret_cast<const char*>(&d), 8);
+        }
+        std::uint32_t rt = static_cast<std::uint32_t>(t.type);
+        os.write(reinterpret_cast<const char*>(&rt), 4);
+        os.write(reinterpret_cast<const char*>(&t.offset), 8);
+    }
+    auto pos = static_cast<std::uint64_t>(os.tellp());
+    for (std::uint64_t p = pos; p < align32(pos); ++p) {
+        char z = 0;
+        os.write(&z, 1);
+    }
+    for (const auto& t : tensors) {
+        auto cur = static_cast<std::uint64_t>(os.tellp());
+        (void)cur;
+        std::size_t numel = 1;
+        for (auto d : t.dims) numel *= static_cast<std::size_t>(d);
+        os.write(reinterpret_cast<const char*>(t.data.data()),
+                 static_cast<std::streamsize>(numel * sizeof(float)));
+        auto p2 = static_cast<std::uint64_t>(os.tellp());
+        for (std::uint64_t p = p2; p < align32(p2); ++p) {
+            char z = 0;
+            os.write(&z, 1);
+        }
+    }
+}
+
+struct TinyDims {
+    int vocab = 64, n_layers = 4, embd = 32, n_heads = 2, n_kv = 1, head_dim = 16;
+    int n_expert = 4, n_used = 2, n_ff = 16, n_ff_sh = 16, d_conv = 4, hv = 8, n_k = 2, n_v = 4;
+    int idx_h = 2, idx_dim = 8, idx_top_k = 8, kpool = 4, hc = 2, hc_lr = 4, rope_dim = 8;
+    int ple_kernel = 4, ple_ngram = 3, ple_heads_per_ngram = 2, ple_head_dim = 8, ple_eos = 2;
+};
+
+void build_tiny_qwen4(const TinyDims& D, std::vector<KV>& kvs, std::vector<TEntry>& ts,
+                      bool with_ple_table = true) {
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> nd(0.0f, 0.1f);
+    std::uniform_real_distribution<float> ud(0.5f, 1.5f);
+    auto mk = [&](std::size_t n, bool norm = false) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = norm ? ud(rng) : nd(rng);
+        return v;
+    };
+    auto add = [&](const std::string& name, std::vector<std::int64_t> dims, std::vector<float> data) {
+        ts.push_back({name, std::move(dims), std::move(data), GGMLType::F32, 0});
+    };
+
+    const int kdim = D.n_k * D.hv;
+    const int vdim = D.n_v * D.hv;
+    const int qkv_dim = 2 * kdim + vdim;
+    const int conv_ch = qkv_dim;
+    const int ple_n_heads = (D.ple_ngram - 1) * D.ple_heads_per_ngram;
+    std::vector<std::int64_t> head_vocab(ple_n_heads, 16);
+    std::vector<std::uint64_t> head_off(ple_n_heads, 0);
+    std::uint64_t off = 0;
+    for (int i = 0; i < ple_n_heads; ++i) {
+        head_off[i] = off;
+        off += static_cast<std::uint64_t>(head_vocab[i]);
+    }
+    const int ple_rows = static_cast<int>(off);
+
+    kvs.push_back({std::string("general.architecture"), GGUFValueType::STRING, 0, 0, false, "qwen4exp", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.block_count"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_layers), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.context_length"), GGUFValueType::UINT32, 128, 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.embedding_length"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.embd), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.attention.head_count"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_heads), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.attention.head_count_kv"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_kv), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.attention.key_length"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.head_dim), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.attention.value_length"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.head_dim), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.rope.dimension_count"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.rope_dim), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.rope.dimension_sections"), GGUFValueType::ARRAY, 0, 0, false, "", {2, 1, 1, 0}, {}, {}, static_cast<std::uint32_t>(GGUFValueType::INT32)});
+    kvs.push_back({std::string("qwen4exp.rope.freq_base"), GGUFValueType::FLOAT32, 0, 10000.0f, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.attention.layer_norm_rms_epsilon"), GGUFValueType::FLOAT32, 0, 1e-6f, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.expert_count"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_expert), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.expert_used_count"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_used), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.expert_feed_forward_length"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_ff), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.expert_shared_feed_forward_length"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_ff_sh), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.ssm.conv_kernel"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.d_conv), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.ssm.state_size"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.hv), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.ssm.group_count"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_k), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.ssm.time_step_rank"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_v), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.ssm.inner_size"), GGUFValueType::UINT32, static_cast<std::uint32_t>(vdim), 0, false, "", {}, {}, {}, 0});
+    std::vector<std::int64_t> recr(D.n_layers), ratios(D.n_layers);
+    for (int i = 0; i < D.n_layers; ++i) {
+        recr[i] = ((i + 1) % 4 != 0) ? 1 : 0;
+        ratios[i] = recr[i] ? 0 : 4;
+    }
+    kvs.push_back({std::string("qwen4exp.attention.recurrent_layers"), GGUFValueType::ARRAY, 0, 0, false, "", {}, {}, {}, static_cast<std::uint32_t>(GGUFValueType::BOOL)});
+    kvs.back().i32s = recr;
+    kvs.push_back({std::string("qwen4exp.full_attention_interval"), GGUFValueType::UINT32, 4, 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.hyper_connection.count"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.hc), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.hyper_connection.low_rank"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.hc_lr), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.attention.indexer.head_count"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.idx_h), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.attention.indexer.key_length"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.idx_dim), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.attention.indexer.top_k"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.idx_top_k), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.attention.compress_ratios"), GGUFValueType::ARRAY, 0, 0, false, "", {}, {}, {}, static_cast<std::uint32_t>(GGUFValueType::INT32)});
+    kvs.back().i32s = ratios;
+    kvs.push_back({std::string("qwen4exp.ple.layers"), GGUFValueType::ARRAY, 0, 0, false, "", {1}, {}, {}, static_cast<std::uint32_t>(GGUFValueType::INT32)});
+    kvs.push_back({std::string("qwen4exp.ple.ngram_size"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.ple_ngram), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.ple.heads_per_ngram"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.ple_heads_per_ngram), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.ple.conv_kernel"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.ple_kernel), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.ple.eos_token_id"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.ple_eos), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.embedding_length_per_layer_input"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.ple_head_dim), 0, false, "", {}, {}, {}, 0});
+    {
+        std::vector<std::uint64_t> mult = {23703573157769ull, 20109073645365ull, 8052911324071ull};
+        kvs.push_back({std::string("qwen4exp.ple.layer_multipliers"), GGUFValueType::ARRAY, 0, 0, false, "", {}, {}, {}, static_cast<std::uint32_t>(GGUFValueType::UINT64)});
+        kvs.back().u64s = mult;
+    }
+    kvs.push_back({std::string("qwen4exp.ple.head_offsets"), GGUFValueType::ARRAY, 0, 0, false, "", {}, {}, {}, static_cast<std::uint32_t>(GGUFValueType::UINT64)});
+    kvs.back().u64s = head_off;
+    kvs.push_back({std::string("qwen4exp.ple.head_vocab_sizes"), GGUFValueType::ARRAY, 0, 0, false, "", {}, {}, {}, static_cast<std::uint32_t>(GGUFValueType::UINT64)});
+    kvs.back().u64s.assign(head_vocab.begin(), head_vocab.end());
+    // tokenizer keys
+    kvs.push_back({std::string("tokenizer.ggml.model"), GGUFValueType::STRING, 0, 0, false, "gpt2", {}, {}, {}, 0});
+    kvs.push_back({std::string("tokenizer.ggml.pre"), GGUFValueType::STRING, 0, 0, false, "qwen4", {}, {}, {}, 0});
+    kvs.push_back({std::string("tokenizer.ggml.tokens"), GGUFValueType::ARRAY, 0, 0, false, "", {}, {}, {}, static_cast<std::uint32_t>(GGUFValueType::STRING)});
+    for (int i = 0; i < D.vocab; ++i) kvs.back().strs.push_back("t" + std::to_string(i));
+    kvs.push_back({std::string("tokenizer.ggml.merges"), GGUFValueType::ARRAY, 0, 0, false, "", {}, {}, {}, static_cast<std::uint32_t>(GGUFValueType::STRING)});
+    kvs.push_back({std::string("tokenizer.ggml.token_type"), GGUFValueType::ARRAY, 0, 0, false, "", std::vector<std::int64_t>(D.vocab, 1), {}, {}, static_cast<std::uint32_t>(GGUFValueType::INT32)});
+    kvs.push_back({std::string("tokenizer.ggml.bos_token_id"), GGUFValueType::UINT32, 1, 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("tokenizer.ggml.eos_token_id"), GGUFValueType::UINT32, 2, 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("tokenizer.ggml.add_bos_token"), GGUFValueType::BOOL, 0, 0, false, "", {}, {}, {}, 0});
+
+    // tensors
+    add("token_embd.weight", {D.vocab, D.embd}, mk(D.vocab * D.embd));
+    add("output.weight", {D.vocab, D.embd}, mk(D.vocab * D.embd));
+    add("output_hc_norm.weight", {D.hc * D.embd}, mk(D.hc * D.embd, true));
+    add("output_hc_down.weight", {D.hc_lr, D.hc * D.embd}, mk(D.hc_lr * D.hc * D.embd));
+    add("output_hc_up.weight", {D.hc * D.embd, D.hc_lr}, mk(D.hc * D.embd * D.hc_lr));
+    if (with_ple_table) {
+        add("per_layer_token_embd.weight", {ple_rows, D.ple_head_dim}, mk(ple_rows * D.ple_head_dim));
+    }
+    for (int il = 0; il < D.n_layers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add(p + "hc_attn_norm.weight", {D.hc * D.embd}, mk(D.hc * D.embd, true));
+        add(p + "hc_attn_up.weight", {D.hc * D.embd, D.hc_lr}, mk(D.hc * D.embd * D.hc_lr));
+        add(p + "hc_attn_down_inject.weight", {D.hc_lr + D.hc, D.hc * D.embd}, mk((D.hc_lr + D.hc) * D.hc * D.embd));
+        add(p + "hc_ffn_norm.weight", {D.hc * D.embd}, mk(D.hc * D.embd, true));
+        add(p + "hc_ffn_up.weight", {D.hc * D.embd, D.hc_lr}, mk(D.hc * D.embd * D.hc_lr));
+        add(p + "hc_ffn_down_inject.weight", {D.hc_lr + D.hc, D.hc * D.embd}, mk((D.hc_lr + D.hc) * D.hc * D.embd));
+        const bool is_recr = ((il + 1) % 4 != 0);
+        if (is_recr) {
+            add(p + "attn_qkv_gate.weight", {qkv_dim + vdim, D.embd}, mk((qkv_dim + vdim) * D.embd));
+            add(p + "ssm_conv1d.weight", {conv_ch, D.d_conv}, mk(conv_ch * D.d_conv));
+            add(p + "ssm_dt.bias", {D.n_v}, mk(D.n_v));
+            add(p + "ssm_a", {D.n_v}, mk(D.n_v));
+            add(p + "ssm_beta_alpha.weight", {2 * D.n_v, D.embd}, mk(2 * D.n_v * D.embd));
+            add(p + "ssm_norm.weight", {D.hv}, mk(D.hv, true));
+            add(p + "ssm_out.weight", {D.embd, vdim}, mk(D.embd * vdim));
+        } else {
+            add(p + "attn_q.weight", {D.n_heads * 2 * D.head_dim, D.embd}, mk(D.n_heads * 2 * D.head_dim * D.embd));
+            add(p + "attn_k.weight", {D.n_kv * D.head_dim, D.embd}, mk(D.n_kv * D.head_dim * D.embd));
+            add(p + "attn_v.weight", {D.n_kv * D.head_dim, D.embd}, mk(D.n_kv * D.head_dim * D.embd));
+            add(p + "attn_output.weight", {D.embd, D.n_heads * D.head_dim}, mk(D.embd * D.n_heads * D.head_dim));
+            add(p + "attn_q_norm.weight", {D.head_dim}, mk(D.head_dim, true));
+            add(p + "attn_k_norm.weight", {D.head_dim}, mk(D.head_dim, true));
+            add(p + "indexer.q_proj.weight", {D.idx_h * D.idx_dim, D.embd}, mk(D.idx_h * D.idx_dim * D.embd));
+            add(p + "indexer.k_proj.weight", {D.idx_dim, D.embd}, mk(D.idx_dim * D.embd));
+            add(p + "indexer.q_norm.weight", {D.idx_dim}, mk(D.idx_dim, true));
+            add(p + "indexer.k_norm.weight", {D.idx_dim}, mk(D.idx_dim, true));
+        }
+        if (il == 1) {
+            const int ple_in = ple_n_heads * D.ple_head_dim;
+            add(p + "ple_key.weight", {D.hc * D.embd, ple_in}, mk(D.hc * D.embd * ple_in));
+            add(p + "ple_value.weight", {D.embd, ple_in}, mk(D.embd * ple_in));
+            add(p + "ple_norm_key.weight", {D.hc * D.embd}, mk(D.hc * D.embd, true));
+            add(p + "ple_norm_query.weight", {D.hc * D.embd}, mk(D.hc * D.embd, true));
+            add(p + "ple_norm_conv.weight", {D.hc * D.embd}, mk(D.hc * D.embd, true));
+            add(p + "ple_conv1d.weight", {D.hc * D.embd, D.ple_kernel}, mk(D.hc * D.embd * D.ple_kernel));
+        }
+        add(p + "ffn_gate_inp.weight", {D.n_expert, D.embd}, mk(D.n_expert * D.embd));
+        add(p + "ffn_gate_inp_shexp.weight", {D.embd}, mk(D.embd));
+        add(p + "ffn_gate_shexp.weight", {D.n_ff_sh, D.embd}, mk(D.n_ff_sh * D.embd));
+        add(p + "ffn_up_shexp.weight", {D.n_ff_sh, D.embd}, mk(D.n_ff_sh * D.embd));
+        add(p + "ffn_down_shexp.weight", {D.embd, D.n_ff_sh}, mk(D.embd * D.n_ff_sh));
+        add(p + "ffn_gate_exps.weight", {D.n_expert, D.n_ff, D.embd}, mk(D.n_expert * D.n_ff * D.embd));
+        add(p + "ffn_up_exps.weight", {D.n_expert, D.n_ff, D.embd}, mk(D.n_expert * D.n_ff * D.embd));
+        add(p + "ffn_down_exps.weight", {D.n_expert, D.embd, D.n_ff}, mk(D.n_expert * D.embd * D.n_ff));
+    }
+}
+
+std::vector<float> run_forward(const std::filesystem::path& path,
+                               const std::vector<std::int32_t>& toks,
+                               std::vector<float>* out_all = nullptr) {
+    Model m;
+    BM_CHECK(m.load_from_gguf(path.string()));
+    BM_CHECK(m.is_qwen4());
+    Qwen4CpuEngine eng;
+    BM_CHECK(eng.init(&m));
+    std::vector<float> last;
+    BM_CHECK(eng.forward(toks, last, 0, out_all));
+    return last;
+}
+
+// Run the same sequence token-by-token (incremental) to verify state carry-over.
+std::vector<float> run_incremental(const std::filesystem::path& path,
+                                   const std::vector<std::int32_t>& toks,
+                                   std::vector<float>* out_all = nullptr) {
+    Model m;
+    BM_CHECK(m.load_from_gguf(path.string()));
+    Qwen4CpuEngine eng;
+    BM_CHECK(eng.init(&m));
+    std::vector<float> last;
+    for (std::size_t i = 0; i < toks.size(); ++i) {
+        std::vector<float> cur;
+        std::vector<std::int32_t> one = {toks[i]};
+        BM_CHECK(eng.forward(one, cur, 0, (out_all && i == 0) ? out_all : nullptr));
+        last = std::move(cur);
+    }
+    return last;
+}
+
+void test_iq4_dequant() {
+    std::cout << "=== Test 1: IQ4_NL / IQ4_XS Dequantization ===\n";
+    // IQ4_NL block: d=1.0 (fp16 0x3C00), nibbles: low=8 (value 1), high=15 (value 113)
+    std::vector<std::uint8_t> blk(18, 0);
+    blk[0] = 0x00; blk[1] = 0x3C; // fp16 1.0
+    for (int i = 0; i < 16; ++i) blk[2 + i] = 0x8F; // low nibble=15? wait: low nibble = 0xF = idx 15 = 113, high = 8 = 1
+    std::vector<float> out(32);
+    dequantize_gguf_iq4_nl(blk.data(), out.data());
+    BM_CHECK(std::fabs(out[0] - 113.0f) < 1e-5f);
+    BM_CHECK(std::fabs(out[16] - 1.0f) < 1e-5f);
+
+    // IQ4_XS: d=1.0, scales_h=0, scales_l all 0x88 -> for ib=0: ls=8 -> dl = (8-32) = -24
+    std::vector<std::uint8_t> xblk(136, 0);
+    xblk[0] = 0x00; xblk[1] = 0x3C; // d=1.0
+    xblk[4] = 0x88; xblk[5] = 0x88; xblk[6] = 0x88; xblk[7] = 0x88;
+    xblk[8] = 0x88; // low nibble 8 => idx8 => value 1
+    std::vector<float> xout(256, 0.0f);
+    dequantize_gguf_iq4_xs(xblk.data(), xout.data());
+    BM_CHECK(std::fabs(xout[0] - (-24.0f * 1.0f)) < 1e-4f);
+    // value at index 16 (high nibble = 8) also 1
+    BM_CHECK(std::fabs(xout[16] - (-24.0f * 1.0f)) < 1e-4f);
+    std::cout << "IQ4_NL/IQ4_XS dequant OK\n";
+}
+
+void test_qwen4_config_and_forward() {
+    std::cout << "=== Test 2: Qwen4 Config + CPU Reference Forward ===\n";
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto path = dir / "battlemage_tiny_qwen4.gguf";
+    TinyDims D;
+    std::vector<KV> kvs;
+    std::vector<TEntry> ts;
+    build_tiny_qwen4(D, kvs, ts);
+    write_gguf(path, kvs, ts);
+
+    Model m;
+    BM_CHECK(m.load_from_gguf(path.string()));
+    BM_CHECK(m.is_qwen4());
+    const auto& c = m.qwen4_config();
+    BM_CHECK(c.n_layers == D.n_layers);
+    BM_CHECK(c.embd_dim == D.embd);
+    BM_CHECK(c.n_heads == D.n_heads);
+    BM_CHECK(c.n_kv_heads == D.n_kv);
+    BM_CHECK(c.head_dim == D.head_dim);
+    BM_CHECK(c.n_expert == D.n_expert);
+    BM_CHECK(c.n_expert_used == D.n_used);
+    BM_CHECK(c.ffn_exp_dim == D.n_ff);
+    BM_CHECK(c.hc_count == D.hc);
+    BM_CHECK(c.hc_low_rank == D.hc_lr);
+    BM_CHECK(c.ssm_conv_kernel == D.d_conv);
+    BM_CHECK(c.ssm_state_size == D.hv);
+    BM_CHECK(c.ssm_group_count == D.n_k);
+    BM_CHECK(c.ssm_dt_rank == D.n_v);
+    BM_CHECK(c.indexer_n_head == D.idx_h);
+    BM_CHECK(c.indexer_head_dim == D.idx_dim);
+    BM_CHECK(c.ple_n_heads == (D.ple_ngram - 1) * D.ple_heads_per_ngram);
+    BM_CHECK(c.ple_layers.size() == 1 && c.ple_layers[0] == 1);
+    BM_CHECK(c.ple_layer_multipliers.size() == 3 && c.ple_layer_multipliers[0] == 23703573157769ull);
+
+    // Single-shot 10-token forward; compare incremental equivalence.
+    const std::vector<std::int32_t> toks = {1, 5, 12, 7, 3, 9, 4, 11, 2, 6};
+    std::vector<float> all_logits;
+    auto last = run_forward(path, toks, &all_logits);
+    BM_CHECK(last.size() == static_cast<std::size_t>(D.vocab));
+    BM_CHECK(all_logits.size() == toks.size() * static_cast<std::size_t>(D.vocab));
+    for (float v : all_logits) BM_CHECK(std::isfinite(v));
+    // last logits must equal the last row of all_logits
+    for (int i = 0; i < D.vocab; ++i) {
+        BM_CHECK(std::fabs(all_logits[(toks.size() - 1) * D.vocab + i] - last[i]) < 1e-6f);
+    }
+
+    auto inc = run_incremental(path, toks);
+    float max_diff = 0.0f;
+    for (int i = 0; i < D.vocab; ++i) max_diff = std::max(max_diff, std::fabs(inc[i] - last[i]));
+    std::cout << "Single-shot vs incremental max_diff=" << max_diff << "\n";
+    BM_CHECK(max_diff < 1e-4f);
+
+    // Reset sequence -> deterministic repeat
+    {
+        Model m2;
+        BM_CHECK(m2.load_from_gguf(path.string()));
+        Qwen4CpuEngine eng;
+        BM_CHECK(eng.init(&m2));
+        std::vector<float> l1, l2;
+        BM_CHECK(eng.forward(toks, l1));
+        eng.reset_sequence(0);
+        BM_CHECK(eng.forward(toks, l2));
+        float d = 0.0f;
+        for (int i = 0; i < D.vocab; ++i) d = std::max(d, std::fabs(l1[i] - l2[i]));
+        BM_CHECK(d < 1e-6f);
+    }
+
+    // Sparse indexer path: top_k=4 < 8 complete cells for 10 tokens
+    {
+        const auto path_tk = dir / "battlemage_tiny_qwen4_tk4.gguf";
+        TinyDims D4 = D;
+        D4.idx_top_k = 4;
+        std::vector<KV> kvs4;
+        std::vector<TEntry> ts4;
+        build_tiny_qwen4(D4, kvs4, ts4);
+        write_gguf(path_tk, kvs4, ts4);
+        std::vector<float> l_single = run_forward(path_tk, toks);
+        std::vector<float> l_inc = run_incremental(path_tk, toks);
+        float md = 0.0f;
+        for (int i = 0; i < D.vocab; ++i) md = std::max(md, std::fabs(l_single[i] - l_inc[i]));
+        std::cout << "Sparse top_k=4 single-shot vs incremental max_diff=" << md << "\n";
+        BM_CHECK(md < 1e-4f);
+        std::error_code ec;
+        std::filesystem::remove(path_tk, ec);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+void test_multi_shard() {
+    std::cout << "=== Test 3: Multi-Shard Qwen4 GGUF Loading ===\n";
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto p_full = dir / "battlemage_q4_full.gguf";
+    const auto p_s1 = dir / "battlemage_q4_shard-00001-of-00002.gguf";
+    const auto p_s2 = dir / "battlemage_q4_shard-00002-of-00002.gguf";
+    TinyDims D;
+    std::vector<KV> kvs;
+    std::vector<TEntry> ts;
+    build_tiny_qwen4(D, kvs, ts);
+    write_gguf(p_full, kvs, ts);
+
+    // Split: shard 1 has metadata + all tensors except the PLE table; shard 2 has the PLE table.
+    std::vector<KV> kvs1 = kvs;
+    kvs1.push_back({std::string("split.no"), GGUFValueType::UINT16, 0, 0, false, "", {}, {}, {}, 0});
+    // Use UINT32 for split.no/count to keep writer simple? GGUF uses UINT16; reader reads int_value for any int type.
+    // Actually writer only handles UINT32/FLOAT32/BOOL/STRING/ARRAY; GGUFReader reads all scalar int types, so
+    // we can write split.no/count as UINT32 (read via int_value) — but shard 2 needs split.no=1. Store as UINT32.
+    kvs1.back().type = GGUFValueType::UINT32;
+    kvs1.back().u32 = 0;
+    kvs1.push_back({std::string("split.count"), GGUFValueType::UINT32, 2, 0, false, "", {}, {}, {}, 0});
+    std::vector<TEntry> ts1, ts2;
+    for (auto& t : ts) {
+        if (t.name == "per_layer_token_embd.weight") ts2.push_back(t);
+        else ts1.push_back(t);
+    }
+    std::vector<KV> kvs2 = {
+        {std::string("general.architecture"), GGUFValueType::STRING, 0, 0, false, "qwen4exp", {}, {}, {}, 0},
+        {std::string("split.no"), GGUFValueType::UINT32, 1, 0, false, "", {}, {}, {}, 0},
+        {std::string("split.count"), GGUFValueType::UINT32, 2, 0, false, "", {}, {}, {}, 0},
+    };
+    write_gguf(p_s1, kvs1, ts1);
+    write_gguf(p_s2, kvs2, ts2);
+
+    const std::vector<std::int32_t> toks = {1, 5, 12, 7, 3, 9};
+    auto ref = run_forward(p_full, toks);
+    auto sharded = run_forward(p_s1, toks); // auto-discovers shard 2
+    auto sharded2 = run_forward(p_s2, toks); // given shard 2 -> auto-discovers shard 1
+    float md1 = 0.0f, md2 = 0.0f;
+    for (int i = 0; i < D.vocab; ++i) {
+        md1 = std::max(md1, std::fabs(ref[i] - sharded[i]));
+        md2 = std::max(md2, std::fabs(ref[i] - sharded2[i]));
+    }
+    std::cout << "Multi-shard parity: from shard1 max_diff=" << md1
+              << ", from shard2 max_diff=" << md2 << "\n";
+    BM_CHECK(md1 < 1e-6f);
+    BM_CHECK(md2 < 1e-6f);
+
+    std::error_code ec;
+    std::filesystem::remove(p_full, ec);
+    std::filesystem::remove(p_s1, ec);
+    std::filesystem::remove(p_s2, ec);
+}
+
+void test_qwen4_tokenizer_chat() {
+    std::cout << "=== Test 4: Qwen4 BPE Tokenizer + Chat Template ===\n";
+    Tokenizer tok;
+    TokenizerGGUFConfig cfg;
+    cfg.model = "gpt2";
+    cfg.pre = "qwen4";
+    cfg.tokens = {"<|endoftext|>", "a", "b", "1", "2", "aa", "<|im_start|>", "<|im_end|>", "t", "h", "e", " "};
+    cfg.merges = {"a a"};
+    cfg.token_types.assign(cfg.tokens.size(), 1);
+    cfg.token_types[0] = 3; cfg.token_types[6] = 3; cfg.token_types[7] = 3;
+    cfg.bos_id = 6; cfg.eos_id = 7; cfg.unk_id = 0;
+    cfg.add_bos_token = false;
+    cfg.chat_template = "<|im_start|>Reasoning effort is set to high.<|im_end|>";
+    BM_CHECK(tok.load_gguf_bpe(cfg));
+    BM_CHECK(!tok.add_bos()); // qwen4 must not prepend BOS
+    // Pretokenizer: single digits separate; "aa" merges
+    auto ids = tok.encode("aa12", false, false, false);
+    // "aa" -> token 5, "1" -> 3, "2" -> 4
+    BM_CHECK(ids.size() == 3 && ids[0] == 5 && ids[1] == 3 && ids[2] == 4);
+    auto sp = tok.encode("a<|im_end|>", false, false, true);
+    BM_CHECK(sp.size() == 2 && sp[0] == 1 && sp[1] == 7);
+    std::string prompt = tok.format_chat_prompt("", "hi");
+    BM_CHECK(prompt.find("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n") == 0);
+    BM_CHECK(prompt.find("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n") != std::string::npos);
+    std::cout << "Qwen4 tokenizer + chat template OK\n";
+}
+
+} // namespace
+
+int main() {
+    std::cout << std::unitbuf;
+    try {
+        test_iq4_dequant();
+        test_qwen4_config_and_forward();
+        test_multi_shard();
+        test_qwen4_tokenizer_chat();
+        std::cout << "\nAll Qwen4 tests passed!\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "EXCEPTION: " << e.what() << "\n";
+        return 1;
+    }
+}

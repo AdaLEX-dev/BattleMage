@@ -17,6 +17,7 @@ struct TokenizerGGUFConfig {
     std::int32_t bos_id = 128000;
     std::int32_t eos_id = 128009;
     std::int32_t unk_id = 0;
+    bool add_bos_token = true;
     std::string chat_template;
 };
 
@@ -95,6 +96,8 @@ private:
     bool has_bpe_ = false;
     bool ignore_merges_ = false;
     bool add_bos_ = false;
+    bool qwen4_pre_ = false;
+    std::string pre_;
     std::string chat_template_;
     std::vector<std::int64_t> token_types_;
     // Pair merge map: (u32 left_sym << 32) | u32 right_sym -> (rank, merged_sym)
@@ -107,6 +110,7 @@ private:
 
     std::vector<std::int32_t> encode_bpe_segment(const std::string& segment) const;
     std::vector<std::int32_t> bpe_word(const std::string& byte_encoded_word) const;
+    std::vector<std::string> pretokenize(const std::string& text) const;
 };
 
 // ----- Sampling -----

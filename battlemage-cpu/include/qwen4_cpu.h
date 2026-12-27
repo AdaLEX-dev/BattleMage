@@ -1,0 +1,93 @@
+#pragma once
+
+#include "cpu_kernels.h"
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace battlemage {
+
+// Complete CPU reference implementation for Qwen4 (qwen4exp) inference:
+//   - Hyper-Connections (4-stream residuals, grouped RMSNorm, low-rank mix + inject)
+//   - Gated DeltaNet linear attention (depthwise conv1d, L2 norm, recurrent delta rule, gated output norm)
+//   - Qwen Sparse Attention (QSA): k-pooled lightning indexer + top-k block selection + GQA with output gate
+//   - PLE (per-layer n-gram hash embeddings + dilated depthwise conv)
+//   - Mixture-of-Experts FFN (256 routed top-8 + shared expert with sigmoid gate)
+//   - Partial interleaved mRoPE (NEOX pairs on first rope_dim dims) for Q/K and indexer
+// Supports incremental token-by-token forward with per-sequence recurrent/KV/PLE state.
+class Qwen4CpuEngine {
+public:
+    Qwen4CpuEngine();
+    ~Qwen4CpuEngine();
+
+    // Prepare from a loaded Model (must have is_qwen4() == true).
+    bool init(const Model* model);
+
+    // Reset all recurrent/KV/PLE state for a sequence id (starts a fresh conversation).
+    void reset_sequence(int seq_id = 0);
+
+    // Run forward on `tokens` (appended to the sequence's history).
+    // Outputs last-token logits [vocab_size]; optionally all-token logits [tokens.size() * vocab].
+    bool forward(const std::vector<std::int32_t>& tokens,
+                 std::vector<float>& last_logits,
+                 int seq_id = 0,
+                 std::vector<float>* all_logits = nullptr,
+                 bool verbose = false);
+
+    const Qwen4Config& config() const { return cfg_; }
+
+private:
+    struct LayerWeights;
+    struct SeqState {
+        std::int64_t num_tokens = 0;
+        std::vector<std::int32_t> prev_tokens; // last ple_ngram_size-1 tokens
+        std::vector<std::vector<float>> ssm_state;  // [n_v_heads * hv * hv]
+        std::vector<std::vector<float>> conv_hist;  // [(dconv-1) * conv_channels]
+        std::vector<std::vector<float>> k_cache;    // [T * kv_dim]
+        std::vector<std::vector<float>> v_cache;    // [T * kv_dim]
+        std::vector<std::vector<float>> idx_raw;    // [T * idx_dim]
+        std::vector<std::vector<float>> idx_pooled; // [n_blocks * idx_dim]
+        std::vector<std::vector<std::vector<float>>> ple_hist; // per layer: ring of hist vectors
+    };
+
+    bool load_layer(int il, LayerWeights& lw, bool verbose) const;
+    bool forward_token(int seq_id, std::int32_t token, std::vector<float>& logits, bool verbose);
+
+    void hc_mix(const std::vector<float>& res_hc,
+                const std::vector<float>& w_norm,
+                const std::vector<float>& w_down,
+                const std::vector<float>& w_up,
+                std::vector<float>& mixed,
+                std::vector<float>& inject,
+                bool has_inject,
+                int hc, int embd, float eps) const;
+
+    void hc_combine(std::vector<float>& res_hc,
+                    const std::vector<float>& block_out,
+                    const std::vector<float>& inject,
+                    int hc, int embd) const;
+
+    static void apply_imrope_head(float* x, int head_dim, int rope_dim,
+                                  float freq_base, double pos);
+
+    void linear_attn_layer(const LayerWeights& lw, SeqState& st, int il,
+                           const float* cur, std::vector<float>& out) const;
+    void full_attn_layer(const LayerWeights& lw, SeqState& st, int il,
+                         const float* cur, std::int64_t pos, std::vector<float>& out) const;
+    void moe_ffn_layer(const LayerWeights& lw, int il, const float* cur,
+                       std::vector<float>& out) const;
+    void ple_layer(const LayerWeights& lw, SeqState& st, int il,
+                   std::int32_t token, std::vector<float>& res_hc) const;
+
+    SeqState& ensure_seq(int seq_id);
+
+    const Model* model_ = nullptr;
+    Qwen4Config cfg_;
+    mutable std::vector<std::unique_ptr<LayerWeights>> layers_;
+    std::map<int, SeqState> seqs_;
+};
+
+} // namespace battlemage

@@ -505,6 +505,33 @@ Quantized paged KV cache (`KV-Q8`: symmetric INT8 codes + FP16 scale per 64-dim 
 
 ---
 
+## v0.8 Experimental (in progress) — Qwen4-35B-A3B Architecture Track (Target: Beat All Engines on Arc B580)
+
+**Goal**: run **Qwen4-35B-A3B** (released Dec 2026; 40 layers = 30 Gated DeltaNet + 10 Qwen Sparse Attention, 256 routed experts top-8 + shared, 4-stream Hyper-Connections, 20B PLE n-gram table, MTP head, 1M ctx) faster and more reliably than llama.cpp/Strata/Basalt on the B580 (12 GB VRAM, 16 GB RAM, NVMe).
+
+### v0.8.0 — Loader, Tokenizer, Dequantizers, Multi-Shard (DONE, verified on real 35 GB GGUF)
+- **Multi-shard GGUF loader (`battlemage-gguf`)**: per-shard data offsets (`GGUFShardInfo`), auto-discovery of split shards via `split.count`/`split.no` and `-0000N-of-0000M` filenames (from shard 1 OR shard 2), explicit `load_files()`, raw byte range reads (`load_tensor_raw_range`).
+- **Full metadata array retention**: small scalar arrays (I32/U32/U64/I64/BOOL) now kept in `int_array_values` / `u64_array_values` (needed for `recurrent_layers`, `compress_ratios`, `ple.*` arrays); large tokenizer arrays still parsed; scalar `BOOL` stored in `int_value`.
+- **New GGUF dequantizers (`battlemage-quant`)**: `IQ4_NL` (18B block, 32 elems, `kvalues_iq4nl`) and `IQ4_XS` (136B super-block, 256 elems) wired into `dequantize_tensor`.
+- **Tokenizer (`battlemage-core`)**: `qwen4`/`qwen35` pre-tokenizer (single-digit `\p{N}`, marks as letters), `tokenizer.ggml.add_bos_token` respected (Qwen4 has `add_bos=false`), Qwen4 ChatML+thinking chat template (`<|im_start|>system\nReasoning effort is set to high.<|im_end|>...` ending in `thinking`).
+- **`Qwen4Config` parsing (`battlemage-cpu`)**: `qwen4exp.*` metadata parsed into `Qwen4Config` (`is_qwen4()`, `qwen4_config()`), including PLE layer/ngram/head tables, HC, SSM/GDN, indexer/QSA, compress ratios. `Model::load_tensor_f32_rows` supports 2D and 3D expert tensors and huge paged tables.
+- Verified on real `Qwen4-35B-A3B-UD-Q4_K_M` (2 shards, 35.2 GB): `912 tensors`, `layers=40(+1 MTP) embd=2048 heads=16 kv=2 head_dim=256 experts=256x8 hc=4x256 ssm(128,4096,16,32) QSA(top_k=2048,kpool=4) PLE(layer1,ngram3,heads16,dim128,rows=160M)`, qwen4 BPE tokenizer (248,320 tokens).
+
+### v0.8.1 — Complete Qwen4 CPU Reference (`battlemage-cpu/include/qwen4_cpu.h`, `src/qwen4_cpu.cpp`) (DONE)
+- Full single-token incremental forward + per-sequence state: Hyper-Connections (`hc_mix`/`hc_combine` with grouped RMSNorm, low-rank down/up, silu, `2*sigmoid` inject), Gated DeltaNet (fused `attn_qkv_gate`, depthwise `ssm_conv1d` with history, L2 norm, recurrent delta rule in tiled V-head order, gated output RMSNorm, `ssm_out`), QSA (`indexer.q_proj/k_proj` + q/k RMSNorm + partial NEOX RoPE, k-pool mean+norm+RoPE, lightning-indexer ReLU scoring, top-k block selection + tail, GQA attention with Q/gate sigmoid), PLE (n-gram hash with layer multipliers/head offsets/vocab sizes, EOS window reset, per-row paged table gather, grouped norms, signed-sqrt sigmoid gate, dilated depthwise causal conv with history), MoE (softmax router top-8 renormalized + shared expert with sigmoid gate), partial IMROPE (NEOX pairs on first 64 dims of 256), LM head.
+- Wired into `Runtime`: Qwen4 models bypass paged KV path; `forward_batch_paged_impl`, `forward_tokens`, `create_sequence`/`free_sequence` manage Qwen4 sequence state; CLI runs it automatically.
+- **Verified parity vs llama.cpp**: synthetic tiny `qwen4exp` GGUF (checked into `test_qwen4`) matches llama.cpp reference logits to `max_err = 1.3e-5` (3 tokens) and `1.7e-5` (11 tokens with sparse top-k active, kpool=4, top_k=4) with exact argmax; greedy sequence token-identical. Real 35 GB Qwen4-35B-A3B runs on CPU reference: `"The capital of France"` → `" is Paris"` (~9 s/token single-threaded CPU, ~7 GB RAM working set).
+- **Tests**: CPU `build/` `8/8` passed (new `battlemage-test-qwen4`: IQ4_NL/IQ4_XS dequant, config parse, single-shot vs incremental parity, sparse top-k path, multi-shard parity, qwen4 tokenizer + chat template).
+- **NOT YET GPU**: currently CPU-only reference path; GPU acceleration is the next phase.
+
+### Immediate Next Steps (v0.8.x Qwen4 GPU Acceleration on B580)
+1. **Tiered expert/PLE cache**: NVMe-backed paged reads for experts (8/256 active per layer = ~3% per token) and PLE rows (128-dim IQ4_NL, 18B per 32-elem block → ~72B/row; 16 rows/token = ~1.1 KB/token), LRU VRAM (12 GB) → host RAM (16 GB) → NVMe (6.4 GB/s measured).
+2. **GPU kernels for Qwen4**: Gated DeltaNet (128×128 state per 32 V-heads; conv1d; delta recurrence), QSA attention (indexer + selected-cell GQA, head_dim 256), Hyper-Connections (low-rank 256, hc=4), PLE hash+conv, MoE grouped GEMM via XMX W4A8 (BMG-Q4 transcode of IQ4_XS/Q4_K/Q5_K expert slices), shared expert.
+3. **MTP speculative decoding** using the model's built-in MTP block (`blk.40.*` + `nextn_*`), plus prefix-state snapshot/replay for GDN recurrent state.
+4. **Benchmark vs llama.cpp SYCL, Strata, Basalt** on B580 with Qwen4-35B-A3B.
+
+---
+
 ## Immediate Next Steps (v0.7 continued)
 
 1. **XMX-accelerated KV-Q8 prefill attention** (direct `s8 × s8` DPAS for QKᵀ/PV, or dequant-to-FP16 tile staging) to recover prefill throughput; plus **KV-Q4 / KV-Q2 + FWHT-256 rotation** for 4–8× KV compression.

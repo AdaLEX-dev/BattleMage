@@ -100,3 +100,19 @@ target_include_directories(battlemage-test-paged-kv PRIVATE
     ${CMAKE_SOURCE_DIR}/battlemage-kernels/include
 )
 add_test(NAME battlemage-test-paged-kv COMMAND battlemage-test-paged-kv)
+
+add_executable(battlemage-test-qwen4
+    test_qwen4.cpp
+)
+target_link_libraries(battlemage-test-qwen4 PRIVATE
+    battlemage-core
+    battlemage-gguf
+    battlemage-quant
+    battlemage-cpu
+)
+target_include_directories(battlemage-test-qwen4 PRIVATE
+    ${CMAKE_SOURCE_DIR}/battlemage-cpu/include
+    ${CMAKE_SOURCE_DIR}/battlemage-gguf/include
+    ${CMAKE_SOURCE_DIR}/battlemage-quant/include
+)
+add_test(NAME battlemage-test-qwen4 COMMAND battlemage-test-qwen4)

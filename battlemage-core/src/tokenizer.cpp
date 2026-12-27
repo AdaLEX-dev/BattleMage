@@ -353,11 +353,13 @@ bool Tokenizer::load_gguf_bpe(const TokenizerGGUFConfig& cfg) {
     unk_id_ = cfg.unk_id;
     token_types_ = cfg.token_types;
     chat_template_ = cfg.chat_template;
+    pre_ = cfg.pre;
     has_bpe_ = true;
+    qwen4_pre_ = (cfg.pre == "qwen4" || cfg.pre == "qwen35");
     ignore_merges_ = (cfg.pre == "llama3" || cfg.pre == "llama-v3" ||
                       cfg.pre == "llama-bpe" || cfg.pre == "qwen2" ||
-                      cfg.pre == "default");
-    add_bos_ = (cfg.pre.rfind("llama", 0) == 0);
+                      qwen4_pre_ || cfg.pre == "default");
+    add_bos_ = cfg.add_bos_token && (qwen4_pre_ ? false : (cfg.pre.rfind("llama", 0) == 0 || cfg.pre.rfind("qwen", 0) == 0));
 
     // Fallback token types if absent: infer CONTROL from <|...|> tokens
     if (token_types_.size() != id_to_token_.size()) {
@@ -541,12 +543,141 @@ std::vector<std::int32_t> Tokenizer::bpe_word(const std::string& word_raw) const
 std::vector<std::int32_t> Tokenizer::encode_bpe_segment(const std::string& segment) const {
     std::vector<std::int32_t> out;
     if (segment.empty()) return out;
-    const auto words = pretokenize_llama3(segment);
+    const auto words = pretokenize(segment);
     for (const auto& w : words) {
         auto toks = bpe_word(w);
         out.insert(out.end(), toks.begin(), toks.end());
     }
     return out;
+}
+
+// Qwen4/Qwen3.5 pre-tokenizer:
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N}
+//   | <space>?[^\s\p{L}\p{M}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+std::vector<std::string> pretokenize_qwen4(const std::string& text) {
+    std::vector<std::string> words;
+    if (text.empty()) return words;
+
+    const auto cpts = utf8_to_cpts(text);
+    const std::size_t n = cpts.size();
+    constexpr std::uint32_t OUT_OF_RANGE = 0xFFFFFFFFu;
+
+    auto get_cpt = [&](std::size_t pos) -> std::uint32_t {
+        return (pos < n) ? cpts[pos] : OUT_OF_RANGE;
+    };
+    auto is_letter_or_mark = [](std::uint32_t c) -> bool {
+        if (c == 0xFFFFFFFFu) return false;
+        if (is_letter_cpt(c)) return true;
+        // Unicode combining marks (Mn/Mc/Me ranges) treated as \p{M}
+        if ((c >= 0x0300u && c <= 0x036Fu) || (c >= 0x1AB0u && c <= 0x1AFFu) ||
+            (c >= 0x1DC0u && c <= 0x1DFFu) || (c >= 0x20D0u && c <= 0x20FFu) ||
+            (c >= 0xFE20u && c <= 0xFE2Fu)) {
+            return true;
+        }
+        return false;
+    };
+    auto is_punct_q4 = [&](std::uint32_t c) -> bool {
+        if (c == 0xFFFFFFFFu) return false;
+        return !is_space_cpt(c) && !is_letter_or_mark(c) && !is_number_cpt(c);
+    };
+
+    std::size_t pos = 0;
+    std::size_t prev_emit = 0;
+    auto emit_range = [&](std::size_t end_pos) {
+        if (end_pos <= prev_emit) return;
+        std::string w;
+        w.reserve((end_pos - prev_emit) * 2);
+        for (std::size_t k = prev_emit; k < end_pos; ++k) w += cpt_to_utf8(cpts[k]);
+        words.push_back(std::move(w));
+        prev_emit = end_pos;
+    };
+
+    while (pos < n) {
+        const std::uint32_t cpt = cpts[pos];
+
+        // 1) Contractions (case-insensitive)
+        if (cpt == '\'' && pos + 1 < n) {
+            const std::uint32_t c1 = fold_ascii_lower(cpts[pos + 1]);
+            if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                pos += 2;
+                emit_range(pos);
+                continue;
+            }
+            if (pos + 2 < n) {
+                const std::uint32_t c2 = fold_ascii_lower(cpts[pos + 2]);
+                if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                    pos += 3;
+                    emit_range(pos);
+                    continue;
+                }
+            }
+        }
+
+        // 2) [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        if (!(cpt == '\r' || cpt == '\n' || is_number_cpt(cpt))) {
+            const std::uint32_t next = get_cpt(pos + 1);
+            if (is_letter_or_mark(cpt) || is_letter_or_mark(next)) {
+                ++pos;
+                while (is_letter_or_mark(get_cpt(pos))) ++pos;
+                emit_range(pos);
+                continue;
+            }
+        }
+
+        // 3) \p{N}  (single digit in qwen4)
+        if (is_number_cpt(cpt)) {
+            ++pos;
+            emit_range(pos);
+            continue;
+        }
+
+        // 4) <space>?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+        {
+            const bool space_then_punct = (cpt == ' ' && is_punct_q4(get_cpt(pos + 1)));
+            if (space_then_punct || is_punct_q4(cpt)) {
+                if (cpt == ' ' && space_then_punct) ++pos;
+                while (is_punct_q4(get_cpt(pos))) ++pos;
+                while (get_cpt(pos) == '\r' || get_cpt(pos) == '\n') ++pos;
+                emit_range(pos);
+                continue;
+            }
+        }
+
+        // 5) Whitespace runs
+        {
+            std::size_t num_ws = 0;
+            std::size_t last_end_rn = 0;
+            while (is_space_cpt(get_cpt(pos + num_ws))) {
+                const std::uint32_t ws = get_cpt(pos + num_ws);
+                if (ws == '\r' || ws == '\n') last_end_rn = pos + num_ws + 1;
+                ++num_ws;
+            }
+            if (last_end_rn > 0) {
+                pos = last_end_rn;
+                emit_range(pos);
+                continue;
+            }
+            if (num_ws > 1 && get_cpt(pos + num_ws) != OUT_OF_RANGE) {
+                pos += num_ws - 1;
+                emit_range(pos);
+                continue;
+            }
+            if (num_ws > 0) {
+                pos += num_ws;
+                emit_range(pos);
+                continue;
+            }
+        }
+
+        ++pos;
+        emit_range(pos);
+    }
+    return words;
+}
+
+std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
+    if (qwen4_pre_) return pretokenize_qwen4(text);
+    return pretokenize_llama3(text);
 }
 
 // ----- Tokenizer::encode -----
@@ -672,6 +803,20 @@ std::string Tokenizer::decode(const std::vector<std::int32_t>& tokens,
 
 std::string Tokenizer::format_chat_prompt(const std::string& system_prompt,
                                           const std::string& user_prompt) const {
+    // Qwen4 / Qwen3.5 ChatML + thinking format
+    if (qwen4_pre_ ||
+        (chat_template_.find("Reasoning effort is set to") != std::string::npos) ||
+        (chat_template_.find("<|im_start|>") != std::string::npos && has_token("<|im_start|>"))) {
+        std::string out;
+        out += "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n";
+        if (!system_prompt.empty()) {
+            out += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
+        }
+        out += "<|im_start|>user\n" + user_prompt + "<|im_end|>\n";
+        out += "<|im_start|>assistant\n";
+        out += " thinking";
+        return out;
+    }
     // Llama-3 Instruct format (and compatible instruct-tuned chat models)
     if (chat_template_.find("<|start_header_id|>") != std::string::npos ||
         has_token("<|start_header_id|>")) {
