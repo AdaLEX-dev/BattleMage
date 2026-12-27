@@ -478,11 +478,38 @@ Fused zero-staging W4A16 XMX prefill (`SM_ROW_STRIDE=36` `half2` SLM + `half8` l
 
 ---
 
+## v0.7 Experimental (Continued) — KV-Q8 Quantized Paged KV Cache (COMPLETE locally)
+
+Quantized paged KV cache (`KV-Q8`: symmetric INT8 codes + FP16 scale per 64-dim group) halving KV cache VRAM while preserving coherence and decode speed:
+
+- **API & CLI (`runtime.h/.cpp`, `tools/main.cpp`, `tools/bench.cpp`)**:
+  - Added `KVQuantMode { FP16, Q8 }`, `Runtime::set_kv_quant()`, `kv_quant()`, and `kv_cache_bytes()`; `--kv-q8` CLI flag in `battlemage` and `battlemage-bench`.
+  - Paged KV storage split into a contiguous INT8 code pool (`KVCache` with `uint8_t` pages: `[max_pages, n_layers, 2(K,V), page_tokens, kv_dim]`) plus a separate FP16 scale `Buffer` (`[max_pages, n_layers, 2, page_tokens, n_kv_heads, ng]`, `ng = ceil(head_dim/64)`), indexed by the same physical page IDs so prefix-cache page refcounting/CoW works unchanged.
+- **Fused quantized KV write kernel (`kernels_sycl.cpp`, `kernels.h`, `kernels.cpp`)**:
+  - `kernel_rope_qkv_and_kv_write_q8`: single pass doing Q RoPE (+optional FP16 out for attention), K RoPE, V copy, and per-64-dim INT8 quantization (`scale = amax/127`, stored as FP16) via 16-lane subgroups writing codes + scales directly into the paged pools. CPU reference implementation added.
+- **Direct INT8-reading paged attention (`kernel_paged_attention_q8_f16_out`)**:
+  - `launch_paged_attention_q8_flash_decode<64/128>` for `num_rows <= 8` (16 subgroups × split-K over tokens + SMEM log-sum-exp merge).
+  - `launch_paged_attention_q8_prefill<64/128>` for `num_rows > 8` (8 subgroups/WG, online softmax in log2 space reading `int8` codes + FP16 group scales), plus a generic fallback for other `head_dim` values. CPU reference implementation added; CPU paged path supports both KV-FP16 and KV-Q8.
+- **Tests (`tests/test_paged_kv.cpp`)**:
+  - `test_kv_q8_exactness` (generic `head_dim=16` fallback): `max_err = 0.01`, argmax exact.
+  - `test_kv_q8_model_parity` for `D=64` and `D=128`: 11-step plan covering short prefill (6 rows → split-K decode kernel), decode steps (1 row), long chunk (12 rows → prefill kernel), and batched decode (2 rows): worst `max_err = 0.02` (D=64) / `0.04` (D=128), argmax exact on every step.
+  - `test_kv_q8_prefix_cache`: KV-Q8 prefix cache reuse `max_err = 0.00`, zero page leaks.
+- **Verified Arc B580 Benchmarks (AOT `bmg-g21`, BS=1)**:
+  - **Llama 3.2 1B Q4**: KV VRAM `21.00 → 10.83 MiB` (`0.52×`); `pp512 = 23,812.6 → 14,127.5 tok/s`; `tg128 = 431.9 → 411.6 tok/s`; identical greedy tokens.
+  - **Llama 3.1 8B Q4_K_M**: KV VRAM `76.00 → 39.19 MiB` (`0.52×`); `pp512 = 3,725.6 → 3,013.8 tok/s`; `tg64 = 86.6 → 86.0 tok/s` (essentially equal, decode dominated by weights).
+  - **Chat coherence (`--kv-q8`)**: 1B and 8B Q4 both answer `"The capital of France is Paris."` for `"What is the capital of France?"`.
+  - At 32K context on 8B, KV cache is ~2.1 GiB in KV-Q8 vs ~4.2 GiB in FP16.
+  - Note: KV-Q8 prefill attention currently uses the scalar subgroup path (no XMX) which is why `pp512` is slower than FP16 FlashAttn-2 XMX; an XMX `s8×s8` QK/PV path is a straightforward follow-up.
+- **Tests**: `build/` CPU `7/7` passed, `build-sycl/` GPU `9/9` passed, `build-sycl-aot/` AOT `9/9` passed.
+- **Git**: local commit on `experimental`; **`git push` is on hold** pending user clearance of the GitHub credential/rate-limit issue.
+
+---
+
 ## Immediate Next Steps (v0.7 continued)
 
-1. **Quantized Paged KV Cache (`KV-Q8` / `KV-Q4` + FWHT-256 rotation)** to fit 32K context in <5.5 GB VRAM and cut attention KV bandwidth 2–4×.
+1. **XMX-accelerated KV-Q8 prefill attention** (direct `s8 × s8` DPAS for QKᵀ/PV, or dequant-to-FP16 tile staging) to recover prefill throughput; plus **KV-Q4 / KV-Q2 + FWHT-256 rotation** for 4–8× KV compression.
 2. **Lossless Speculative Decoding** using multi-row W4A16 verify windows + n-gram / compact draft model.
-3. **Unified KV cache & CHAT verification across 1B/3B/8B after W4A8 changes.**
+3. **CHAT + long-context regression sweep** across 1B/3B/8B after KV-Q8 and W4A8 changes.
 4. **MoE + Tiered VRAM/RAM/SSD Hot-Expert Cache** and sub-4-bit `BMG-Q2`.
 
 ---

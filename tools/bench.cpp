@@ -18,6 +18,7 @@ int main(int argc, char** argv) {
     int batch_size = 1;
     int reps = 3;
     int page_tokens = 16;
+    bool kv_q8 = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -28,6 +29,7 @@ int main(int argc, char** argv) {
         else if (a == "--batch" && i + 1 < argc) batch_size = std::stoi(argv[++i]);
         else if (a == "--reps" && i + 1 < argc) reps = std::stoi(argv[++i]);
         else if (a == "--page-tokens" && i + 1 < argc) page_tokens = std::stoi(argv[++i]);
+        else if (a == "--kv-q8") kv_q8 = true;
     }
 
     if (model_path.empty()) {
@@ -49,6 +51,7 @@ int main(int argc, char** argv) {
     battlemage::Runtime rt;
     rt.set_use_gpu(true);
     rt.set_quant_mode(mode);
+    rt.set_kv_quant(kv_q8 ? battlemage::KVQuantMode::Q8 : battlemage::KVQuantMode::FP16);
 
     auto dev = battlemage::select_best_device();
     if (dev) std::cout << battlemage::device_info(*dev);
@@ -141,9 +144,13 @@ int main(int argc, char** argv) {
     double avg_tg_ms = sum_tg_ms / reps;
 
     std::cout << "=== RESULT [" << battlemage::quant_mode_name(mode)
+              << " | KV=" << (kv_q8 ? "Q8" : "FP16")
               << " | BS=" << batch_size << " | pp" << pp << " | tg" << tg << "] ===\n";
     std::cout << "  GPU Weights VRAM: " << std::fixed << std::setprecision(2)
               << (static_cast<double>(rt.gpu_weight_bytes()) / (1024.0 * 1024.0)) << " MiB\n";
+    std::cout << "  KV Cache VRAM: " << std::setprecision(2)
+              << (static_cast<double>(rt.kv_cache_bytes()) / (1024.0 * 1024.0)) << " MiB ("
+              << rt.kv_total_pages() << " pages x " << rt.kv_page_tokens() << " tok)\n";
     std::cout << "  pp" << pp << ": " << std::setprecision(1) << avg_pp_tps << " tok/s ("
               << std::setprecision(2) << avg_pp_ms << " ms)\n";
     std::cout << "  tg" << tg << ": " << std::setprecision(1) << avg_tg_tps << " tok/s aggregate ("

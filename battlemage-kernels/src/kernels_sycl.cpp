@@ -3994,4 +3994,595 @@ void kernel_paged_attention_f16_out(const float* q_ptr, const std::uint16_t* kv_
         num_rows, max_pages_per_seq, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim, q_f16);
 }
 
+// =========================================================================
+// v0.7: Quantized Paged KV Cache (KV-Q8: int8 codes + fp16 scale per 64-dim group)
+// =========================================================================
+
+void kernel_rope_qkv_and_kv_write_q8(const float* qkv, float* q_out,
+                                     std::uint8_t* kv_code_pool,
+                                     std::uint16_t* kv_scale_pool,
+                                     const std::int32_t* positions,
+                                     const std::int32_t* slot_pages,
+                                     const std::int32_t* slot_offsets,
+                                     std::size_t num_rows, std::size_t layer,
+                                     std::size_t n_layers, std::size_t page_tokens,
+                                     std::size_t n_heads, std::size_t n_kv_heads,
+                                     std::size_t head_dim, float rope_theta,
+                                     std::uint16_t* q_out_f16,
+                                     const float* rope_freqs, bool neox) {
+    if (num_rows == 0 || n_heads == 0 || n_kv_heads == 0 || head_dim == 0) return;
+    auto& q = get_sycl_queue();
+    const std::size_t half = head_dim / 2;
+    const std::size_t embd_dim = n_heads * head_dim;
+    const std::size_t kv_dim = n_kv_heads * head_dim;
+    const std::size_t qkv_dim = embd_dim + 2 * kv_dim;
+    const float inv_freq_scale =
+        static_cast<float>(-2.0 * std::log2(static_cast<double>(rope_theta)) / static_cast<double>(head_dim));
+
+    // 1) Q RoPE + optional FP16 output for XMX attention prefill
+    {
+        const std::size_t total_q = num_rows * n_heads * half;
+        if (total_q > 0) {
+            auto* q_h = reinterpret_cast<sycl::half*>(q_out_f16);
+            q.parallel_for(sycl::range<1>(total_q), [=](sycl::id<1> idx_id) {
+                const std::size_t idx = idx_id[0];
+                const std::size_t i = idx % half;
+                const std::size_t tmp = idx / half;
+                const std::size_t h = tmp % n_heads;
+                const std::size_t row = tmp / n_heads;
+
+                float inv_freq = sycl::native::exp2(static_cast<float>(i) * inv_freq_scale);
+                if (rope_freqs) {
+                    const float ff = rope_freqs[i];
+                    if (ff != 0.0f) inv_freq /= ff;
+                }
+                const float theta = static_cast<float>(positions[row]) * inv_freq;
+                const float cos_t = sycl::native::cos(theta);
+                const float sin_t = sycl::native::sin(theta);
+                const std::size_t i0 = neox ? i : (2u * i);
+                const std::size_t i1 = neox ? (i + half) : (2u * i + 1u);
+
+                const float* qr = qkv + row * qkv_dim + h * head_dim;
+                const float q0 = qr[i0];
+                const float q1 = qr[i1];
+                const float ro0 = q0 * cos_t - q1 * sin_t;
+                const float ro1 = q0 * sin_t + q1 * cos_t;
+                const std::size_t q_off = row * embd_dim + h * head_dim;
+                if (q_out) {
+                    q_out[q_off + i0] = ro0;
+                    q_out[q_off + i1] = ro1;
+                }
+                if (q_h) {
+                    q_h[q_off + i0] = static_cast<sycl::half>(ro0);
+                    q_h[q_off + i1] = static_cast<sycl::half>(ro1);
+                }
+            });
+        }
+    }
+
+    // 2) K RoPE + V copy + per-64-group INT8 quantization into paged pools
+    const std::size_t ng = (head_dim + 63) / 64;
+    const std::size_t code_half = page_tokens * kv_dim;
+    const std::size_t code_layer = 2 * code_half;
+    const std::size_t code_page = n_layers * code_layer;
+    const std::size_t scale_tok = n_kv_heads * ng;
+    const std::size_t scale_half = page_tokens * scale_tok;
+    const std::size_t scale_layer = 2 * scale_half;
+    const std::size_t scale_page = n_layers * scale_layer;
+    constexpr std::size_t SG_SIZE = 16;
+    const std::size_t groups = num_rows * n_kv_heads * ng * 2;
+    const std::size_t total_threads = groups * SG_SIZE;
+
+    q.parallel_for(sycl::nd_range<1>(total_threads, SG_SIZE),
+                   [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+        auto sg = item.get_sub_group();
+        const std::size_t gidx = item.get_group(0);
+        const std::size_t lane = sg.get_local_id()[0];
+        const std::size_t is_v = gidx % 2;
+        const std::size_t tmp1 = gidx / 2;
+        const std::size_t g = tmp1 % ng;
+        const std::size_t tmp2 = tmp1 / ng;
+        const std::size_t h = tmp2 % n_kv_heads;
+        const std::size_t row = tmp2 / n_kv_heads;
+
+        const std::size_t d0 = g * 64;
+        const std::size_t d1 = sycl::min(head_dim, d0 + 64);
+        const std::size_t count = d1 - d0;
+
+        const std::size_t phys_page = static_cast<std::size_t>(slot_pages[row]);
+        const std::size_t offset = static_cast<std::size_t>(slot_offsets[row]);
+        const std::size_t cbase = phys_page * code_page + layer * code_layer +
+                                  is_v * code_half + offset * kv_dim + h * head_dim + d0;
+        const std::size_t sbase = phys_page * scale_page + layer * scale_layer +
+                                  is_v * scale_half + offset * scale_tok + h * ng + g;
+
+        const float* src = qkv + row * qkv_dim + embd_dim + is_v * kv_dim + h * head_dim;
+
+        float vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float local_amax = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const std::size_t local = lane * 4 + static_cast<std::size_t>(k);
+            if (local < count) {
+                const std::size_t d = d0 + local;
+                float val;
+                if (is_v) {
+                    val = src[d];
+                } else {
+                    const std::size_t i0 = neox ? (d % half) : (d & ~std::size_t(1));
+                    const std::size_t i1 = neox ? (i0 + half) : (i0 + 1);
+                    const std::size_t pair_i = neox ? i0 : (d >> 1);
+                    float inv_f = sycl::native::exp2(static_cast<float>(pair_i) * inv_freq_scale);
+                    if (rope_freqs) {
+                        const float ff = rope_freqs[pair_i];
+                        if (ff != 0.0f) inv_f /= ff;
+                    }
+                    const float theta = static_cast<float>(positions[row]) * inv_f;
+                    const float c = sycl::native::cos(theta);
+                    const float s = sycl::native::sin(theta);
+                    const float x0 = src[i0];
+                    const float x1 = src[i1];
+                    val = (d == i0) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+                }
+                vals[k] = val;
+                const float av = sycl::fabs(val);
+                if (av > local_amax) local_amax = av;
+            }
+        }
+        const float amax = sycl::reduce_over_group(sg, local_amax, sycl::maximum<float>());
+        const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+        const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+        if (lane == 0) {
+            const sycl::half sh = static_cast<sycl::half>(sc);
+            kv_scale_pool[sbase] = sycl::bit_cast<std::uint16_t>(sh);
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const std::size_t local = lane * 4 + static_cast<std::size_t>(k);
+            if (local < count) {
+                const float v = vals[k] * inv;
+                int qi = static_cast<int>(v + (v >= 0.0f ? 0.5f : -0.5f));
+                qi = qi > 127 ? 127 : (qi < -127 ? -127 : qi);
+                kv_code_pool[cbase + local] = static_cast<std::uint8_t>(static_cast<std::int8_t>(qi));
+            }
+        }
+    });
+}
+
+namespace {
+// Direct INT8-reading FlashDecoding Split-K PagedAttention for KV-Q8 pools (INT8 codes + FP16 scales/groups)
+template <int HEAD_DIM, typename OutT>
+void launch_paged_attention_q8_flash_decode(sycl::queue& q,
+                                            const float* q_ptr,
+                                            const std::uint8_t* code_pool,
+                                            const sycl::half* scale_pool,
+                                            const std::int32_t* row_seq_ids,
+                                            const std::int32_t* row_positions,
+                                            const std::int32_t* block_tables,
+                                            OutT* out_ptr,
+                                            std::size_t num_rows,
+                                            std::size_t max_pages_per_seq,
+                                            std::size_t layer,
+                                            std::size_t n_layers,
+                                            std::size_t page_tokens,
+                                            std::size_t n_heads,
+                                            std::size_t n_kv_heads) {
+    constexpr std::size_t SG_SIZE = 16;
+    constexpr std::size_t NUM_SG = 16;
+    constexpr std::size_t LOCAL_SIZE = SG_SIZE * NUM_SG; // 256
+    constexpr std::size_t NG = (HEAD_DIM + 63) / 64;
+    constexpr int NVECS = HEAD_DIM / (SG_SIZE * 4); // 1 for D=64, 2 for D=128
+
+    const float scale = (1.0f / std::sqrt(static_cast<float>(HEAD_DIM))) * LOG2E_F;
+    const std::size_t q_stride = n_heads * HEAD_DIM;
+    const std::size_t kv_dim = n_kv_heads * HEAD_DIM;
+    const std::size_t code_half = page_tokens * kv_dim;
+    const std::size_t code_layer = 2 * code_half;
+    const std::size_t code_page = n_layers * code_layer;
+    const std::size_t scale_tok = n_kv_heads * NG;
+    const std::size_t scale_half = page_tokens * scale_tok;
+    const std::size_t scale_layer = 2 * scale_half;
+    const std::size_t scale_page = n_layers * scale_layer;
+    const std::size_t gqa_group = n_heads / n_kv_heads;
+    const std::size_t total_pairs = num_rows * n_heads;
+
+    sycl::nd_range<1> range(sycl::range<1>(total_pairs * LOCAL_SIZE), sycl::range<1>(LOCAL_SIZE));
+
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sm_m(NUM_SG, h);
+        sycl::local_accessor<float, 1> sm_l(NUM_SG, h);
+        sycl::local_accessor<float, 1> sm_o(NUM_SG * HEAD_DIM, h);
+
+        h.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = item.get_sub_group();
+            const std::size_t pair_idx = item.get_group(0);
+            const std::size_t sg_id = sg.get_group_id()[0];
+            const std::size_t lane = sg.get_local_id()[0];
+
+            const std::size_t row = pair_idx / n_heads;
+            const std::size_t head = pair_idx % n_heads;
+            const std::size_t kv_h = head / gqa_group;
+            const std::size_t seq_id = static_cast<std::size_t>(row_seq_ids[row]);
+            const std::size_t q_pos = static_cast<std::size_t>(row_positions[row]);
+            const std::size_t num_pages = (q_pos / page_tokens) + 1;
+            const std::int32_t* bt = block_tables + seq_id * max_pages_per_seq;
+
+            const auto* q_v4 = reinterpret_cast<const sycl::vec<float, 4>*>(
+                q_ptr + row * q_stride + head * HEAD_DIM);
+            sycl::vec<float, 4> q_reg[NVECS];
+            sycl::vec<float, 4> acc[NVECS];
+            #pragma unroll
+            for (int v = 0; v < NVECS; ++v) {
+                q_reg[v] = q_v4[v * SG_SIZE + lane];
+                acc[v] = sycl::vec<float, 4>(0.0f);
+            }
+
+            float m_i = -1.0e30f;
+            float l_i = 0.0f;
+
+            const std::size_t c_layer_off = layer * code_layer + kv_h * HEAD_DIM;
+            const std::size_t s_layer_off = layer * scale_layer + kv_h * NG;
+
+            for (std::size_t kp = sg_id; kp <= q_pos; kp += NUM_SG) {
+                const std::size_t lp = kp / page_tokens;
+                const std::size_t off = kp % page_tokens;
+                const std::size_t phys = static_cast<std::size_t>(bt[lp]);
+                const std::uint8_t* k_code = code_pool + phys * code_page + c_layer_off + off * kv_dim;
+                const std::uint8_t* v_code = k_code + code_half;
+                const sycl::half* k_sc = scale_pool + phys * scale_page + s_layer_off + off * scale_tok;
+                const sycl::half* v_sc = k_sc + scale_half;
+
+                float partial = 0.0f;
+                #pragma unroll
+                for (int v = 0; v < NVECS; ++v) {
+                    const std::size_t d0 = (v * SG_SIZE + lane) * 4;
+                    const std::size_t grp = d0 >> 6;
+                    const float sc = static_cast<float>(k_sc[grp]);
+                    const auto* k4 = reinterpret_cast<const sycl::vec<std::int8_t, 4>*>(k_code + d0);
+                    const auto kv = k4[0];
+                    partial += (q_reg[v][0] * static_cast<float>(kv[0]) +
+                                q_reg[v][1] * static_cast<float>(kv[1]) +
+                                q_reg[v][2] * static_cast<float>(kv[2]) +
+                                q_reg[v][3] * static_cast<float>(kv[3])) * sc;
+                }
+                const float score_log2 = sycl::reduce_over_group(sg, partial, sycl::plus<float>()) * scale;
+
+                const float m_new = sycl::fmax(m_i, score_log2);
+                const float alpha = (l_i > 0.0f) ? sycl::native::exp2(m_i - m_new) : 0.0f;
+                const float p = sycl::native::exp2(score_log2 - m_new);
+                l_i = l_i * alpha + p;
+                m_i = m_new;
+
+                #pragma unroll
+                for (int v = 0; v < NVECS; ++v) {
+                    const std::size_t d0 = (v * SG_SIZE + lane) * 4;
+                    const std::size_t grp = d0 >> 6;
+                    const float sc = static_cast<float>(v_sc[grp]) * p;
+                    const auto* v4 = reinterpret_cast<const sycl::vec<std::int8_t, 4>*>(v_code + d0);
+                    const auto vv = v4[0];
+                    acc[v][0] = acc[v][0] * alpha + sc * static_cast<float>(vv[0]);
+                    acc[v][1] = acc[v][1] * alpha + sc * static_cast<float>(vv[1]);
+                    acc[v][2] = acc[v][2] * alpha + sc * static_cast<float>(vv[2]);
+                    acc[v][3] = acc[v][3] * alpha + sc * static_cast<float>(vv[3]);
+                }
+            }
+
+            if (lane == 0) {
+                sm_m[sg_id] = m_i;
+                sm_l[sg_id] = l_i;
+            }
+            float* sg_o = &sm_o[sg_id * HEAD_DIM];
+            #pragma unroll
+            for (int v = 0; v < NVECS; ++v) {
+                const std::size_t d0 = (v * SG_SIZE + lane) * 4;
+                sg_o[d0 + 0] = acc[v][0];
+                sg_o[d0 + 1] = acc[v][1];
+                sg_o[d0 + 2] = acc[v][2];
+                sg_o[d0 + 3] = acc[v][3];
+            }
+            sycl::group_barrier(item.get_group());
+
+            if (sg_id == 0) {
+                const float my_l = sm_l[lane];
+                const float my_m = (my_l > 0.0f) ? sm_m[lane] : -1.0e30f;
+                const float m_global = sycl::reduce_over_group(sg, my_m, sycl::maximum<float>());
+
+                float weights[NUM_SG];
+                float l_total = 0.0f;
+                #pragma unroll
+                for (std::size_t s = 0; s < NUM_SG; ++s) {
+                    const float ls = sm_l[s];
+                    if (ls > 0.0f) {
+                        const float ws = sycl::native::exp2(sm_m[s] - m_global);
+                        weights[s] = ws;
+                        l_total += ls * ws;
+                    } else {
+                        weights[s] = 0.0f;
+                    }
+                }
+                const float inv_l = (l_total > 0.0f) ? (1.0f / l_total) : 0.0f;
+
+                OutT* out_vec = out_ptr + row * q_stride + head * HEAD_DIM;
+                #pragma unroll
+                for (int v = 0; v < NVECS; ++v) {
+                    const std::size_t d0 = (v * SG_SIZE + lane) * 4;
+                    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+                    #pragma unroll
+                    for (std::size_t s = 0; s < NUM_SG; ++s) {
+                        const float ws = weights[s];
+                        if (ws > 0.0f) {
+                            const float* src = &sm_o[s * HEAD_DIM + d0];
+                            o0 += ws * src[0];
+                            o1 += ws * src[1];
+                            o2 += ws * src[2];
+                            o3 += ws * src[3];
+                        }
+                    }
+                    out_vec[d0 + 0] = cast_attn_out<OutT>(o0 * inv_l);
+                    out_vec[d0 + 1] = cast_attn_out<OutT>(o1 * inv_l);
+                    out_vec[d0 + 2] = cast_attn_out<OutT>(o2 * inv_l);
+                    out_vec[d0 + 3] = cast_attn_out<OutT>(o3 * inv_l);
+                }
+            }
+        });
+    });
+}
+
+// Multi-row / prefill INT8-reading PagedAttention for KV-Q8 (1 WG = 8 subgroups per 8 rows)
+template <int HEAD_DIM, typename OutT>
+void launch_paged_attention_q8_prefill(sycl::queue& q,
+                                       const float* q_ptr,
+                                       const std::uint8_t* code_pool,
+                                       const sycl::half* scale_pool,
+                                       const std::int32_t* row_seq_ids,
+                                       const std::int32_t* row_positions,
+                                       const std::int32_t* block_tables,
+                                       OutT* out_ptr,
+                                       std::size_t num_rows,
+                                       std::size_t max_pages_per_seq,
+                                       std::size_t layer,
+                                       std::size_t n_layers,
+                                       std::size_t page_tokens,
+                                       std::size_t n_heads,
+                                       std::size_t n_kv_heads) {
+    constexpr std::size_t SG_SIZE = 16;
+    constexpr std::size_t PAIRS_PER_WG = 8;
+    constexpr std::size_t LOCAL_SIZE = SG_SIZE * PAIRS_PER_WG;
+    constexpr std::size_t NG = (HEAD_DIM + 63) / 64;
+    constexpr int NVECS = HEAD_DIM / (SG_SIZE * 4);
+
+    const float scale = (1.0f / std::sqrt(static_cast<float>(HEAD_DIM))) * LOG2E_F;
+    const std::size_t q_stride = n_heads * HEAD_DIM;
+    const std::size_t kv_dim = n_kv_heads * HEAD_DIM;
+    const std::size_t code_half = page_tokens * kv_dim;
+    const std::size_t code_layer = 2 * code_half;
+    const std::size_t code_page = n_layers * code_layer;
+    const std::size_t scale_tok = n_kv_heads * NG;
+    const std::size_t scale_half = page_tokens * scale_tok;
+    const std::size_t scale_layer = 2 * scale_half;
+    const std::size_t scale_page = n_layers * scale_layer;
+    const std::size_t gqa_group = n_heads / n_kv_heads;
+    const std::size_t total_pairs = num_rows * n_heads;
+    const std::size_t num_wg = ceil_div(total_pairs, PAIRS_PER_WG);
+
+    sycl::nd_range<1> range(sycl::range<1>(num_wg * LOCAL_SIZE), sycl::range<1>(LOCAL_SIZE));
+
+    q.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+        auto sg = item.get_sub_group();
+        const std::size_t sg_id = sg.get_group_id()[0];
+        const std::size_t lane = sg.get_local_id()[0];
+        const std::size_t pair_idx = item.get_group(0) * PAIRS_PER_WG + sg_id;
+        if (pair_idx >= total_pairs) return;
+
+        const std::size_t row = pair_idx / n_heads;
+        const std::size_t head = pair_idx % n_heads;
+        const std::size_t kv_h = head / gqa_group;
+        const std::size_t seq_id = static_cast<std::size_t>(row_seq_ids[row]);
+        const std::size_t q_pos = static_cast<std::size_t>(row_positions[row]);
+        const std::size_t num_pages = (q_pos / page_tokens) + 1;
+        const std::int32_t* bt = block_tables + seq_id * max_pages_per_seq;
+        const std::size_t c_layer_off = layer * code_layer + kv_h * HEAD_DIM;
+        const std::size_t s_layer_off = layer * scale_layer + kv_h * NG;
+
+        const auto* q_v4 = reinterpret_cast<const sycl::vec<float, 4>*>(
+            q_ptr + row * q_stride + head * HEAD_DIM);
+        sycl::vec<float, 4> q_reg[NVECS];
+        sycl::vec<float, 4> acc[NVECS];
+        #pragma unroll
+        for (int v = 0; v < NVECS; ++v) {
+            q_reg[v] = q_v4[v * SG_SIZE + lane];
+            acc[v] = sycl::vec<float, 4>(0.0f);
+        }
+
+        float m_i = -1.0e30f;
+        float l_i = 0.0f;
+
+        for (std::size_t lp = 0; lp < num_pages; ++lp) {
+            const std::size_t phys = static_cast<std::size_t>(bt[lp]);
+            const std::size_t p_start = lp * page_tokens;
+            const std::size_t p_end = std::min(page_tokens, (q_pos + 1) - p_start);
+            for (std::size_t off = 0; off < p_end; ++off) {
+                const std::uint8_t* k_code = code_pool + phys * code_page + c_layer_off + off * kv_dim;
+                const std::uint8_t* v_code = k_code + code_half;
+                const sycl::half* k_sc = scale_pool + phys * scale_page + s_layer_off + off * scale_tok;
+                const sycl::half* v_sc = k_sc + scale_half;
+
+                float partial = 0.0f;
+                #pragma unroll
+                for (int v = 0; v < NVECS; ++v) {
+                    const std::size_t d0 = (v * SG_SIZE + lane) * 4;
+                    const std::size_t grp = d0 >> 6;
+                    const float sc = static_cast<float>(k_sc[grp]);
+                    const auto* k4 = reinterpret_cast<const sycl::vec<std::int8_t, 4>*>(k_code + d0);
+                    const auto kv = k4[0];
+                    partial += (q_reg[v][0] * static_cast<float>(kv[0]) +
+                                q_reg[v][1] * static_cast<float>(kv[1]) +
+                                q_reg[v][2] * static_cast<float>(kv[2]) +
+                                q_reg[v][3] * static_cast<float>(kv[3])) * sc;
+                }
+                const float score_log2 = sycl::reduce_over_group(sg, partial, sycl::plus<float>()) * scale;
+
+                const float m_new = sycl::fmax(m_i, score_log2);
+                const float alpha = (l_i > 0.0f) ? sycl::native::exp2(m_i - m_new) : 0.0f;
+                const float p = sycl::native::exp2(score_log2 - m_new);
+                l_i = l_i * alpha + p;
+                m_i = m_new;
+
+                #pragma unroll
+                for (int v = 0; v < NVECS; ++v) {
+                    const std::size_t d0 = (v * SG_SIZE + lane) * 4;
+                    const std::size_t grp = d0 >> 6;
+                    const float sc = static_cast<float>(v_sc[grp]) * p;
+                    const auto* v4 = reinterpret_cast<const sycl::vec<std::int8_t, 4>*>(v_code + d0);
+                    const auto vv = v4[0];
+                    acc[v][0] = acc[v][0] * alpha + sc * static_cast<float>(vv[0]);
+                    acc[v][1] = acc[v][1] * alpha + sc * static_cast<float>(vv[1]);
+                    acc[v][2] = acc[v][2] * alpha + sc * static_cast<float>(vv[2]);
+                    acc[v][3] = acc[v][3] * alpha + sc * static_cast<float>(vv[3]);
+                }
+            }
+        }
+
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        OutT* out_vec = out_ptr + row * q_stride + head * HEAD_DIM;
+        #pragma unroll
+        for (int v = 0; v < NVECS; ++v) {
+            const std::size_t d0 = (v * SG_SIZE + lane) * 4;
+            out_vec[d0 + 0] = cast_attn_out<OutT>(acc[v][0] * inv_l);
+            out_vec[d0 + 1] = cast_attn_out<OutT>(acc[v][1] * inv_l);
+            out_vec[d0 + 2] = cast_attn_out<OutT>(acc[v][2] * inv_l);
+            out_vec[d0 + 3] = cast_attn_out<OutT>(acc[v][3] * inv_l);
+        }
+    });
+}
+} // namespace
+
+void kernel_paged_attention_q8_f16_out(const float* q_ptr,
+                                       const std::uint8_t* kv_code_pool,
+                                       const std::uint16_t* kv_scale_pool,
+                                       const std::int32_t* row_seq_ids,
+                                       const std::int32_t* row_positions,
+                                       const std::int32_t* block_tables,
+                                       std::uint16_t* out_f16,
+                                       std::size_t num_rows, std::size_t max_pages_per_seq,
+                                       std::size_t layer, std::size_t n_layers,
+                                       std::size_t page_tokens,
+                                       std::size_t n_heads, std::size_t n_kv_heads,
+                                       std::size_t head_dim) {
+    if (num_rows == 0 || n_heads == 0 || n_kv_heads == 0 || head_dim == 0) return;
+    auto& q = get_sycl_queue();
+    const auto* sp = reinterpret_cast<const sycl::half*>(kv_scale_pool);
+    auto* out_h = reinterpret_cast<sycl::half*>(out_f16);
+    if (head_dim == 64) {
+        if (num_rows <= 8) {
+            launch_paged_attention_q8_flash_decode<64, sycl::half>(
+                q, q_ptr, kv_code_pool, sp, row_seq_ids, row_positions, block_tables, out_h,
+                num_rows, max_pages_per_seq, layer, n_layers, page_tokens, n_heads, n_kv_heads);
+        } else {
+            launch_paged_attention_q8_prefill<64, sycl::half>(
+                q, q_ptr, kv_code_pool, sp, row_seq_ids, row_positions, block_tables, out_h,
+                num_rows, max_pages_per_seq, layer, n_layers, page_tokens, n_heads, n_kv_heads);
+        }
+    } else if (head_dim == 128) {
+        if (num_rows <= 8) {
+            launch_paged_attention_q8_flash_decode<128, sycl::half>(
+                q, q_ptr, kv_code_pool, sp, row_seq_ids, row_positions, block_tables, out_h,
+                num_rows, max_pages_per_seq, layer, n_layers, page_tokens, n_heads, n_kv_heads);
+        } else {
+            launch_paged_attention_q8_prefill<128, sycl::half>(
+                q, q_ptr, kv_code_pool, sp, row_seq_ids, row_positions, block_tables, out_h,
+                num_rows, max_pages_per_seq, layer, n_layers, page_tokens, n_heads, n_kv_heads);
+        }
+    } else {
+        // Generic fallback for head_dim not in {64, 128}
+        const std::size_t ng = (head_dim + 63) / 64;
+        const std::size_t q_stride = n_heads * head_dim;
+        const std::size_t kv_dim = n_kv_heads * head_dim;
+        const std::size_t code_half = page_tokens * kv_dim;
+        const std::size_t code_layer = 2 * code_half;
+        const std::size_t code_page = n_layers * code_layer;
+        const std::size_t scale_tok = n_kv_heads * ng;
+        const std::size_t scale_half = page_tokens * scale_tok;
+        const std::size_t scale_layer = 2 * scale_half;
+        const std::size_t scale_page = n_layers * scale_layer;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        const std::size_t gqa_group = n_heads / n_kv_heads;
+        q.parallel_for(sycl::range<1>(num_rows * n_heads), [=](sycl::id<1> idx) {
+            const std::size_t row = idx[0] / n_heads;
+            const std::size_t hh = idx[0] % n_heads;
+            const std::size_t kv_h = hh / gqa_group;
+            const std::size_t seq_id = static_cast<std::size_t>(row_seq_ids[row]);
+            const std::size_t q_pos = static_cast<std::size_t>(row_positions[row]);
+            const std::int32_t* bt = block_tables + seq_id * max_pages_per_seq;
+            const float* qv = q_ptr + row * q_stride + hh * head_dim;
+
+            float max_s = -1.0e30f;
+            float sum = 0.0f;
+            for (std::size_t kp = 0; kp <= q_pos; ++kp) {
+                const std::size_t phys = static_cast<std::size_t>(bt[kp / page_tokens]);
+                const std::size_t off = kp % page_tokens;
+                const std::size_t cb = phys * code_page + layer * code_layer + off * kv_dim + kv_h * head_dim;
+                const std::size_t sb = phys * scale_page + layer * scale_layer + off * scale_tok + kv_h * ng;
+                float dot = 0.0f;
+                for (std::size_t g = 0; g < ng; ++g) {
+                    const float sc = static_cast<float>(sp[sb + g]);
+                    const std::size_t d0 = g * 64;
+                    const std::size_t d1 = std::min(head_dim, d0 + 64);
+                    float gdot = 0.0f;
+                    for (std::size_t d = d0; d < d1; ++d)
+                        gdot += qv[d] * static_cast<float>(static_cast<std::int8_t>(kv_code_pool[cb + d]));
+                    dot += gdot * sc;
+                }
+                const float s = dot * scale;
+                if (s > max_s) max_s = s;
+            }
+            for (std::size_t kp = 0; kp <= q_pos; ++kp) {
+                const std::size_t phys = static_cast<std::size_t>(bt[kp / page_tokens]);
+                const std::size_t off = kp % page_tokens;
+                const std::size_t cb = phys * code_page + layer * code_layer + off * kv_dim + kv_h * head_dim;
+                const std::size_t sb = phys * scale_page + layer * scale_layer + off * scale_tok + kv_h * ng;
+                float dot = 0.0f;
+                for (std::size_t g = 0; g < ng; ++g) {
+                    const float sc = static_cast<float>(sp[sb + g]);
+                    const std::size_t d0 = g * 64;
+                    const std::size_t d1 = std::min(head_dim, d0 + 64);
+                    float gdot = 0.0f;
+                    for (std::size_t d = d0; d < d1; ++d)
+                        gdot += qv[d] * static_cast<float>(static_cast<std::int8_t>(kv_code_pool[cb + d]));
+                    dot += gdot * sc;
+                }
+                sum += sycl::exp(dot * scale - max_s);
+            }
+            const float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+            for (std::size_t d = 0; d < head_dim; ++d) {
+                const std::size_t g = d >> 6;
+                float acc = 0.0f;
+                for (std::size_t kp = 0; kp <= q_pos; ++kp) {
+                    const std::size_t phys = static_cast<std::size_t>(bt[kp / page_tokens]);
+                    const std::size_t off = kp % page_tokens;
+                    const std::size_t cb = phys * code_page + layer * code_layer + code_half + off * kv_dim + kv_h * head_dim;
+                    const std::size_t sb = phys * scale_page + layer * scale_layer + scale_half + off * scale_tok + kv_h * ng;
+                    const float sc = static_cast<float>(sp[sb + g]);
+                    const std::size_t kcb = phys * code_page + layer * code_layer + off * kv_dim + kv_h * head_dim;
+                    const std::size_t ksb = phys * scale_page + layer * scale_layer + off * scale_tok + kv_h * ng;
+                    float dot = 0.0f;
+                    for (std::size_t gg = 0; gg < ng; ++gg) {
+                        const float ksc = static_cast<float>(sp[ksb + gg]);
+                        const std::size_t d0 = gg * 64;
+                        const std::size_t d1 = std::min(head_dim, d0 + 64);
+                        float gd = 0.0f;
+                        for (std::size_t dd = d0; dd < d1; ++dd)
+                            gd += qv[dd] * static_cast<float>(static_cast<std::int8_t>(kv_code_pool[kcb + dd]));
+                        dot += gd * ksc;
+                    }
+                    const float w = sycl::exp(dot * scale - max_s);
+                    acc += w * static_cast<float>(static_cast<std::int8_t>(kv_code_pool[cb + d])) * sc;
+                }
+                reinterpret_cast<sycl::half*>(out_f16)[row * q_stride + hh * head_dim + d] =
+                    static_cast<sycl::half>(acc * inv);
+            }
+        });
+    }
+}
+
 } // namespace battlemage

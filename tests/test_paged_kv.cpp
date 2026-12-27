@@ -546,6 +546,159 @@ void test_prefix_cache_reuse(Runtime& rt) {
     BM_CHECK(rt.kv_free_pages() == rt.kv_total_pages());
 }
 
+void test_kv_q8_exactness(Runtime& rt) {
+    std::cout << "=== Test 8: KV-Q8 Quantized Paged KV Cache Exactness ===\n";
+    rt.set_kv_quant(KVQuantMode::FP16);
+    BM_CHECK(rt.init_kv_cache(16, 4));
+    int seq_fp16 = rt.create_sequence();
+    BM_CHECK(seq_fp16 >= 0);
+    std::vector<std::vector<float>> out_fp16;
+    const std::vector<std::int32_t> prompt = {1, 5, 12, 7, 3, 9, 4, 11, 2, 6, 10, 13, 8, 14, 15, 5};
+    BM_CHECK(rt.forward_batch_paged({{seq_fp16}, {prompt}}, out_fp16));
+    std::vector<float> fp16_logits = out_fp16[0];
+    rt.free_sequence(seq_fp16);
+
+    rt.set_kv_quant(KVQuantMode::Q8);
+    BM_CHECK(rt.init_kv_cache(16, 4));
+    int seq_q8 = rt.create_sequence();
+    BM_CHECK(seq_q8 >= 0);
+    std::vector<std::vector<float>> out_q8;
+    BM_CHECK(rt.forward_batch_paged({{seq_q8}, {prompt}}, out_q8));
+    std::vector<float> q8_logits = out_q8[0];
+    rt.free_sequence(seq_q8);
+
+    float err = 0.0f, max_ref = 0.0f;
+    for (std::size_t i = 0; i < fp16_logits.size(); ++i) {
+        err = std::max(err, std::fabs(fp16_logits[i] - q8_logits[i]));
+        max_ref = std::max(max_ref, std::fabs(fp16_logits[i]));
+    }
+    int top1 = argmax(fp16_logits);
+    int top2 = -1;
+    for (int i = 0; i < static_cast<int>(fp16_logits.size()); ++i) {
+        if (i == top1) continue;
+        if (top2 < 0 || fp16_logits[i] > fp16_logits[top2]) top2 = i;
+    }
+    float margin = top2 >= 0 ? (fp16_logits[top1] - fp16_logits[top2]) : 1e9f;
+    std::cout << "KV-Q8 vs KV-FP16 paged parity: prefill max_err=" << err
+              << " (max_ref=" << max_ref << ", argmax=" << argmax(q8_logits) << "/" << top1
+              << ", margin=" << margin << ")\n";
+    BM_CHECK(err < 0.5f + 0.15f * max_ref);
+    if (margin > 2.0f * err + 0.05f) BM_CHECK(argmax(q8_logits) == top1);
+}
+
+#ifdef BATTLEMAGE_USE_SYCL
+void test_kv_q8_model_parity(const std::filesystem::path& path, const char* label) {
+    Runtime rt;
+    BM_CHECK(rt.load_model(path.string()));
+    rt.set_use_gpu(true);
+    BM_CHECK(rt.using_gpu());
+
+    // Exercises: short prompt (<=8 rows -> split-K decode kernel), decode steps (1 row),
+    // long appended chunk (>8 rows -> prefill kernel), and batched decode (2 rows).
+    const std::vector<std::vector<std::int32_t>> segments = {
+        {1, 5, 12, 7, 3, 9},
+        {4},
+        {11},
+        {2, 8, 13, 6, 10, 14, 15, 5, 9, 3, 12, 1},
+        {7},
+    };
+    auto run_plan = [&](KVQuantMode mode) {
+        rt.set_kv_quant(mode);
+        BM_CHECK(rt.init_kv_cache(64, 16));
+        int seq = rt.create_sequence();
+        BM_CHECK(seq >= 0);
+        std::vector<std::vector<float>> logits;
+        for (const auto& seg : segments) {
+            std::vector<std::vector<float>> out;
+            BM_CHECK(rt.forward_batch_paged({{seq}, {seg}}, out));
+            logits.push_back(out[0]);
+        }
+        rt.free_sequence(seq);
+
+        int s1 = rt.create_sequence();
+        int s2 = rt.create_sequence();
+        std::vector<std::vector<float>> out_b;
+        BM_CHECK(rt.forward_batch_paged({{s1, s2}, {{1, 5, 12}, {7, 3, 9, 4}}}, out_b));
+        logits.push_back(out_b[0]);
+        logits.push_back(out_b[1]);
+        for (int st = 0; st < 2; ++st) {
+            BM_CHECK(rt.forward_batch_paged({{s1, s2}, {{6}, {10}}}, out_b));
+            logits.push_back(out_b[0]);
+            logits.push_back(out_b[1]);
+        }
+        rt.free_sequence(s1);
+        rt.free_sequence(s2);
+        BM_CHECK(rt.kv_free_pages() == rt.kv_total_pages());
+        return logits;
+    };
+
+    auto fp16 = run_plan(KVQuantMode::FP16);
+    auto q8 = run_plan(KVQuantMode::Q8);
+    BM_CHECK(fp16.size() == q8.size());
+
+    float worst_err = 0.0f;
+    for (std::size_t i = 0; i < fp16.size(); ++i) {
+        float max_ref = 0.0f, err = 0.0f;
+        int t1 = argmax(fp16[i]);
+        int t2 = -1;
+        for (std::size_t j = 0; j < fp16[i].size(); ++j) {
+            BM_CHECK(std::isfinite(q8[i][j]));
+            err = std::max(err, std::fabs(fp16[i][j] - q8[i][j]));
+            max_ref = std::max(max_ref, std::fabs(fp16[i][j]));
+            if (static_cast<int>(j) != t1 && (t2 < 0 || fp16[i][j] > fp16[i][t2])) t2 = static_cast<int>(j);
+        }
+        float margin = t2 >= 0 ? (fp16[i][t1] - fp16[i][t2]) : 1e9f;
+        worst_err = std::max(worst_err, err);
+        const bool am_ok = (argmax(q8[i]) == t1) || (margin <= 2.0f * err + 0.05f);
+        std::cout << "  " << label << " step " << i << ": max_err=" << err
+                  << " max_ref=" << max_ref << " argmax=" << argmax(q8[i]) << "/" << t1
+                  << (am_ok ? " OK" : " MISMATCH") << "\n";
+        BM_CHECK(err < 0.5f + 0.15f * max_ref);
+        BM_CHECK(am_ok);
+    }
+    std::cout << label << " KV-Q8 parity OK (prefill + decode + batch), worst_err=" << worst_err << "\n";
+}
+
+void test_kv_q8_prefix_cache() {
+    auto path = std::filesystem::temp_directory_path() / "battlemage_v07_kvq8_pfx.gguf";
+    write_tiny_gguf(path, 64, 256, 2, 4, 2, 256, 256);
+    Runtime rt;
+    BM_CHECK(rt.load_model(path.string()));
+    rt.set_use_gpu(true);
+    rt.set_kv_quant(KVQuantMode::Q8);
+    BM_CHECK(rt.init_kv_cache(32, 4));
+
+    const std::vector<std::int32_t> pa = {1, 5, 12, 7};
+    const std::vector<std::int32_t> pb = {1, 5, 12, 7, 3, 9, 4, 11};
+    int seq_c = rt.create_sequence();
+    std::vector<std::vector<float>> out_c;
+    BM_CHECK(rt.forward_batch_paged({{seq_c}, {pb}}, out_c));
+    int seq_a = rt.create_sequence();
+    std::vector<std::vector<float>> out_a;
+    BM_CHECK(rt.forward_batch_paged({{seq_a}, {pa}}, out_a));
+    rt.commit_prefix_cache(seq_a, pa);
+    rt.free_sequence(seq_a);
+
+    int seq_b = rt.create_sequence();
+    const std::size_t shared = rt.reuse_prefix_cache(seq_b, pb);
+    BM_CHECK(shared == pa.size());
+    std::vector<std::int32_t> suffix(pb.begin() + static_cast<std::ptrdiff_t>(shared), pb.end());
+    std::vector<std::vector<float>> out_b;
+    BM_CHECK(rt.forward_batch_paged({{seq_b}, {suffix}}, out_b));
+    float err = max_abs_err(out_c[0], out_b[0]);
+    std::cout << "KV-Q8 prefix cache reuse: shared=" << shared << " max_err=" << err
+              << " argmax=" << argmax(out_b[0]) << "/" << argmax(out_c[0]) << "\n";
+    BM_CHECK(err < 2e-2f);
+    BM_CHECK(argmax(out_b[0]) == argmax(out_c[0]));
+    rt.free_sequence(seq_b);
+    rt.free_sequence(seq_c);
+    rt.clear_prefix_cache();
+    BM_CHECK(rt.kv_free_pages() == rt.kv_total_pages());
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -571,7 +724,25 @@ int main() {
 #endif
         test_flash_decode_d64_parity();
         test_flash_decode_d128_parity();
+        test_kv_q8_exactness(rt);
         test_prefix_cache_reuse(rt);
+#ifdef BATTLEMAGE_USE_SYCL
+        {
+            auto p64 = std::filesystem::temp_directory_path() / "battlemage_v07_kvq8_d64.gguf";
+            write_tiny_gguf(p64, 64, 256, 2, 4, 2, 256, 256);
+            test_kv_q8_model_parity(p64, "D=64");
+            std::error_code ec;
+            std::filesystem::remove(p64, ec);
+        }
+        {
+            auto p128 = std::filesystem::temp_directory_path() / "battlemage_v07_kvq8_d128.gguf";
+            write_tiny_gguf(p128, 64, 512, 2, 4, 2, 512, 256);
+            test_kv_q8_model_parity(p128, "D=128");
+            std::error_code ec;
+            std::filesystem::remove(p128, ec);
+        }
+        test_kv_q8_prefix_cache();
+#endif
 
         std::error_code ec;
         std::filesystem::remove(tmp_path, ec);

@@ -6,7 +6,7 @@
 #include <string>
 
 int main(int argc, char** argv) {
-    std::cout << "Battlemage LLM Inference Engine v0.6.0 (Intel Arc Battlemage Xe2-HPG)\n";
+    std::cout << "Battlemage LLM Inference Engine v0.7.0 (Intel Arc Battlemage Xe2-HPG)\n";
     std::cout << "--------------------------------------------------------\n";
 
     std::string model_path = "models/example.gguf";
@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
     bool force_cpu = false;
     bool chat_mode = false;
     bool show_tokens = false;
+    bool kv_q8 = false;
     float temperature = 0.0f; // default greedy for deterministic quality
     float top_p = 0.9f;
     std::size_t ctx_tokens = 0;
@@ -38,6 +39,7 @@ int main(int argc, char** argv) {
         else if (arg == "--info") info_only = true;
         else if (arg == "--cpu") force_cpu = true;
         else if (arg == "--show-tokens") show_tokens = true;
+        else if (arg == "--kv-q8") kv_q8 = true;
         else if (arg == "--quant" && i + 1 < argc) {
             std::string q = argv[++i];
             if (q == "fp16") qmode = battlemage::QuantMode::FP16;
@@ -66,9 +68,11 @@ int main(int argc, char** argv) {
     battlemage::Runtime rt;
     rt.set_use_gpu(!force_cpu);
     rt.set_quant_mode(qmode);
+    rt.set_kv_quant(kv_q8 ? battlemage::KVQuantMode::Q8 : battlemage::KVQuantMode::FP16);
     std::cout << "Backend: "
               << (rt.using_gpu() ? "Intel Battlemage GPU (SYCL/XMX)" : "CPU Reference")
-              << " | Quant: " << battlemage::quant_mode_name(qmode) << "\n";
+              << " | Quant: " << battlemage::quant_mode_name(qmode)
+              << " | KV: " << (kv_q8 ? "KV-Q8" : "FP16") << "\n";
 
     if (!rt.load_model(model_path)) {
         std::cerr << "Failed to load model: " << model_path << "\n";

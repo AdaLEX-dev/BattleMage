@@ -22,6 +22,11 @@ enum class QuantMode {
     Q3,
 };
 
+enum class KVQuantMode {
+    FP16,
+    Q8,
+};
+
 inline const char* quant_mode_name(QuantMode mode) {
     switch (mode) {
         case QuantMode::FP16: return "FP16";
@@ -52,6 +57,11 @@ public:
     void set_quant_mode(QuantMode mode);
     QuantMode quant_mode() const { return quant_mode_; }
     std::size_t gpu_weight_bytes() const;
+    std::size_t kv_cache_bytes() const;
+
+    // Paged KV cache mode (FP16 or KV-Q8: int8 codes + fp16 scales per 64-dim group)
+    void set_kv_quant(KVQuantMode mode);
+    KVQuantMode kv_quant() const { return kv_quant_; }
 
     // Paged KV cache & multi-sequence session management (M5)
     bool init_kv_cache(std::size_t max_pages, std::size_t page_tokens = 16);
@@ -135,6 +145,9 @@ private:
     std::unique_ptr<GPUModelWeights> gpu_weights_;
     std::unique_ptr<GPUWorkspace> gpu_workspace_;
     std::unique_ptr<KVCache> kv_cache_;
+    std::unique_ptr<Buffer> kv_q8_scales_;
+    std::size_t kv_q8_scale_page_bytes_ = 0;
+    std::size_t kv_q8_ng_ = 1;
     std::map<int, SequenceState> sequences_;
     std::map<std::string, Tensor> cpu_weight_cache_;
     std::vector<PrefixEntry> prefix_cache_;
@@ -146,6 +159,7 @@ private:
     bool model_loaded_ = false;
     bool use_gpu_ = true;
     QuantMode quant_mode_ = QuantMode::FP16;
+    KVQuantMode kv_quant_ = KVQuantMode::FP16;
 
     bool ensure_gpu_weights();
     bool ensure_kv_cache();

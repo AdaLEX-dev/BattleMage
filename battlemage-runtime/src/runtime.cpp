@@ -444,6 +444,13 @@ void Runtime::set_quant_mode(QuantMode mode) {
     }
 }
 
+void Runtime::set_kv_quant(KVQuantMode mode) {
+    if (kv_quant_ != mode) {
+        kv_quant_ = mode;
+        reset_kv_cache();
+    }
+}
+
 std::size_t Runtime::gpu_weight_bytes() const {
 #ifdef BATTLEMAGE_USE_SYCL
     return gpu_weights_ ? gpu_weights_->total_bytes : 0;
@@ -452,10 +459,18 @@ std::size_t Runtime::gpu_weight_bytes() const {
 #endif
 }
 
+std::size_t Runtime::kv_cache_bytes() const {
+    if (!kv_cache_) return 0;
+    const std::size_t code_bytes = kv_cache_->num_pages() * kv_cache_->page_size();
+    return code_bytes + kv_q8_scale_page_bytes_ * kv_cache_->num_pages();
+}
+
 void Runtime::reset_kv_cache() {
     clear_prefix_cache();
     sequences_.clear();
     kv_cache_.reset();
+    kv_q8_scales_.reset();
+    kv_q8_scale_page_bytes_ = 0;
 }
 
 void Runtime::clear_prefix_cache() {
@@ -554,15 +569,31 @@ bool Runtime::init_kv_cache(std::size_t max_pages, std::size_t page_tokens) {
     const std::int64_t head_dim = embd_dim / n_heads;
     const std::size_t kv_dim = static_cast<std::size_t>(n_kv_heads * head_dim);
 
+    sequences_.clear();
+    clear_prefix_cache();
+    prefix_cache_.clear();
+    kv_q8_scales_.reset();
+    kv_q8_scale_page_bytes_ = 0;
+    kv_q8_ng_ = (static_cast<std::size_t>(head_dim) + 63u) / 64u;
+    if (kv_q8_ng_ == 0) kv_q8_ng_ = 1;
+    kv_page_tokens_ = page_tokens;
+
+    if (kv_quant_ == KVQuantMode::Q8) {
+        const std::size_t code_page_bytes =
+            static_cast<std::size_t>(n_layers) * 2u * page_tokens * kv_dim * sizeof(std::uint8_t);
+        const std::size_t scale_page_bytes =
+            static_cast<std::size_t>(n_layers) * 2u * page_tokens *
+            static_cast<std::size_t>(n_kv_heads) * kv_q8_ng_ * sizeof(std::uint16_t);
+        kv_q8_scale_page_bytes_ = scale_page_bytes;
+        kv_cache_ = std::make_unique<KVCache>(max_pages * code_page_bytes, code_page_bytes);
+        kv_q8_scales_ = std::make_unique<Buffer>(max_pages * scale_page_bytes);
+        return true;
+    }
+
     // Pool layout: [max_pages, n_layers, 2 (K,V), page_tokens, kv_dim] in FP16
     const std::size_t page_bytes =
         static_cast<std::size_t>(n_layers) * 2u * page_tokens * kv_dim * sizeof(std::uint16_t);
     const std::size_t total_bytes = max_pages * page_bytes;
-
-    sequences_.clear();
-    clear_prefix_cache();
-    kv_page_tokens_ = page_tokens;
-    prefix_cache_.clear();
     kv_cache_ = std::make_unique<KVCache>(total_bytes, page_bytes);
     return true;
 }
@@ -1269,6 +1300,9 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
         auto* logits_p = static_cast<float*>(ws.logits.data());
         auto* argmax_p = static_cast<std::int32_t*>(ws.argmax_out.data());
         auto* kv_pool_p = static_cast<std::uint16_t*>(kv_cache_->pool_base());
+        const bool kv_q8 = (kv_quant_ == KVQuantMode::Q8 && kv_q8_scales_ != nullptr);
+        auto* kv_code_p = static_cast<std::uint8_t*>(kv_cache_->pool_base());
+        auto* kv_scale_p = kv_q8 ? static_cast<std::uint16_t*>(kv_q8_scales_->data()) : nullptr;
 
         auto emit_kernels = [&]() {
             dispatch_embedding_from_weight(
@@ -1288,20 +1322,31 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
                 // 1 fused QKV matmul instead of 3
                 dispatch_linear_gpu(normed_f16_p, lw.wqkv, qkv_p, num_rows);
 
-                // 1 fused RoPE + direct FP16 KV cache write (also emits q_f16 for XMX prefill)
+                // 1 fused RoPE + KV cache write (FP16 or KV-Q8), also emits q_f16 for XMX prefill
                 const float* rope_freqs_p = gw.rope_freqs_buf.data()
                     ? static_cast<const float*>(gw.rope_freqs_buf.data()) : nullptr;
-                kernel_rope_qkv_and_kv_write_f16(
-                    qkv_p, q_p, kv_pool_p, pos_p, spage_p, soff_p,
-                    num_rows, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim,
-                    gw.rope_theta, is_decode_step ? nullptr : q_f16_p,
-                    rope_freqs_p, gw.rope_neox);
+                if (kv_q8) {
+                    // Q8 attention path reads f32 q_p directly, so no FP16 Q copy is needed.
+                    kernel_rope_qkv_and_kv_write_q8(
+                        qkv_p, q_p, kv_code_p, kv_scale_p, pos_p, spage_p, soff_p,
+                        num_rows, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim,
+                        gw.rope_theta, nullptr, rope_freqs_p, gw.rope_neox);
+                    kernel_paged_attention_q8_f16_out(
+                        q_p, kv_code_p, kv_scale_p, rseq_p, pos_p, bt_p, attn_out_f16_p,
+                        num_rows, bt_stride, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim);
+                } else {
+                    kernel_rope_qkv_and_kv_write_f16(
+                        qkv_p, q_p, kv_pool_p, pos_p, spage_p, soff_p,
+                        num_rows, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim,
+                        gw.rope_theta, is_decode_step ? nullptr : q_f16_p,
+                        rope_freqs_p, gw.rope_neox);
 
-                // FlashAttention-2 XMX (prefill) / FlashDecoding Split-K (decode), direct FP16 output
-                kernel_paged_attention_f16_out(
-                    q_p, kv_pool_p, rseq_p, pos_p, bt_p, attn_out_f16_p,
-                    num_rows, bt_stride, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim,
-                    is_decode_step ? nullptr : q_f16_p);
+                    // FlashAttention-2 XMX (prefill) / FlashDecoding Split-K (decode), direct FP16 output
+                    kernel_paged_attention_f16_out(
+                        q_p, kv_pool_p, rseq_p, pos_p, bt_p, attn_out_f16_p,
+                        num_rows, bt_stride, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim,
+                        is_decode_step ? nullptr : q_f16_p);
+                }
 
                 dispatch_linear_gpu(attn_out_f16_p, lw.wo, attn_proj_p, num_rows);
 
@@ -1430,7 +1475,7 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
     }
 #endif
 
-    // CPU reference paged KV path (identical layout & semantics)
+    // CPU reference paged KV path (identical layout & semantics; supports KV-FP16 and KV-Q8)
     const std::size_t embd_dim = static_cast<std::size_t>(model_->embedding_dim());
     const std::size_t n_layers = static_cast<std::size_t>(model_->n_layers());
     const std::size_t n_heads = static_cast<std::size_t>(model_->n_heads());
@@ -1438,9 +1483,15 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
         model_->n_kv_heads() > 0 ? model_->n_kv_heads() : model_->n_heads());
     const std::size_t head_dim = embd_dim / n_heads;
     const std::size_t kv_dim = n_kv_heads * head_dim;
+    const bool kv_q8 = (kv_quant_ == KVQuantMode::Q8 && kv_q8_scales_ != nullptr);
     const std::size_t kv_half_stride = page_tokens * kv_dim;
     const std::size_t layer_stride = 2 * kv_half_stride;
     const std::size_t page_stride = n_layers * layer_stride;
+    const std::size_t q8_ng = kv_q8_ng_;
+    const std::size_t q8_scale_tok = n_kv_heads * q8_ng;
+    const std::size_t q8_scale_half = page_tokens * q8_scale_tok;
+    const std::size_t q8_scale_layer = 2 * q8_scale_half;
+    const std::size_t q8_scale_page = n_layers * q8_scale_layer;
     const std::size_t gqa_group = n_heads / n_kv_heads;
 
     const auto* embd_t = model_->get_tensor("token_embd.weight");
@@ -1452,6 +1503,8 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
     const float rms_eps = model_->rms_norm_eps();
 
     auto* kv_pool_u16 = static_cast<std::uint16_t*>(kv_cache_->pool_base());
+    auto* kv_code_u8 = static_cast<std::uint8_t*>(kv_cache_->pool_base());
+    auto* kv_scale_u16 = kv_q8 ? static_cast<std::uint16_t*>(kv_q8_scales_->data()) : nullptr;
 
     std::vector<float> hidden(num_rows * embd_dim, 0.0f);
     for (std::size_t r = 0; r < num_rows; ++r) {
@@ -1519,14 +1572,41 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
             }
         }
 
-        // Write K/V to paged FP16 pool
+        // Write K/V to paged pool (FP16 or KV-Q8)
         for (std::size_t r = 0; r < num_rows; ++r) {
             const std::size_t phys_page = static_cast<std::size_t>(flat_slot_pages[r]);
             const std::size_t offset = static_cast<std::size_t>(flat_slot_offsets[r]);
-            const std::size_t base = phys_page * page_stride + layer * layer_stride + offset * kv_dim;
-            for (std::size_t d = 0; d < kv_dim; ++d) {
-                kv_pool_u16[base + d] = f32_to_fp16_bits(k[r * kv_dim + d]);
-                kv_pool_u16[base + kv_half_stride + d] = f32_to_fp16_bits(v[r * kv_dim + d]);
+            if (kv_q8) {
+                const std::size_t cbase = phys_page * page_stride + layer * layer_stride + offset * kv_dim;
+                const std::size_t sbase = phys_page * q8_scale_page + layer * q8_scale_layer + offset * q8_scale_tok;
+                for (int is_v = 0; is_v < 2; ++is_v) {
+                    const float* src = (is_v == 0 ? &k[r * kv_dim] : &v[r * kv_dim]);
+                    std::uint8_t* cdst = kv_code_u8 + cbase + static_cast<std::size_t>(is_v) * kv_half_stride;
+                    std::uint16_t* sdst = kv_scale_u16 + sbase + static_cast<std::size_t>(is_v) * q8_scale_half;
+                    for (std::size_t h = 0; h < n_kv_heads; ++h) {
+                        const float* hv = src + h * head_dim;
+                        for (std::size_t g = 0; g < q8_ng; ++g) {
+                            const std::size_t d0 = g * 64;
+                            const std::size_t d1 = std::min(head_dim, d0 + 64);
+                            float amax = 0.0f;
+                            for (std::size_t d = d0; d < d1; ++d) amax = std::max(amax, std::fabs(hv[d]));
+                            const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+                            const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+                            sdst[h * q8_ng + g] = f32_to_fp16_bits(sc);
+                            for (std::size_t d = d0; d < d1; ++d) {
+                                int qv = static_cast<int>(std::lround(hv[d] * inv));
+                                qv = std::clamp(qv, -127, 127);
+                                cdst[h * head_dim + d] = static_cast<std::uint8_t>(static_cast<std::int8_t>(qv));
+                            }
+                        }
+                    }
+                }
+            } else {
+                const std::size_t base = phys_page * page_stride + layer * layer_stride + offset * kv_dim;
+                for (std::size_t d = 0; d < kv_dim; ++d) {
+                    kv_pool_u16[base + d] = f32_to_fp16_bits(k[r * kv_dim + d]);
+                    kv_pool_u16[base + kv_half_stride + d] = f32_to_fp16_bits(v[r * kv_dim + d]);
+                }
             }
         }
 
@@ -1545,10 +1625,25 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
                 for (std::size_t kp = 0; kp <= q_pos; ++kp) {
                     const std::size_t phys = static_cast<std::size_t>(bt[kp / page_tokens]);
                     const std::size_t off = kp % page_tokens;
-                    const std::size_t base = phys * page_stride + layer * layer_stride + off * kv_dim + kv_h * head_dim;
                     float dot = 0.0f;
-                    for (std::size_t d = 0; d < head_dim; ++d) {
-                        dot += qv[d] * fp16_bits_to_f32(kv_pool_u16[base + d]);
+                    if (kv_q8) {
+                        const std::size_t cb = phys * page_stride + layer * layer_stride + off * kv_dim + kv_h * head_dim;
+                        const std::size_t sb = phys * q8_scale_page + layer * q8_scale_layer + off * q8_scale_tok + kv_h * q8_ng;
+                        for (std::size_t g = 0; g < q8_ng; ++g) {
+                            const float sc = fp16_bits_to_f32(kv_scale_u16[sb + g]);
+                            const std::size_t d0 = g * 64;
+                            const std::size_t d1 = std::min(head_dim, d0 + 64);
+                            float gdot = 0.0f;
+                            for (std::size_t d = d0; d < d1; ++d) {
+                                gdot += qv[d] * static_cast<float>(static_cast<std::int8_t>(kv_code_u8[cb + d]));
+                            }
+                            dot += gdot * sc;
+                        }
+                    } else {
+                        const std::size_t base = phys * page_stride + layer * layer_stride + off * kv_dim + kv_h * head_dim;
+                        for (std::size_t d = 0; d < head_dim; ++d) {
+                            dot += qv[d] * fp16_bits_to_f32(kv_pool_u16[base + d]);
+                        }
                     }
                     float sc = dot * scale;
                     scores[kp] = sc;
@@ -1561,15 +1656,35 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
                 }
                 float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
                 float* ov = &attn_out[r * embd_dim + h * head_dim];
-                for (std::size_t d = 0; d < head_dim; ++d) {
-                    float acc = 0.0f;
+                if (kv_q8) {
+                    std::fill(ov, ov + head_dim, 0.0f);
                     for (std::size_t kp = 0; kp <= q_pos; ++kp) {
                         const std::size_t phys = static_cast<std::size_t>(bt[kp / page_tokens]);
                         const std::size_t off = kp % page_tokens;
-                        const std::size_t vb = phys * page_stride + layer * layer_stride + kv_half_stride + off * kv_dim + kv_h * head_dim;
-                        acc += scores[kp] * fp16_bits_to_f32(kv_pool_u16[vb + d]);
+                        const std::size_t cb = phys * page_stride + layer * layer_stride + kv_half_stride + off * kv_dim + kv_h * head_dim;
+                        const std::size_t sb = phys * q8_scale_page + layer * q8_scale_layer + q8_scale_half + off * q8_scale_tok + kv_h * q8_ng;
+                        const float p = scores[kp];
+                        for (std::size_t g = 0; g < q8_ng; ++g) {
+                            const float sc = fp16_bits_to_f32(kv_scale_u16[sb + g]);
+                            const std::size_t d0 = g * 64;
+                            const std::size_t d1 = std::min(head_dim, d0 + 64);
+                            for (std::size_t d = d0; d < d1; ++d) {
+                                ov[d] += p * static_cast<float>(static_cast<std::int8_t>(kv_code_u8[cb + d])) * sc;
+                            }
+                        }
                     }
-                    ov[d] = acc * inv;
+                    for (std::size_t d = 0; d < head_dim; ++d) ov[d] *= inv;
+                } else {
+                    for (std::size_t d = 0; d < head_dim; ++d) {
+                        float acc = 0.0f;
+                        for (std::size_t kp = 0; kp <= q_pos; ++kp) {
+                            const std::size_t phys = static_cast<std::size_t>(bt[kp / page_tokens]);
+                            const std::size_t off = kp % page_tokens;
+                            const std::size_t vb = phys * page_stride + layer * layer_stride + kv_half_stride + off * kv_dim + kv_h * head_dim;
+                            acc += scores[kp] * fp16_bits_to_f32(kv_pool_u16[vb + d]);
+                        }
+                        ov[d] = acc * inv;
+                    }
                 }
             }
         }

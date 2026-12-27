@@ -210,4 +210,37 @@ void kernel_paged_attention_f16_out(const float* q, const std::uint16_t* kv_pool
                                     std::size_t head_dim,
                                     const std::uint16_t* q_f16 = nullptr);
 
+// ----- v0.7: Quantized Paged KV Cache (KV-Q8: int8 codes + fp16 scale per 64-dim group) -----
+// Pool layout per page (bytes):
+//   [codes:  n_layers * 2 * page_tokens * kv_dim  (int8)]
+//   [scales: n_layers * 2 * page_tokens * n_kv_heads * ng * 2  (fp16)], ng = ceil(head_dim / 64)
+// Fused RoPE on Q (writes q_out / optional q_out_f16) + group-quantized KV-Q8 cache write.
+void kernel_rope_qkv_and_kv_write_q8(const float* qkv, float* q_out,
+                                     std::uint8_t* kv_code_pool,
+                                     std::uint16_t* kv_scale_pool,
+                                     const std::int32_t* positions,
+                                     const std::int32_t* slot_pages,
+                                     const std::int32_t* slot_offsets,
+                                     std::size_t num_rows, std::size_t layer,
+                                     std::size_t n_layers, std::size_t page_tokens,
+                                     std::size_t n_heads, std::size_t n_kv_heads,
+                                     std::size_t head_dim, float rope_theta = 10000.0f,
+                                     std::uint16_t* q_out_f16 = nullptr,
+                                     const float* rope_freqs = nullptr,
+                                     bool neox = false);
+
+// Direct INT8-reading PagedAttention writing FP16 output.
+void kernel_paged_attention_q8_f16_out(const float* q,
+                                       const std::uint8_t* kv_code_pool,
+                                       const std::uint16_t* kv_scale_pool,
+                                       const std::int32_t* row_seq_ids,
+                                       const std::int32_t* row_positions,
+                                       const std::int32_t* block_tables,
+                                       std::uint16_t* out_f16,
+                                       std::size_t num_rows, std::size_t max_pages_per_seq,
+                                       std::size_t layer, std::size_t n_layers,
+                                       std::size_t page_tokens,
+                                       std::size_t n_heads, std::size_t n_kv_heads,
+                                       std::size_t head_dim);
+
 } // namespace battlemage
