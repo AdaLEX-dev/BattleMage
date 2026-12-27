@@ -39,6 +39,7 @@ void dequantize_gguf_q4_0(const std::uint8_t* block_data, float* out);
 void dequantize_gguf_q4_1(const std::uint8_t* block_data, float* out);
 void dequantize_gguf_q8_0(const std::uint8_t* block_data, float* out);
 void dequantize_gguf_q4_k(const std::uint8_t* block_data, float* out);
+void dequantize_gguf_q5_k(const std::uint8_t* block_data, float* out);
 void dequantize_gguf_q6_k(const std::uint8_t* block_data, float* out);
 
 // Generic dequantizer: takes a TensorInfo (from GGUF) and raw bytes, produces F32 tensor
@@ -75,6 +76,9 @@ struct QuantizedQ4 {
 };
 
 QuantizedQ4 quantize_matrix_bmg_q4(const float* w, std::size_t rows, std::size_t cols);
+// Bit-exact direct transcoder: GGUF Q4_0 (18B/block) -> BMG-Q4 (16B uint4 + FP16 scale)
+// Zero float dequant/requant overhead.
+QuantizedQ4 transcode_gguf_q4_0_to_bmg_q4(const std::uint8_t* raw, std::size_t rows, std::size_t cols);
 void dequantize_matrix_bmg_q4(const QuantizedQ4& q, float* out);
 
 // BMG-Q3: Group-32 symmetric INT3 in SOA layout (3 uint32_t words = 12 bytes per group)

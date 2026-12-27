@@ -159,6 +159,40 @@ void dequantize_gguf_q4_k(const std::uint8_t* block, float* out) {
     }
 }
 
+void dequantize_gguf_q5_k(const std::uint8_t* block, float* out) {
+    // Official GGML block_q5_K: d(fp16), dmin(fp16), scales[12], qh[32], qs[128] = 176 bytes
+    const float d = fp16_to_f32(block);
+    const float dmin = fp16_to_f32(block + 2);
+    const std::uint8_t* scales = block + 4;
+    const std::uint8_t* qh = block + 16;
+    const std::uint8_t* ql = block + 48;
+    int is = 0;
+    std::uint8_t u1 = 1;
+    std::uint8_t u2 = 2;
+    for (int j = 0; j < 256; j += 64) {
+        std::uint8_t sc, m;
+        get_scale_min_k4(is + 0, scales, sc, m);
+        const float d1 = d * static_cast<float>(sc);
+        const float m1 = dmin * static_cast<float>(m);
+        get_scale_min_k4(is + 1, scales, sc, m);
+        const float d2 = d * static_cast<float>(sc);
+        const float m2 = dmin * static_cast<float>(m);
+        for (int l = 0; l < 32; ++l) {
+            const float q_lo = static_cast<float>((ql[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u));
+            out[l] = d1 * q_lo - m1;
+        }
+        for (int l = 0; l < 32; ++l) {
+            const float q_hi = static_cast<float>((ql[l] >> 4) + ((qh[l] & u2) ? 16u : 0u));
+            out[l + 32] = d2 * q_hi - m2;
+        }
+        ql += 32;
+        out += 64;
+        is += 2;
+        u1 = static_cast<std::uint8_t>(u1 << 2);
+        u2 = static_cast<std::uint8_t>(u2 << 2);
+    }
+}
+
 void dequantize_gguf_q6_k(const std::uint8_t* block, float* out) {
     const std::uint8_t* ql = block;
     const std::uint8_t* qh = block + 128;
@@ -249,6 +283,14 @@ bool dequantize_tensor(const TensorInfo& info, const std::uint8_t* raw, Tensor& 
             float* f32 = static_cast<float*>(out.data());
             for (std::size_t b = 0; b * 256 < numel; ++b) {
                 dequantize_gguf_q4_k(raw + b * 144, f32 + b * 256);
+            }
+            return true;
+        }
+        case GGMLType::Q5_K: {
+            out = Tensor(Tensor::DType::F32, info.dims);
+            float* f32 = static_cast<float*>(out.data());
+            for (std::size_t b = 0; b * 256 < numel; ++b) {
+                dequantize_gguf_q5_k(raw + b * 176, f32 + b * 256);
             }
             return true;
         }
@@ -443,6 +485,36 @@ QuantizedQ4 quantize_matrix_bmg_q4(const float* w, std::size_t rows, std::size_t
         }
     }
     return q;
+}
+
+QuantizedQ4 transcode_gguf_q4_0_to_bmg_q4(const std::uint8_t* raw, std::size_t rows, std::size_t cols) {
+    QuantizedQ4 out;
+    out.rows = rows;
+    out.cols = cols;
+    const std::size_t num_groups = rows * (cols / BMG_QUANT_GROUP);
+    out.packed.resize(num_groups * 4);
+    out.scales.resize(num_groups);
+
+    for (std::size_t g = 0; g < num_groups; ++g) {
+        const std::uint8_t* blk = raw + g * 18;
+        std::uint16_t d_bits = 0;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        out.scales[g] = d_bits;
+
+        const std::uint8_t* qs = blk + 2;
+        std::uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        for (int k = 0; k < 8; ++k) {
+            w0 |= static_cast<std::uint32_t>(qs[k] & 0x0Fu) << (k * 4);
+            w1 |= static_cast<std::uint32_t>(qs[k + 8] & 0x0Fu) << (k * 4);
+            w2 |= static_cast<std::uint32_t>(qs[k] >> 4) << (k * 4);
+            w3 |= static_cast<std::uint32_t>(qs[k + 8] >> 4) << (k * 4);
+        }
+        out.packed[g * 4 + 0] = w0;
+        out.packed[g * 4 + 1] = w1;
+        out.packed[g * 4 + 2] = w2;
+        out.packed[g * 4 + 3] = w3;
+    }
+    return out;
 }
 
 void dequantize_matrix_bmg_q4(const QuantizedQ4& q, float* out) {

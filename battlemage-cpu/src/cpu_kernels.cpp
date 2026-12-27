@@ -171,14 +171,18 @@ void CPUKernels::attention_f32(const float* q, const float* k, const float* v, f
 
 // ----- Model -----
 
+Model::Model() = default;
+Model::~Model() = default;
+
 bool Model::load_from_gguf(const std::string& path) {
-    battlemage::GGUFReader reader;
-    if (!reader.load(path)) {
+    reader_ = std::make_unique<GGUFReader>();
+    if (!reader_->load(path)) {
         std::cerr << "Model: failed to load GGUF " << path << "\n";
+        reader_.reset();
         return false;
     }
 
-    const auto& meta = reader.meta();
+    const auto& meta = reader_->meta();
 
     // Parse metadata for architecture info (supports any {arch}.* prefix, defaulting to "llama")
     std::string arch = "llama";
@@ -208,16 +212,26 @@ bool Model::load_from_gguf(const std::string& path) {
               << " rope_theta=" << rope_theta_
               << " rms_eps=" << rms_norm_eps_ << "\n";
 
-    // Load all tensors
+    tensors_.clear();
+    constexpr std::size_t LAZY_THRESHOLD_BYTES = 32ull * 1024ull * 1024ull;
+    if (reader_->file_size() > LAZY_THRESHOLD_BYTES) {
+        lazy_load_ = true;
+        std::cout << "Model: indexed " << meta.tensors.size()
+                  << " tensors (streaming mode, " << (reader_->file_size() / (1024 * 1024))
+                  << " MiB file)\n";
+        return true;
+    }
+
+    lazy_load_ = false;
+    // Eagerly load small models (unit tests / CPU reference)
     for (std::size_t i = 0; i < meta.tensors.size(); ++i) {
         const auto& ti = meta.tensors[i];
         Tensor t;
-        if (!reader.load_tensor_data(i, t)) {
+        if (!reader_->load_tensor_data(i, t)) {
             std::cerr << "Model: failed to load tensor " << ti.name << "\n";
             continue;
         }
 
-        // Convert F16, BF16, and quantized types to F32 for uniform baseline loading
         if (ti.type == GGMLType::F16) {
             Tensor f32_t(Tensor::DType::F32, ti.dims);
             const auto* src = static_cast<const std::uint16_t*>(t.data());
@@ -251,6 +265,49 @@ bool Model::load_from_gguf(const std::string& path) {
 
     std::cout << "Model: loaded " << tensors_.size() << " tensors\n";
     return true;
+}
+
+std::size_t Model::num_tensors() const {
+    if (lazy_load_ && reader_) return reader_->meta().tensors.size();
+    return tensors_.size();
+}
+
+bool Model::has_tensor(const std::string& name) const {
+    if (tensors_.find(name) != tensors_.end()) return true;
+    return reader_ && reader_->find_tensor(name) >= 0;
+}
+
+const TensorInfo* Model::get_tensor_info(const std::string& name) const {
+    if (!reader_) return nullptr;
+    int idx = reader_->find_tensor(name);
+    if (idx < 0) return nullptr;
+    return &reader_->meta().tensors[static_cast<std::size_t>(idx)];
+}
+
+bool Model::load_tensor_raw(const std::string& name, TensorInfo& info,
+                            std::vector<std::uint8_t>& raw) const {
+    if (!reader_) return false;
+    int idx = reader_->find_tensor(name);
+    if (idx < 0) return false;
+    info = reader_->meta().tensors[static_cast<std::size_t>(idx)];
+    return reader_->load_tensor_raw(static_cast<std::size_t>(idx), raw);
+}
+
+bool Model::load_tensor_f32(const std::string& name, Tensor& out) const {
+    auto it = tensors_.find(name);
+    if (it != tensors_.end()) {
+        const auto& src = it->second;
+        out = Tensor(src.dtype(), src.shape());
+        std::memcpy(out.data(), src.data(), src.byte_size());
+        return true;
+    }
+    if (!reader_) return false;
+    int idx = reader_->find_tensor(name);
+    if (idx < 0) return false;
+    const auto& ti = reader_->meta().tensors[static_cast<std::size_t>(idx)];
+    std::vector<std::uint8_t> raw;
+    if (!reader_->load_tensor_raw(static_cast<std::size_t>(idx), raw)) return false;
+    return dequantize_tensor(ti, raw.data(), out);
 }
 
 Tensor* Model::get_tensor(const std::string& name) {

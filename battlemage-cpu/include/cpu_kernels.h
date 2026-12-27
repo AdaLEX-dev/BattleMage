@@ -9,6 +9,9 @@
 
 namespace battlemage {
 
+class GGUFReader;
+struct TensorInfo;
+
 // CPU reference inference kernels (baseline correctness for M2)
 // These run on CPU; M3 ports them to Battlemage XMX/SYCL
 
@@ -50,17 +53,25 @@ public:
 // Model: collection of named tensors loaded from GGUF
 class Model {
 public:
-    Model() = default;
-    ~Model() = default;
+    Model();
+    ~Model();
 
-    // Load from GGUF file path
+    // Load from GGUF file path (auto-switches to lazy streaming for files > 32 MB)
     bool load_from_gguf(const std::string& path);
 
-    // Get tensor by name (returns nullptr if not found)
+    // Get tensor by name (returns nullptr if not found or in lazy mode)
     Tensor* get_tensor(const std::string& name);
     const Tensor* get_tensor(const std::string& name) const;
 
-    std::size_t num_tensors() const { return tensors_.size(); }
+    // Lazy/eager-unified accessors for streaming layer-by-layer GPU upload
+    bool is_lazy() const { return lazy_load_; }
+    bool has_tensor(const std::string& name) const;
+    const TensorInfo* get_tensor_info(const std::string& name) const;
+    bool load_tensor_f32(const std::string& name, Tensor& out) const;
+    bool load_tensor_raw(const std::string& name, TensorInfo& info,
+                         std::vector<std::uint8_t>& raw) const;
+
+    std::size_t num_tensors() const;
 
     // Metadata accessors
     std::int64_t ctx_len() const { return ctx_len_; }
@@ -74,6 +85,8 @@ public:
 
 private:
     std::map<std::string, Tensor> tensors_;
+    std::unique_ptr<GGUFReader> reader_;
+    bool lazy_load_ = false;
     std::int64_t ctx_len_ = 2048;
     std::int64_t embedding_dim_ = 4096;
     std::int64_t n_layers_ = 32;

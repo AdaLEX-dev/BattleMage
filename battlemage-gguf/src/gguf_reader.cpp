@@ -372,4 +372,29 @@ bool GGUFReader::load_tensor_data(std::size_t tensor_idx, Tensor& out) const {
     return true;
 }
 
+bool GGUFReader::load_tensor_raw(std::size_t tensor_idx, std::vector<std::uint8_t>& out_bytes) const {
+    if (tensor_idx >= meta_.tensors.size()) {
+        std::cerr << "GGUFReader: tensor index out of range\n";
+        return false;
+    }
+    const auto& ti = meta_.tensors[tensor_idx];
+    std::ifstream file(file_path_, std::ios::binary);
+    if (!file) {
+        std::cerr << "GGUFReader: cannot open " << file_path_ << "\n";
+        return false;
+    }
+    file.seekg(tensor_data_start_ + static_cast<std::streamoff>(ti.offset));
+    if (!file) {
+        std::cerr << "GGUFReader: seek to tensor offset failed for " << ti.name << "\n";
+        return false;
+    }
+    out_bytes.resize(ti.size_bytes);
+    if (!file.read(reinterpret_cast<char*>(out_bytes.data()),
+                   static_cast<std::streamsize>(ti.size_bytes))) {
+        std::cerr << "GGUFReader: short raw read for tensor " << ti.name << "\n";
+        return false;
+    }
+    return true;
+}
+
 } // namespace battlemage

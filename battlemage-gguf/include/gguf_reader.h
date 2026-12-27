@@ -100,6 +100,7 @@ public:
 
     bool load(const std::string& path);
     bool load_tensor_data(std::size_t tensor_idx, Tensor& out) const;
+    bool load_tensor_raw(std::size_t tensor_idx, std::vector<std::uint8_t>& out_bytes) const;
 
     const GGUFMeta& meta() const { return meta_; }
     std::size_t file_size() const { return file_size_; }

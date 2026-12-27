@@ -418,13 +418,22 @@ On `Llama-3.2-1B-Instruct-Q4_0.gguf` (`Intel Arc B580`, `reps=3`):
 
 ---
 
-## Immediate Next Steps (v0.4 — Scale to Larger Models & Frontier Features)
+## v0.4 Scaling to 3B & 8B (COMPLETE — Beats `llama.cpp` SYCL Decode & VRAM on 1B, 3B, AND 8B!)
 
-1. **Test Larger Real Models (3B / 7B / 8B / 14B)**: Benchmark `head_dim = 128` (Llama-3-8B / Qwen2.5-7B) FlashAttention-2 XMX + FlashDecoding on 12 GB Arc B580.
-2. **Quantized KV Cache (`FP8` / `Q4` pages — ExLlamaV2/V3)** to fit 32K–128K context on 12 GB VRAM.
-3. **Interactive Chat Mode + Proper BPE Tokenizer** in `tools/main.cpp` (real English chat on Arc B580!).
-4. **Fused W4A16 / INT8-XMX Prefill (`74.9 TOPS`)** to push reading speed past `20,000+ tok/s`.
-5. **MoE Hot-Expert VRAM Pool + RAM Overflow (Strata/KTransformers)** & **Speculative Verify Windows (Basalt)**.
+Streaming layer-by-layer GGUF loader (`0.27 s` index time, `< 500 MB` RAM) + bit-exact `Q4_0 → BMG-Q4` transcoder + `Q5_K` dequant + quantized untied `token_embd` + `D=128` parity (`0.00` error):
+- **Llama 3.2 1B (`Q4_0`)**: `BMG-Q4` **`398.7`** vs `llama.cpp` `329.6 tok/s` writing (**+21%**), **`14,831`** vs `13,887 tok/s` reading (**+7%**), **`663`** vs `730 MiB` VRAM (**-9%**).
+- **Llama 3.2 3B (`Q4_0`, `D=128`)**: `BMG-Q4` **`163.0`** (`Q3: 185.7`) vs `llama.cpp` `138.6 tok/s` writing (**+18%**), `4,665` vs `4,705 tok/s` reading (**99% tied**), **`1,724`** (`Q3: 1,341`) vs `1,823 MiB` VRAM (**-5%**).
+- **Llama 3.1 8B (`Q4_K_M`, `D=128`)**: `BMG-Q4` **`81.7`** (`Q3: 95.2`) vs `llama.cpp` `78.1 tok/s` writing (**+5%** / **+22% on Q3**), `2,231` vs `2,952 tok/s` reading (`76%`), **`4,309`** (`Q3: 3,351`) vs `4,685 MiB` VRAM (**-8%**).
+- **Verified**: `build-sycl/` **`9/9` passed** (`D=64` & `D=128` FlashAttn-2 XMX + FlashDecode + Graph parity: `0.00` error); `build/` CPU `-Werror` **`7/7` passed**.
+
+---
+
+## Immediate Next Steps (v0.5 — Push 8B Reading Past `llama.cpp` & Real Chat)
+
+1. **8B Prefill Optimization (`2,231 → 3,500+ tok/s`)**: Profile `4096×14336` FFN GEMM & `D=128` `FlashAttn2XMXKernel` (tune `Q_PER_SG`/`BQ` + `joint_matrix_prefetch`) and explore fused INT8 XMX (`74.9 TOPS`) prefill.
+2. **Quantized KV Cache (`FP8` / `Q4` pages — ExLlamaV2/V3)** to fit 32K–128K context on 12 GB Arc B580.
+3. **Interactive Chat Mode + Proper BPE Tokenizer** in `tools/main.cpp` (real English chat on 1B/3B/8B!).
+4. **MoE Hot-Expert VRAM Pool + RAM Overflow (Strata/KTransformers)** & **Speculative Verify Windows (Basalt)**.
 
 ---
 

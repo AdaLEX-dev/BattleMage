@@ -48,6 +48,29 @@ const Tensor* find_lm_head_tensor(const Model& model) {
 }
 
 #ifdef BATTLEMAGE_USE_SYCL
+std::string resolve_layer_tensor_name(const Model& model,
+                                      std::int64_t layer,
+                                      const char* std_suffix,
+                                      const char* legacy_suffix) {
+    std::string std_name = "blk." + std::to_string(layer) + "." + std_suffix;
+    if (model.has_tensor(std_name)) return std_name;
+    std::string legacy_name = "layers." + std::to_string(layer) + "." + legacy_suffix;
+    if (model.has_tensor(legacy_name)) return legacy_name;
+    return "";
+}
+
+std::string resolve_norm_tensor_name(const Model& model) {
+    if (model.has_tensor("output_norm.weight")) return "output_norm.weight";
+    if (model.has_tensor("norm.weight")) return "norm.weight";
+    return "";
+}
+
+std::string resolve_lm_head_tensor_name(const Model& model) {
+    if (model.has_tensor("output.weight")) return "output.weight";
+    if (model.has_tensor("token_embd.weight")) return "token_embd.weight";
+    return "";
+}
+
 struct GPUWeightMatrix {
     QuantMode mode = QuantMode::FP16;
     std::size_t rows = 0;
@@ -121,30 +144,84 @@ GPUWeightMatrix upload_weight_matrix_raw(const float* src,
     return wm;
 }
 
-GPUWeightMatrix upload_weight_matrix(const Tensor& t, QuantMode requested_mode) {
-    const auto& shape = t.shape();
-    const std::size_t rows = static_cast<std::size_t>(shape.size() >= 1 ? shape[0] : 0);
-    const std::size_t cols = static_cast<std::size_t>(shape.size() >= 2 ? shape[1] : 1);
-    return upload_weight_matrix_raw(static_cast<const float*>(t.data()), rows, cols, requested_mode);
-}
+bool stream_weight_matrix(const Model& model,
+                          std::initializer_list<std::string> names,
+                          QuantMode requested_mode,
+                          GPUWeightMatrix& out,
+                          std::size_t& fp32_bytes_acc,
+                          std::size_t* out_rows = nullptr) {
+    if (names.size() == 0) return false;
 
-GPUWeightMatrix upload_concat_weight_matrices(std::initializer_list<const Tensor*> tensors,
-                                              QuantMode requested_mode) {
+    // Fast zero-dequant path: direct bit-exact GGUF Q4_0 -> BMG-Q4 transcoder!
+    bool can_transcode_q4_0 = (requested_mode == QuantMode::Q4 && model.is_lazy());
     std::size_t total_rows = 0;
     std::size_t cols = 0;
-    for (const Tensor* t : tensors) {
-        const auto& s = t->shape();
-        total_rows += static_cast<std::size_t>(s.size() >= 1 ? s[0] : 0);
-        cols = static_cast<std::size_t>(s.size() >= 2 ? s[1] : 1);
+    for (const auto& name : names) {
+        const TensorInfo* ti = model.get_tensor_info(name);
+        if (!ti || ti->dims.size() < 2) {
+            can_transcode_q4_0 = false;
+            break;
+        }
+        if (ti->type != GGMLType::Q4_0) {
+            can_transcode_q4_0 = false;
+            break;
+        }
+        const std::size_t r = static_cast<std::size_t>(ti->dims[0]);
+        const std::size_t c = static_cast<std::size_t>(ti->dims[1]);
+        if (c % BMG_QUANT_GROUP != 0) {
+            can_transcode_q4_0 = false;
+            break;
+        }
+        total_rows += r;
+        cols = c;
     }
-    std::vector<float> cat;
-    cat.reserve(total_rows * cols);
-    for (const Tensor* t : tensors) {
-        const auto n = static_cast<std::size_t>(t->numel());
-        const float* p = static_cast<const float*>(t->data());
-        cat.insert(cat.end(), p, p + n);
+
+    if (can_transcode_q4_0 && total_rows > 0 && cols > 0) {
+        std::vector<std::uint8_t> cat_raw;
+        std::size_t total_raw_bytes = 0;
+        for (const auto& name : names) {
+            total_raw_bytes += model.get_tensor_info(name)->size_bytes;
+        }
+        cat_raw.reserve(total_raw_bytes);
+        for (const auto& name : names) {
+            TensorInfo ti;
+            std::vector<std::uint8_t> raw;
+            if (!model.load_tensor_raw(name, ti, raw)) return false;
+            cat_raw.insert(cat_raw.end(), raw.begin(), raw.end());
+        }
+        auto q = transcode_gguf_q4_0_to_bmg_q4(cat_raw.data(), total_rows, cols);
+        out.mode = QuantMode::Q4;
+        out.rows = total_rows;
+        out.cols = cols;
+        out.data = Buffer(q.packed.size() * sizeof(std::uint32_t));
+        out.data.host_to_device(q.packed.data(), out.data.size());
+        out.scales = Buffer(q.scales.size() * sizeof(std::uint16_t));
+        out.scales.host_to_device(q.scales.data(), out.scales.size());
+        fp32_bytes_acc += total_rows * cols * sizeof(float);
+        if (out_rows) *out_rows = total_rows;
+        return true;
     }
-    return upload_weight_matrix_raw(cat.data(), total_rows, cols, requested_mode);
+
+    // General streaming path: load & dequantize only the 1..3 tensors needed for this matrix
+    std::vector<float> cat_f32;
+    total_rows = 0;
+    cols = 0;
+    for (const auto& name : names) {
+        Tensor t;
+        if (!model.load_tensor_f32(name, t)) return false;
+        const auto& s = t.shape();
+        const std::size_t r = static_cast<std::size_t>(s.size() >= 1 ? s[0] : 0);
+        const std::size_t c = static_cast<std::size_t>(s.size() >= 2 ? s[1] : 1);
+        total_rows += r;
+        cols = c;
+        const auto n = static_cast<std::size_t>(t.numel());
+        const float* p = static_cast<const float*>(t.data());
+        cat_f32.insert(cat_f32.end(), p, p + n);
+        fp32_bytes_acc += n * sizeof(float);
+    }
+    out = upload_weight_matrix_raw(cat_f32.data(), total_rows, cols, requested_mode);
+    if (out_rows) *out_rows = total_rows;
+    return true;
 }
 
 void dispatch_embedding_from_weight(const std::int32_t* tok_dev,
@@ -235,7 +312,7 @@ struct Runtime::GPUModelWeights {
     };
 
     bool tied_embeddings = false;
-    Buffer token_embd_f16;
+    GPUWeightMatrix token_embd;
     Buffer output_norm_f32;
     GPUWeightMatrix lm_head;
     std::vector<LayerWeights> layers;
@@ -488,16 +565,15 @@ bool Runtime::ensure_gpu_weights() {
     if (gpu_weights_) return true;
     if (!model_ || !model_loaded_ || !using_gpu()) return false;
 
-    const auto* embd_t = model_->get_tensor("token_embd.weight");
-    const auto* lm_head_t = find_lm_head_tensor(*model_);
-    const auto* norm_t = find_norm_tensor(*model_);
-    if (!tensor_as_f32(embd_t) || !tensor_as_f32(lm_head_t)) {
-        std::cerr << "Runtime GPU: token_embd.weight or lm_head missing/non-F32\n";
+    const std::string embd_name = "token_embd.weight";
+    const std::string lm_head_name = resolve_lm_head_tensor_name(*model_);
+    const std::string norm_name = resolve_norm_tensor_name(*model_);
+    if (!model_->has_tensor(embd_name) || lm_head_name.empty()) {
+        std::cerr << "Runtime GPU: token_embd.weight or lm_head missing\n";
         return false;
     }
 
     auto gw = std::make_unique<GPUModelWeights>();
-    gw->vocab_size = embd_t->shape()[0];
     gw->embd_dim = model_->embedding_dim();
     gw->n_heads = model_->n_heads();
     gw->n_kv_heads = model_->n_kv_heads() > 0 ? model_->n_kv_heads() : gw->n_heads;
@@ -506,79 +582,86 @@ bool Runtime::ensure_gpu_weights() {
     gw->rms_norm_eps = model_->rms_norm_eps();
 
     std::size_t fp32_bytes = 0;
-    auto track = [&](const Tensor& t) {
-        fp32_bytes += static_cast<std::size_t>(t.numel()) * sizeof(float);
-    };
 
-    // Deduplicate tied token_embd / lm_head (saves ~500 MiB VRAM on Llama-3.2-1B!)
-    gw->tied_embeddings = (model_->get_tensor("output.weight") == nullptr);
-    gw->lm_head = upload_weight_matrix(*lm_head_t, quant_mode_);
-    track(*lm_head_t);
+    // Deduplicate tied token_embd / lm_head (saves ~500 MiB VRAM on Llama-3.2-1B/3B!)
+    gw->tied_embeddings = !model_->has_tensor("output.weight");
+    std::size_t lm_rows = 0;
+    if (!stream_weight_matrix(*model_, {lm_head_name}, quant_mode_, gw->lm_head, fp32_bytes, &lm_rows)) {
+        std::cerr << "Runtime GPU: failed to stream lm_head (" << lm_head_name << ")\n";
+        return false;
+    }
+    gw->vocab_size = static_cast<std::int64_t>(lm_rows);
 
     if (!gw->tied_embeddings) {
-        const std::size_t en = static_cast<std::size_t>(embd_t->numel());
-        Buffer embd_f32_tmp(en * sizeof(float));
-        embd_f32_tmp.host_to_device(embd_t->data(), en * sizeof(float));
-        gw->token_embd_f16 = Buffer(en * sizeof(std::uint16_t));
-        kernel_f32_to_f16(
-            static_cast<const float*>(embd_f32_tmp.data()),
-            static_cast<std::uint16_t*>(gw->token_embd_f16.data()),
-            en);
-        device_synchronize();
-        track(*embd_t);
+        if (!stream_weight_matrix(*model_, {embd_name}, quant_mode_, gw->token_embd, fp32_bytes)) {
+            std::cerr << "Runtime GPU: failed to stream token_embd.weight\n";
+            return false;
+        }
     }
-    if (tensor_as_f32(norm_t)) {
-        gw->output_norm_f32 = upload_f32_to_device(*norm_t);
-        track(*norm_t);
+    if (!norm_name.empty()) {
+        Tensor nt;
+        if (model_->load_tensor_f32(norm_name, nt)) {
+            gw->output_norm_f32 = upload_f32_to_device(nt);
+            fp32_bytes += static_cast<std::size_t>(nt.numel()) * sizeof(float);
+        }
     }
 
     const std::int64_t n_layers = model_->n_layers();
     gw->layers.reserve(static_cast<std::size_t>(n_layers));
 
-    std::size_t total_bytes = gw->token_embd_f16.size() + gw->output_norm_f32.size() + gw->lm_head.bytes();
+    std::size_t total_bytes = gw->token_embd.bytes() + gw->output_norm_f32.size() + gw->lm_head.bytes();
     gw->max_ffn_dim = static_cast<std::size_t>(gw->embd_dim);
 
     for (std::int64_t layer = 0; layer < n_layers; ++layer) {
         GPUModelWeights::LayerWeights lw;
-        const auto* attn_norm_t = find_layer_tensor(*model_, layer, "attn_norm.weight", "attention_norm.weight");
-        const auto* wq_t = find_layer_tensor(*model_, layer, "attn_q.weight", "attention_wq.weight");
-        const auto* wk_t = find_layer_tensor(*model_, layer, "attn_k.weight", "attention_wk.weight");
-        const auto* wv_t = find_layer_tensor(*model_, layer, "attn_v.weight", "attention_wv.weight");
-        const auto* wo_t = find_layer_tensor(*model_, layer, "attn_output.weight", "attention_wo.weight");
+        const std::string attn_norm_n = resolve_layer_tensor_name(*model_, layer, "attn_norm.weight", "attention_norm.weight");
+        const std::string wq_n = resolve_layer_tensor_name(*model_, layer, "attn_q.weight", "attention_wq.weight");
+        const std::string wk_n = resolve_layer_tensor_name(*model_, layer, "attn_k.weight", "attention_wk.weight");
+        const std::string wv_n = resolve_layer_tensor_name(*model_, layer, "attn_v.weight", "attention_wv.weight");
+        const std::string wo_n = resolve_layer_tensor_name(*model_, layer, "attn_output.weight", "attention_wo.weight");
 
-        if (!tensor_as_f32(wq_t) || !tensor_as_f32(wk_t) ||
-            !tensor_as_f32(wv_t) || !tensor_as_f32(wo_t)) {
+        if (wq_n.empty() || wk_n.empty() || wv_n.empty() || wo_n.empty()) {
             std::cerr << "Runtime GPU: attention weights missing for layer " << layer << "\n";
             return false;
         }
 
-        if (tensor_as_f32(attn_norm_t)) {
-            lw.attn_norm = upload_f32_to_device(*attn_norm_t);
-            track(*attn_norm_t);
+        if (!attn_norm_n.empty()) {
+            Tensor nt;
+            if (model_->load_tensor_f32(attn_norm_n, nt)) {
+                lw.attn_norm = upload_f32_to_device(nt);
+                fp32_bytes += static_cast<std::size_t>(nt.numel()) * sizeof(float);
+            }
         }
         // Fuse [wq; wk; wv] into one matrix -> 1 launch instead of 3 per layer
-        lw.wqkv = upload_concat_weight_matrices({wq_t, wk_t, wv_t}, quant_mode_);
-        track(*wq_t); track(*wk_t); track(*wv_t);
-        lw.wo = upload_weight_matrix(*wo_t, quant_mode_); track(*wo_t);
-
-        const auto* ffn_norm_t = find_layer_tensor(*model_, layer, "ffn_norm.weight", "ffn_norm.weight");
-        const auto* w_gate_t = find_layer_tensor(*model_, layer, "ffn_gate.weight", "feed_forward_w2.weight");
-        const auto* w_up_t = find_layer_tensor(*model_, layer, "ffn_up.weight", "feed_forward_w1.weight");
-        const auto* w_down_t = find_layer_tensor(*model_, layer, "ffn_down.weight", "feed_forward_w3.weight");
-
-        if (tensor_as_f32(ffn_norm_t)) {
-            lw.ffn_norm = upload_f32_to_device(*ffn_norm_t);
-            track(*ffn_norm_t);
+        if (!stream_weight_matrix(*model_, {wq_n, wk_n, wv_n}, quant_mode_, lw.wqkv, fp32_bytes) ||
+            !stream_weight_matrix(*model_, {wo_n}, quant_mode_, lw.wo, fp32_bytes)) {
+            std::cerr << "Runtime GPU: failed streaming attention weights for layer " << layer << "\n";
+            return false;
         }
-        if (tensor_as_f32(w_gate_t) && tensor_as_f32(w_up_t) && tensor_as_f32(w_down_t)) {
-            lw.ffn_dim = w_up_t->shape()[0];
+
+        const std::string ffn_norm_n = resolve_layer_tensor_name(*model_, layer, "ffn_norm.weight", "ffn_norm.weight");
+        const std::string w_gate_n = resolve_layer_tensor_name(*model_, layer, "ffn_gate.weight", "feed_forward_w2.weight");
+        const std::string w_up_n = resolve_layer_tensor_name(*model_, layer, "ffn_up.weight", "feed_forward_w1.weight");
+        const std::string w_down_n = resolve_layer_tensor_name(*model_, layer, "ffn_down.weight", "feed_forward_w3.weight");
+
+        if (!ffn_norm_n.empty()) {
+            Tensor nt;
+            if (model_->load_tensor_f32(ffn_norm_n, nt)) {
+                lw.ffn_norm = upload_f32_to_device(nt);
+                fp32_bytes += static_cast<std::size_t>(nt.numel()) * sizeof(float);
+            }
+        }
+        if (!w_gate_n.empty() && !w_up_n.empty() && !w_down_n.empty()) {
+            std::size_t gu_rows = 0;
+            if (!stream_weight_matrix(*model_, {w_gate_n, w_up_n}, quant_mode_, lw.w_gate_up, fp32_bytes, &gu_rows) ||
+                !stream_weight_matrix(*model_, {w_down_n}, quant_mode_, lw.w_down, fp32_bytes)) {
+                std::cerr << "Runtime GPU: failed streaming FFN weights for layer " << layer << "\n";
+                return false;
+            }
+            lw.ffn_dim = static_cast<std::int64_t>(gu_rows / 2);
             if (static_cast<std::size_t>(lw.ffn_dim) > gw->max_ffn_dim) {
                 gw->max_ffn_dim = static_cast<std::size_t>(lw.ffn_dim);
             }
-            // Fuse [w_gate; w_up] into one matrix -> 1 fused Gate+Up+SwiGLU kernel for BS=1 Q4!
-            lw.w_gate_up = upload_concat_weight_matrices({w_gate_t, w_up_t}, quant_mode_);
-            track(*w_gate_t); track(*w_up_t);
-            lw.w_down = upload_weight_matrix(*w_down_t, quant_mode_); track(*w_down_t);
             lw.has_ffn = true;
         }
 
@@ -657,16 +740,10 @@ bool Runtime::forward_gpu(const std::vector<std::int32_t>& tokens, std::vector<f
     auto* ffn_down_p = static_cast<float*>(ffn_down.data());
     auto* logits_p = static_cast<float*>(logits_buf.data());
 
-    if (gw.tied_embeddings) {
-        dispatch_embedding_from_weight(
-            static_cast<const std::int32_t*>(tok_buf.data()),
-            gw.lm_head, hidden_p, seq_len);
-    } else {
-        kernel_embedding_f16_to_f32(
-            static_cast<const std::int32_t*>(tok_buf.data()),
-            static_cast<const std::uint16_t*>(gw.token_embd_f16.data()),
-            hidden_p, seq_len, embd_dim, vocab_size);
-    }
+    dispatch_embedding_from_weight(
+        static_cast<const std::int32_t*>(tok_buf.data()),
+        gw.tied_embeddings ? gw.lm_head : gw.token_embd,
+        hidden_p, seq_len);
 
     for (std::size_t layer = 0; layer < gw.layers.size(); ++layer) {
         const auto& lw = gw.layers[layer];
@@ -1052,14 +1129,9 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
         auto* kv_pool_p = static_cast<std::uint16_t*>(kv_cache_->pool_base());
 
         auto emit_kernels = [&]() {
-            if (gw.tied_embeddings) {
-                dispatch_embedding_from_weight(tok_p, gw.lm_head, hidden_p, num_rows);
-            } else {
-                kernel_embedding_f16_to_f32(
-                    tok_p,
-                    static_cast<const std::uint16_t*>(gw.token_embd_f16.data()),
-                    hidden_p, num_rows, embd_dim, vocab_size);
-            }
+            dispatch_embedding_from_weight(
+                tok_p, gw.tied_embeddings ? gw.lm_head : gw.token_embd,
+                hidden_p, num_rows);
 
             for (std::size_t layer = 0; layer < n_layers; ++layer) {
                 const auto& lw = gw.layers[layer];

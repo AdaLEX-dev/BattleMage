@@ -410,6 +410,85 @@ void test_flash_decode_d64_parity() {
     std::filesystem::remove(tmp_path, ec);
 }
 
+void test_flash_decode_d128_parity() {
+    std::cout << "=== Test 6: D=128 FlashAttn-2 XMX + FlashDecode + Graph Parity (3B/8B Head Size) ===\n";
+    constexpr int vocab_size = 64;
+    constexpr int embd_dim = 512;
+    constexpr int n_layers = 2;
+    constexpr int n_heads = 4;
+    constexpr int n_kv_heads = 2;
+    constexpr int ffn_dim = 512;
+    constexpr int ctx_len = 256;
+
+    auto tmp_path = std::filesystem::temp_directory_path() / "battlemage_v04_d128_test.gguf";
+    write_tiny_gguf(tmp_path, vocab_size, embd_dim, n_layers, n_heads, n_kv_heads, ffn_dim, ctx_len);
+
+    std::vector<std::int32_t> prompt(80);
+    for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<std::int32_t>(i % vocab_size);
+
+    Runtime cpu_rt;
+    BM_CHECK(cpu_rt.load_model(tmp_path.string()));
+    cpu_rt.set_use_gpu(false);
+    std::vector<float> cpu_all_logits;
+    BM_CHECK(cpu_rt.forward_tokens(prompt, cpu_all_logits));
+    std::vector<float> cpu_prefill_last(
+        cpu_all_logits.end() - vocab_size, cpu_all_logits.end());
+    std::vector<int> cpu_toks;
+    std::vector<std::int32_t> full_seq = prompt;
+    cpu_toks.push_back(argmax(cpu_prefill_last));
+    std::vector<float> cpu_last = cpu_prefill_last;
+    for (int step = 0; step < 5; ++step) {
+        full_seq.push_back(cpu_toks.back());
+        BM_CHECK(cpu_rt.forward_tokens(full_seq, cpu_all_logits));
+        cpu_last.assign(cpu_all_logits.end() - vocab_size, cpu_all_logits.end());
+        cpu_toks.push_back(argmax(cpu_last));
+    }
+
+#ifdef BATTLEMAGE_USE_SYCL
+    Runtime gpu_rt;
+    BM_CHECK(gpu_rt.load_model(tmp_path.string()));
+    gpu_rt.set_use_gpu(true);
+    gpu_rt.set_quant_mode(QuantMode::FP16);
+    BM_CHECK(gpu_rt.init_kv_cache(16, 16));
+
+    int gseq = gpu_rt.create_sequence();
+    std::vector<std::vector<float>> gpu_out;
+    BM_CHECK(gpu_rt.forward_batch_paged({{gseq}, {prompt}}, gpu_out));
+    float prefill_err = max_abs_err(cpu_prefill_last, gpu_out[0]);
+    std::vector<int> gpu_toks;
+    gpu_toks.push_back(argmax(gpu_out[0]));
+    for (int step = 0; step < 5; ++step) {
+        BM_CHECK(gpu_rt.forward_batch_paged({{gseq}, {{gpu_toks.back()}}}, gpu_out));
+        gpu_toks.push_back(argmax(gpu_out[0]));
+    }
+    float decode_err = max_abs_err(cpu_last, gpu_out[0]);
+    gpu_rt.free_sequence(gseq);
+
+    int gseq2 = gpu_rt.create_sequence();
+    std::vector<std::int32_t> am_tok;
+    BM_CHECK(gpu_rt.forward_batch_paged_argmax({{gseq2}, {prompt}}, am_tok));
+    std::vector<int> graph_toks;
+    graph_toks.push_back(am_tok[0]);
+    for (int step = 0; step < 5; ++step) {
+        BM_CHECK(gpu_rt.forward_batch_paged_argmax({{gseq2}, {{graph_toks.back()}}}, am_tok));
+        graph_toks.push_back(am_tok[0]);
+    }
+    gpu_rt.free_sequence(gseq2);
+
+    std::cout << "D=128 FlashAttn2+FlashDecode+Graph parity: prefill_err=" << prefill_err
+              << " decode_err=" << decode_err
+              << " graph_match=" << (graph_toks == gpu_toks ? "yes" : "NO")
+              << " cpu_match=" << (gpu_toks == cpu_toks ? "yes" : "NO") << "\n";
+    BM_CHECK(prefill_err < 2e-2f);
+    BM_CHECK(decode_err < 2e-2f);
+    BM_CHECK(graph_toks == gpu_toks);
+    BM_CHECK(gpu_toks == cpu_toks);
+#endif
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+}
+
 } // namespace
 
 int main() {
@@ -434,6 +513,7 @@ int main() {
         bench_batch_decode(rt);
 #endif
         test_flash_decode_d64_parity();
+        test_flash_decode_d128_parity();
 
         std::error_code ec;
         std::filesystem::remove(tmp_path, ec);
