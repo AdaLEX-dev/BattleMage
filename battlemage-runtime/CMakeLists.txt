@@ -1,0 +1,18 @@
+# battlemage-runtime
+# Inference loop, paged KV cache, sampling, model runner
+
+add_executable(battlemage-runtime
+    src/runtime.cpp
+)
+
+target_include_directories(battlemage-runtime PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/battlemage-runtime/include
+)
+
+target_link_libraries(battlemage-runtime PRIVATE
+    battlemage-core
+    battlemage-gguf
+    battlemage-quant
+    battlemage-kernels
+)
