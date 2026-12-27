@@ -1600,14 +1600,22 @@ bool Qwen4GpuBackend::ple_forward_step(int il, const std::int64_t* rows, int n_h
     const std::size_t bb = GGUFReader::ggml_type_block_bytes(ti->type);
     const std::size_t row_bytes = (cols / bs) * bb;
     std::vector<std::uint8_t> raw(static_cast<std::size_t>(n_heads) * row_bytes);
-    for (int h = 0; h < n_heads; ++h) {
+    // Parallelize the 16 random row reads (each may trigger a page fault on the huge PLE
+    // table on NVMe; doing them sequentially serializes ~16 disk/page-fault latencies).
+    if (!im.pool) im.pool = std::make_unique<ExpertPool>(std::max(1u, std::thread::hardware_concurrency()));
+    std::vector<int> ok(static_cast<std::size_t>(n_heads), 1);
+    im.pool->parallel_for(static_cast<std::size_t>(n_heads), [&](std::size_t h) {
         const std::int64_t r = rows[h];
-        if (r < 0) { std::memset(raw.data() + h * row_bytes, 0, row_bytes); continue; }
+        if (r < 0) { std::memset(raw.data() + h * row_bytes, 0, row_bytes); return; }
         const std::uint8_t* p = im.model->tensor_raw_ptr(
             tname, static_cast<std::uint64_t>(r) * row_bytes, row_bytes);
-        if (p) std::memcpy(raw.data() + h * row_bytes, p, row_bytes);
-        else return false;
-    }
+        if (p) {
+            std::memcpy(raw.data() + h * row_bytes, p, row_bytes);
+        } else {
+            ok[h] = 0;
+        }
+    });
+    for (int h = 0; h < n_heads; ++h) if (!ok[static_cast<std::size_t>(h)]) return false;
     // Dequantize each row with the generic dequantizer.
     TensorInfo sl = *ti;
     sl.dims = {static_cast<std::int64_t>(n_heads), static_cast<std::int64_t>(cols)};

@@ -648,11 +648,14 @@ void Qwen4CpuEngine::ple_layer(const LayerWeights& lw, SeqState& st, int il,
     std::vector<float> key(static_cast<std::size_t>(hc_dim), 0.0f);
     std::vector<float> value(static_cast<std::size_t>(embd), 0.0f);
     bool ple_done = false;
+    const double pt0 = now_ms_dbg();
     if (backend_) {
         auto* mbe = const_cast<Qwen4LinearBackend*>(backend_);
         ple_done = mbe->ple_forward_step(il, rows.data(), n_heads, head_dim, hc_dim, embd,
                                          emb.data(), key.data(), value.data());
     }
+    const double pt1 = now_ms_dbg();
+    g_ple_emb_ms += pt1 - pt0;
     if (!ple_done) {
         for (int h = 0; h < n_heads; ++h) {
             const std::int64_t r = rows[static_cast<std::size_t>(h)];
@@ -758,6 +761,8 @@ void Qwen4CpuEngine::ple_layer(const LayerWeights& lw, SeqState& st, int il,
     for (int i = 0; i < hc_dim; ++i) {
         res_hc[static_cast<std::size_t>(i)] += gated[static_cast<std::size_t>(i)] + conv_out[static_cast<std::size_t>(i)];
     }
+    (void)pt1;
+    g_ple_rest_ms += now_ms_dbg() - pt1;
 }
 
 void Qwen4CpuEngine::linear_attn_layer(const LayerWeights& lw, SeqState& st, int il,
