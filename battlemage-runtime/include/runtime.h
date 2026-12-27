@@ -2,6 +2,7 @@
 
 #include <battlemage/scheduler.h>
 #include <battlemage/device.h>
+#include "cpu_kernels.h"
 #include <memory>
 #include <string>
 
@@ -17,6 +18,7 @@ public:
 
 private:
     std::unique_ptr<Device> device_;
+    std::unique_ptr<Model> model_;
     bool model_loaded_ = false;
 };
 

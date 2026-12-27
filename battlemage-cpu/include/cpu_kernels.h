@@ -1,0 +1,75 @@
+#pragma once
+
+#include <battlemage/tensor.h>
+#include <cstdint>
+#include <vector>
+#include <string>
+#include <map>
+#include <memory>
+
+namespace battlemage {
+
+// CPU reference inference kernels (baseline correctness for M2)
+// These run on CPU; M3 ports them to Battlemage XMX/SYCL
+
+class CPUKernels {
+public:
+    // C = A * B, row-major: A[m*k], B[k*n], C[m*n]
+    static void matmul_f32(const float* a, const float* b, float* c,
+                           std::size_t m, std::size_t n, std::size_t k);
+
+    // Y = X * W + b, row-major
+    static void linear_f32(const float* x, const float* w, const float* b, float* y,
+                           std::size_t in_features, std::size_t out_features);
+
+    // RMS normalization: Y = X * weight / sqrt(mean(X^2) + eps)
+    static void rms_norm_f32(const float* x, float* y, const float* weight,
+                             std::size_t n, float eps);
+
+    // SiLU activation: SiLU(x) = x * sigmoid(x)
+    static void silu_f32(const float* x, float* y, std::size_t n);
+
+    // RoPE rotary position embedding (in-place on q/k)
+    static void rope_f32(float* q, float* k, std::size_t head_dim,
+                         std::size_t seq_len, std::size_t head_idx);
+
+    // Softmax (in-place, row-major: rows of length n)
+    static void softmax_f32(float* y, std::size_t rows, std::size_t n);
+
+    // Scaled dot-product attention: softmax(QK^T / sqrt(d)) * V
+    static void attention_f32(const float* q, const float* k, const float* v, float* out,
+                              std::size_t seq_len, std::size_t head_dim);
+};
+
+// Model: collection of named tensors loaded from GGUF
+class Model {
+public:
+    Model() = default;
+    ~Model() = default;
+
+    // Load from GGUF file path
+    bool load_from_gguf(const std::string& path);
+
+    // Get tensor by name (returns nullptr if not found)
+    Tensor* get_tensor(const std::string& name);
+    const Tensor* get_tensor(const std::string& name) const;
+
+    std::size_t num_tensors() const { return tensors_.size(); }
+
+    // Metadata accessors
+    std::int64_t ctx_len() const { return ctx_len_; }
+    std::int64_t embedding_dim() const { return embedding_dim_; }
+    std::int64_t n_layers() const { return n_layers_; }
+    std::int64_t n_heads() const { return n_heads_; }
+    std::int64_t n_kv_heads() const { return n_kv_heads_; }
+
+private:
+    std::map<std::string, Tensor> tensors_;
+    std::int64_t ctx_len_ = 2048;
+    std::int64_t embedding_dim_ = 4096;
+    std::int64_t n_layers_ = 32;
+    std::int64_t n_heads_ = 32;
+    std::int64_t n_kv_heads_ = 32;
+};
+
+} // namespace battlemage

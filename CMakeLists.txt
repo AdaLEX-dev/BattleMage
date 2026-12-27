@@ -30,6 +30,7 @@ add_subdirectory(battlemage-core)
 add_subdirectory(battlemage-gguf)
 add_subdirectory(battlemage-quant)
 add_subdirectory(battlemage-kernels)
+add_subdirectory(battlemage-cpu)
 add_subdirectory(battlemage-runtime)
 add_subdirectory(tools)
 
