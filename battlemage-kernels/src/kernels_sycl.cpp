@@ -4963,6 +4963,84 @@ void kernel_hc_mix_final_f32(const float* xn, const float* gate, float* mixed, i
     });
 }
 
+void kernel_gdn_prep_f32(const float* qkvz, const float* ba, const float* conv_w,
+                         float* hist, const float* dt, const float* a,
+                         float* qn, float* kn, float* v_conv, float* beta, float* gate,
+                         int qkv_dim, int z_dim, int conv_channels, int n_k, int n_v,
+                         int S, int d_conv, float eps) {
+    (void)z_dim;
+    auto& q = get_sycl_queue();
+    const int hist_rows = d_conv - 1;
+    // Kernel A: conv1d + silu for all conv_channels, writing qn/kn/v_conv (in-place slices),
+    // and updating hist rows with the raw qkv rows.
+    // We need the old hist values while shifting, so a parallel pass per channel over k works
+    // if we first copy hist to a temp buffer... simpler: compute outputs reading hist (old)
+    // then in a second pass update hist. Both in one kernel with a barrier? Use two kernels.
+    // conv output goes into qn (first key_dim), kn (second key_dim), v_conv (val_dim) — but we
+    // need the raw qkv for hist update; update hist AFTER computing conv, and hist reading uses
+    // old values — safe if we do hist update after (separate kernel launch on in-order queue).
+    const int key_dim = n_k * S;
+    const int val_dim = n_v * S;
+    float* out_base_q = qn;
+    float* out_base_k = kn;
+    float* out_base_v = v_conv;
+    q.parallel_for(sycl::range<1>(static_cast<std::size_t>(conv_channels)),
+                   [=](sycl::id<1> idx) {
+        const int c = static_cast<int>(idx[0]);
+        const float* wc = conv_w + static_cast<std::size_t>(c) * d_conv;
+        float acc = 0.0f;
+        for (int k = 0; k < d_conv; ++k) {
+            const float v = (k == hist_rows)
+                ? qkvz[c]
+                : hist[static_cast<std::size_t>(k) * conv_channels + c];
+            acc += wc[k] * v;
+        }
+        const float silu = acc / (1.0f + sycl::exp(-acc));
+        if (c < key_dim) out_base_q[c] = silu;
+        else if (c < 2 * key_dim) out_base_k[c - key_dim] = silu;
+        else if (c < 2 * key_dim + val_dim) out_base_v[c - 2 * key_dim] = silu;
+    });
+    // Kernel B: shift hist rows up and append raw qkvz row (only qkv_dim channels).
+    if (hist_rows > 0) {
+        q.parallel_for(sycl::range<1>(static_cast<std::size_t>(hist_rows * conv_channels)),
+                       [=](sycl::id<1> idx) {
+            const int r = static_cast<int>(idx[0] / conv_channels);
+            const int c = static_cast<int>(idx[0] % conv_channels);
+            if (r + 1 < hist_rows) {
+                hist[static_cast<std::size_t>(r) * conv_channels + c] =
+                    hist[static_cast<std::size_t>(r + 1) * conv_channels + c];
+            } else {
+                hist[static_cast<std::size_t>(r) * conv_channels + c] = qkvz[c];
+            }
+        });
+    }
+    // Kernel C: beta/gate (32 items).
+    q.parallel_for(sycl::range<1>(static_cast<std::size_t>(n_v)), [=](sycl::id<1> idx) {
+        const int h = static_cast<int>(idx[0]);
+        const float b = ba[h];
+        beta[h] = 1.0f / (1.0f + sycl::exp(-b));
+        const float al = ba[n_v + h] + dt[h];
+        float sp;
+        if (al > 20.0f) sp = al;
+        else if (al < -20.0f) sp = sycl::exp(al);
+        else sp = sycl::log(1.0f + sycl::exp(al));
+        gate[h] = sp * a[h];
+    });
+    // Kernel D: L2 norm of q heads (in-place on qn) and k heads (in-place on kn).
+    const int total_heads = 2 * n_k;
+    q.parallel_for(sycl::range<1>(static_cast<std::size_t>(total_heads)),
+                   [=](sycl::id<1> item) {
+        const int hh = static_cast<int>(item[0]);
+        float* p = (hh < n_k) ? (qn + static_cast<std::size_t>(hh) * S)
+                              : (kn + static_cast<std::size_t>(hh - n_k) * S);
+        float ss = 0.0f;
+        for (int i = 0; i < S; ++i) ss += p[i] * p[i];
+        const float inv = 1.0f / sycl::sqrt(ss + eps);
+        for (int i = 0; i < S; ++i) p[i] *= inv;
+    });
+    (void)qkv_dim;
+}
+
 void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max_tok,
                                    const float* q_norm, const float* k_new, const float* v_new,
                                    const float* gate_q, const std::uint8_t* keep_mask,

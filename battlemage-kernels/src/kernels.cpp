@@ -960,6 +960,16 @@ void kernel_hc_mix_final_f32(const float* xn, const float* gate, float* mixed, i
     (void)xn; (void)gate; (void)mixed; (void)hc; (void)embd;
 }
 
+void kernel_gdn_prep_f32(const float* qkvz, const float* ba, const float* conv_w,
+                         float* hist, const float* dt, const float* a,
+                         float* qn, float* kn, float* v_conv, float* beta, float* gate,
+                         int qkv_dim, int z_dim, int conv_channels, int n_k, int n_v,
+                         int S, int d_conv, float eps) {
+    (void)qkvz; (void)ba; (void)conv_w; (void)hist; (void)dt; (void)a; (void)qn; (void)kn;
+    (void)v_conv; (void)beta; (void)gate; (void)qkv_dim; (void)z_dim; (void)conv_channels;
+    (void)n_k; (void)n_v; (void)S; (void)d_conv; (void)eps;
+}
+
 void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max_tok,
                                    const float* q_norm, const float* k_new, const float* v_new,
                                    const float* gate_q, const std::uint8_t* keep_mask,

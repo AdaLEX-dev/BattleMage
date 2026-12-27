@@ -56,6 +56,13 @@ public:
                                const float* /*ssm_norm*/, int /*n_v*/, int /*n_k*/,
                                int /*S*/, int /*embd*/, float /*eps*/,
                                float* /*out*/) { return false; }
+    // Fully fused GPU GDN layer: projections -> conv+silu+l2norm+beta/gate -> state update ->
+    // norm/gate -> ssm_out. All intermediate state (conv hist, recurrent state) stays on device.
+    virtual bool gdn_layer_step(int /*il*/, std::int64_t /*pos*/, const float* /*cur*/,
+                                const float* /*conv_w*/, const float* /*dt*/, const float* /*a*/,
+                                const float* /*ssm_norm*/, int /*embd*/, int /*n_k*/,
+                                int /*n_v*/, int /*S*/, int /*d_conv*/, float /*eps*/,
+                                float* /*out*/) { return false; }
     // Optional GPU QSA attention: full causal attention + gate over K/V cache for the current token.
     // q_norm: [n_heads, hd], k_new/v_new: [n_kv, hd], gate_q: [n_heads, hd], keep_mask: [total_tok]
     // (empty => all tokens kept), out_gated: [n_heads * hd] (attn_out * sigmoid(gate_q)).

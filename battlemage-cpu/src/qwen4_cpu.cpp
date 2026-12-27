@@ -25,7 +25,7 @@ namespace battlemage {
 namespace {
 
 double g_gdn_proj_ms = 0, g_gdn_conv_ms = 0, g_gdn_state_ms = 0, g_gdn_out_ms = 0;
-double g_qsa_proj_ms = 0, g_qsa_attn_ms = 0, g_ple_emb_ms = 0, g_ple_proj_ms = 0, g_ple_rest_ms = 0;
+double g_ple_emb_ms = 0, g_ple_proj_ms = 0, g_ple_rest_ms = 0;
 double now_ms_dbg() {
     return std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now().time_since_epoch()).count();
@@ -156,11 +156,6 @@ inline __m256 exp256_ps(__m256 x) {
     const __m256 e2 = _mm256_castsi256_ps(_mm256_slli_epi32(emm, 23));
     return _mm256_mul_ps(y, e2);
 }
-inline float sigmoidf_fast_vec(float x) {
-    // scalar fallback for odd counts
-    return 1.0f / (1.0f + std::exp(-x));
-}
-// out[i] = sigmoid(x[i]) for n elements (AVX2 fast path).
 inline void sigmoid_inplace_f32(float* x, int n) {
     int i = 0;
     const __m256 one = _mm256_set1_ps(1.0f);
@@ -782,6 +777,17 @@ void Qwen4CpuEngine::linear_attn_layer(const LayerWeights& lw, SeqState& st, int
     const int qkvz_rows = qkv_dim + z_dim;
     const std::string lpfx = "blk." + std::to_string(il) + ".";
     const double d0 = now_ms_dbg();
+    // Fully fused GPU GDN layer (all state/hist on device, one sync).
+    if (backend_) {
+        auto* mbe = const_cast<Qwen4LinearBackend*>(backend_);
+        out.assign(static_cast<std::size_t>(embd), 0.0f);
+        if (mbe->gdn_layer_step(il, st.num_tokens, cur, lw.ssm_conv1d.data(), lw.ssm_dt.data(),
+                                lw.ssm_a.data(), lw.ssm_norm.data(), embd, n_k, n_v, hv_dim,
+                                d_conv, cfg_.rms_eps, out.data())) {
+            g_gdn_proj_ms += now_ms_dbg() - d0;
+            return;
+        }
+    }
     std::vector<float> qkvz(static_cast<std::size_t>(qkvz_rows));
     std::vector<float> ba(static_cast<std::size_t>(2 * n_v));
     if (backend_ && backend_->has_weight(lpfx + "attn_qkv_gate.weight") &&
@@ -1602,7 +1608,7 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
                   << " ple_emb=" << g_ple_emb_ms << " ple_proj=" << g_ple_proj_ms
                   << " ple_rest=" << g_ple_rest_ms << "\n";
         g_gdn_proj_ms = g_gdn_conv_ms = g_gdn_state_ms = g_gdn_out_ms = 0.0;
-        g_qsa_proj_ms = g_qsa_attn_ms = g_ple_emb_ms = g_ple_proj_ms = g_ple_rest_ms = 0.0;
+        g_ple_emb_ms = g_ple_proj_ms = g_ple_rest_ms = 0.0;
     }
     return true;
 }

@@ -287,11 +287,17 @@ struct Qwen4GpuBackend::Impl {
 
     // GPU GDN recurrent states: one Buffer per layer (lazily allocated on first GDN layer use).
     std::vector<std::unique_ptr<Buffer>> gdn_states;
+    std::vector<std::unique_ptr<Buffer>> gdn_conv_hist; // [d_conv-1, conv_channels] per layer
     Buffer gdn_in_dev;   // staging for qn+kn+v+z+gate+beta+norm
     Buffer gdn_out_dev;  // staging for state-update output (n_v*S floats)
     Buffer gdn_norm_f16; // fp16 normed activation for ssm_out
     Buffer gdn_final_out;// fp32 ssm_out output (embd floats)
     std::size_t gdn_in_cap = 0, gdn_out_cap = 0, gdn_norm_cap = 0, gdn_final_cap = 0;
+    // Fused GDN layer staging:
+    Buffer gdn_qkvz_dev, gdn_ba_dev, gdn_qn_dev, gdn_kn_dev, gdn_vc_dev, gdn_beta_dev,
+           gdn_gate_dev, gdn_w_dev;
+    std::size_t gdn_qkvz_cap = 0, gdn_ba_cap = 0, gdn_head_cap = 0, gdn_w_cap = 0;
+    std::vector<float> gdn_pack_host;
 
     // GPU QSA KV caches (fp32) per layer and staging buffers.
     struct QsaLayer {
@@ -940,6 +946,174 @@ bool Qwen4GpuBackend::gdn_tail_step(int il, std::int64_t pos, const float* qn, c
         im.t_gdn_h2d_ms += std::chrono::duration<double, std::milli>(tt1 - tt0).count();
         im.t_gdn_kernel_ms += std::chrono::duration<double, std::milli>(tt2 - tt1).count();
     }
+    return true;
+}
+
+bool Qwen4GpuBackend::gdn_layer_step(int il, std::int64_t pos, const float* cur,
+                                     const float* conv_w, const float* dt, const float* a,
+                                     const float* ssm_norm, int embd, int n_k, int n_v,
+                                     int S, int d_conv, float eps, float* out) {
+    Impl& im = *impl_;
+    if (il < 0 || il >= im.n_layers || n_k <= 0 || n_v <= 0 || S <= 0) return false;
+    const std::string lpfx = "blk." + std::to_string(il) + ".";
+    auto it_qkv = im.resident.find(lpfx + "attn_qkv_gate.weight");
+    auto it_ba = im.resident.find(lpfx + "ssm_beta_alpha.weight");
+    auto it_out = im.resident.find(lpfx + "ssm_out.weight");
+    if (it_qkv == im.resident.end() || it_ba == im.resident.end() || it_out == im.resident.end())
+        return false;
+    const ResidentW& wqkv = it_qkv->second;
+    const ResidentW& wba = it_ba->second;
+    const ResidentW& wout = it_out->second;
+    const int key_dim = n_k * S;
+    const int val_dim = n_v * S;
+    const int qkv_dim = 2 * key_dim + val_dim;
+    const int z_dim = val_dim;
+    const int qkvz_rows = qkv_dim + z_dim;
+    const int conv_channels = qkv_dim;
+    const int hist_rows = d_conv - 1;
+
+    // Single H2D upload: cur fp16 + conv_w + dt + a + ssm_norm.
+    const std::size_t n_cur_f16 = static_cast<std::size_t>(embd);
+    const std::size_t n_convw = static_cast<std::size_t>(conv_channels) * static_cast<std::size_t>(d_conv);
+    const std::size_t n_dt = static_cast<std::size_t>(n_v);
+    const std::size_t n_norm = static_cast<std::size_t>(S);
+    const std::size_t cur_f16_off = 0;
+    const std::size_t convw_off = (n_cur_f16 + 1u) & ~std::size_t(1u);
+    const std::size_t dt_off = convw_off + n_convw;
+    const std::size_t a_off = dt_off + n_dt;
+    const std::size_t norm_off = a_off + n_dt;
+    const std::size_t total_f16_slots = norm_off + n_norm; // in fp16 units for the f16 buffer
+    // Pack two separate buffers: x f16 and weights f32.
+    const std::size_t w_floats = n_convw + 2 * n_dt + n_norm;
+    if (im.gdn_w_cap < w_floats) {
+        im.gdn_w_dev = Buffer(w_floats * sizeof(float));
+        im.gdn_w_cap = w_floats;
+    }
+    std::vector<float>& wh = im.gdn_pack_host;
+    wh.resize(w_floats);
+    std::memcpy(wh.data(), conv_w, n_convw * sizeof(float));
+    std::memcpy(wh.data() + n_convw, dt, n_dt * sizeof(float));
+    std::memcpy(wh.data() + n_convw + n_dt, a, n_dt * sizeof(float));
+    std::memcpy(wh.data() + n_convw + 2 * n_dt, ssm_norm, n_norm * sizeof(float));
+
+    // x f16 buffer via existing x_dev_f16.
+    if (im.x_host_f16.size() < static_cast<std::size_t>(embd)) {
+        im.x_host_f16.resize(static_cast<std::size_t>(embd));
+        im.x_dev_f16 = Buffer(static_cast<std::size_t>(embd) * sizeof(std::uint16_t));
+    }
+    for (int k = 0; k < embd; ++k) im.x_host_f16[static_cast<std::size_t>(k)] = f32_to_fp16_bits(cur[k]);
+
+    // Buffers for layer intermediates.
+    const std::size_t qkvz_rows_z = static_cast<std::size_t>(qkvz_rows);
+    const std::size_t ba_rows_z = static_cast<std::size_t>(2 * n_v);
+    if (im.gdn_qkvz_cap < qkvz_rows_z) {
+        im.gdn_qkvz_dev = Buffer(qkvz_rows_z * sizeof(float));
+        im.gdn_qkvz_cap = qkvz_rows_z;
+    }
+    if (im.gdn_ba_cap < ba_rows_z) {
+        im.gdn_ba_dev = Buffer(ba_rows_z * sizeof(float));
+        im.gdn_ba_cap = ba_rows_z;
+    }
+    const std::size_t key_f = static_cast<std::size_t>(key_dim);
+    const std::size_t val_f = static_cast<std::size_t>(val_dim);
+    if (im.gdn_qn_dev.size() < key_f * sizeof(float)) {
+        im.gdn_qn_dev = Buffer(key_f * sizeof(float));
+        im.gdn_kn_dev = Buffer(key_f * sizeof(float));
+    }
+    if (im.gdn_vc_dev.size() < val_f * sizeof(float)) {
+        im.gdn_vc_dev = Buffer(val_f * sizeof(float));
+    }
+    if (im.gdn_beta_dev.size() < static_cast<std::size_t>(n_v) * sizeof(float)) {
+        im.gdn_beta_dev = Buffer(static_cast<std::size_t>(n_v) * sizeof(float));
+        im.gdn_gate_dev = Buffer(static_cast<std::size_t>(n_v) * sizeof(float));
+    }
+
+    if (im.gdn_states.empty()) im.gdn_states.resize(static_cast<std::size_t>(im.n_layers));
+    auto& st = im.gdn_states[static_cast<std::size_t>(il)];
+    const std::size_t state_floats = static_cast<std::size_t>(n_v) * static_cast<std::size_t>(S) *
+                                     static_cast<std::size_t>(S);
+    if (!st || st->size() < state_floats * sizeof(float)) {
+        st = std::make_unique<Buffer>(state_floats * sizeof(float));
+    }
+    if (im.gdn_conv_hist.empty()) im.gdn_conv_hist.resize(static_cast<std::size_t>(im.n_layers));
+    auto& ch = im.gdn_conv_hist[static_cast<std::size_t>(il)];
+    const std::size_t hist_floats = static_cast<std::size_t>(std::max(hist_rows, 1)) *
+                                    static_cast<std::size_t>(conv_channels);
+    if (!ch || ch->size() < hist_floats * sizeof(float)) {
+        ch = std::make_unique<Buffer>(hist_floats * sizeof(float));
+    }
+    if (im.gdn_out_cap < static_cast<std::size_t>(val_dim)) {
+        im.gdn_out_dev = Buffer(static_cast<std::size_t>(val_dim) * sizeof(float));
+        im.gdn_out_cap = static_cast<std::size_t>(val_dim);
+    }
+    if (im.gdn_norm_cap < static_cast<std::size_t>(val_dim)) {
+        im.gdn_norm_f16 = Buffer(static_cast<std::size_t>(val_dim) * sizeof(std::uint16_t));
+        im.gdn_norm_cap = static_cast<std::size_t>(val_dim);
+    }
+    if (im.gdn_final_cap < static_cast<std::size_t>(embd)) {
+        im.gdn_final_out = Buffer(static_cast<std::size_t>(embd) * sizeof(float));
+        im.gdn_final_cap = static_cast<std::size_t>(embd);
+    }
+
+    auto& q = get_sycl_queue();
+    q.memcpy(im.x_dev_f16.data(), im.x_host_f16.data(), static_cast<std::size_t>(embd) * sizeof(std::uint16_t));
+    q.memcpy(im.gdn_w_dev.data(), wh.data(), w_floats * sizeof(float));
+    const float* wptr = static_cast<const float*>(im.gdn_w_dev.data());
+    const float* conv_w_d = wptr;
+    const float* dt_d = wptr + n_convw;
+    const float* a_d = wptr + n_convw + n_dt;
+    const float* norm_d = wptr + n_convw + 2 * n_dt;
+
+    // 1. Projections (both on device, ordered by in-order queue).
+    kernel_linear_q4_f16_f32(
+        static_cast<const std::uint16_t*>(im.x_dev_f16.data()),
+        static_cast<const std::uint32_t*>(wqkv.packed.data()),
+        static_cast<const std::uint16_t*>(wqkv.scales.data()),
+        nullptr, static_cast<float*>(im.gdn_qkvz_dev.data()), 1, wqkv.cols, wqkv.rows);
+    kernel_linear_q4_f16_f32(
+        static_cast<const std::uint16_t*>(im.x_dev_f16.data()),
+        static_cast<const std::uint32_t*>(wba.packed.data()),
+        static_cast<const std::uint16_t*>(wba.scales.data()),
+        nullptr, static_cast<float*>(im.gdn_ba_dev.data()), 1, wba.cols, wba.rows);
+    // 2. Prep: conv1d + silu + hist update + beta/gate + L2 norms.
+    kernel_gdn_prep_f32(
+        static_cast<const float*>(im.gdn_qkvz_dev.data()),
+        static_cast<const float*>(im.gdn_ba_dev.data()),
+        conv_w_d, static_cast<float*>(ch->data()),
+        dt_d, a_d,
+        static_cast<float*>(im.gdn_qn_dev.data()),
+        static_cast<float*>(im.gdn_kn_dev.data()),
+        static_cast<float*>(im.gdn_vc_dev.data()),
+        static_cast<float*>(im.gdn_beta_dev.data()),
+        static_cast<float*>(im.gdn_gate_dev.data()),
+        qkv_dim, z_dim, conv_channels, n_k, n_v, S, d_conv, eps);
+    // 3. State update (resets at pos==0).
+    const std::size_t state_off_z = static_cast<std::size_t>(n_v) * static_cast<std::size_t>(S);
+    kernel_gdn_state_update_f32(
+        static_cast<float*>(st->data()),
+        static_cast<const float*>(im.gdn_qn_dev.data()),
+        static_cast<const float*>(im.gdn_kn_dev.data()),
+        static_cast<const float*>(im.gdn_vc_dev.data()),
+        static_cast<const float*>(im.gdn_gate_dev.data()),
+        static_cast<const float*>(im.gdn_beta_dev.data()),
+        static_cast<float*>(im.gdn_out_dev.data()),
+        static_cast<std::size_t>(n_v), static_cast<std::size_t>(n_k),
+        static_cast<std::size_t>(S), pos == 0);
+    (void)state_off_z;
+    // 4. Norm + sigmoid(z) gate -> fp16.
+    const float* z_d = static_cast<const float*>(im.gdn_qkvz_dev.data()) + qkv_dim;
+    kernel_gdn_norm_gate_f16(
+        static_cast<const float*>(im.gdn_out_dev.data()), z_d, norm_d,
+        static_cast<std::uint16_t*>(im.gdn_norm_f16.data()),
+        static_cast<std::size_t>(n_v), static_cast<std::size_t>(S), eps);
+    // 5. ssm_out linear -> fp32.
+    kernel_linear_q4_f16_f32(
+        static_cast<const std::uint16_t*>(im.gdn_norm_f16.data()),
+        static_cast<const std::uint32_t*>(wout.packed.data()),
+        static_cast<const std::uint16_t*>(wout.scales.data()),
+        nullptr, static_cast<float*>(im.gdn_final_out.data()),
+        1, wout.cols, wout.rows);
+    q.memcpy(out, im.gdn_final_out.data(), static_cast<std::size_t>(embd) * sizeof(float)).wait();
     return true;
 }
 

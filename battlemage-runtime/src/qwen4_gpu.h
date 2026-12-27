@@ -31,6 +31,10 @@ public:
                        const float* v, const float* z_raw, const float* gate, const float* beta,
                        const float* ssm_norm, int n_v, int n_k, int S, int embd, float eps,
                        float* out) override;
+    bool gdn_layer_step(int il, std::int64_t pos, const float* cur, const float* conv_w,
+                        const float* dt, const float* a, const float* ssm_norm,
+                        int embd, int n_k, int n_v, int S, int d_conv, float eps,
+                        float* out) override;
     bool qsa_attention_step(int il, std::int64_t pos, const float* q_norm,
                             const float* k_new, const float* v_new, const float* gate_q,
                             const std::uint8_t* keep_mask, std::size_t total_tok,
