@@ -194,6 +194,66 @@ void kernel_gather_rows_f32(const float* src, const std::int32_t* row_indices, f
     }
 }
 
+void kernel_rms_norm_to_f16(const float* x, std::uint16_t* y_f16, const float* weight,
+                            std::size_t rows, std::size_t dim, float eps) {
+    for (std::size_t r = 0; r < rows; ++r) {
+        const float* xr = x + r * dim;
+        std::uint16_t* yr = y_f16 + r * dim;
+        float sum_sq = 0.0f;
+        for (std::size_t i = 0; i < dim; ++i) sum_sq += xr[i] * xr[i];
+        float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(dim) + eps);
+        for (std::size_t i = 0; i < dim; ++i) {
+            yr[i] = f32_to_f16_bits(xr[i] * inv * (weight ? weight[i] : 1.0f));
+        }
+    }
+}
+
+void kernel_add_rms_norm_to_f16(float* hidden, const float* delta, std::uint16_t* y_f16,
+                                const float* weight, std::size_t rows, std::size_t dim, float eps) {
+    for (std::size_t i = 0; i < rows * dim; ++i) hidden[i] += delta[i];
+    kernel_rms_norm_to_f16(hidden, y_f16, weight, rows, dim, eps);
+}
+
+void kernel_swiglu_split_to_f16(const float* gate_up, std::uint16_t* out_f16,
+                                std::size_t rows, std::size_t ffn_dim) {
+    for (std::size_t r = 0; r < rows; ++r) {
+        const float* g_row = gate_up + r * (2 * ffn_dim);
+        const float* u_row = g_row + ffn_dim;
+        std::uint16_t* o_row = out_f16 + r * ffn_dim;
+        for (std::size_t d = 0; d < ffn_dim; ++d) {
+            float g = g_row[d];
+            o_row[d] = f32_to_f16_bits((g / (1.0f + std::exp(-g))) * u_row[d]);
+        }
+    }
+}
+
+void kernel_split_qkv_f32(const float* qkv, float* q_out, float* k_out, float* v_out,
+                          std::size_t num_rows, std::size_t embd_dim, std::size_t kv_dim) {
+    const std::size_t qkv_dim = embd_dim + 2 * kv_dim;
+    for (std::size_t r = 0; r < num_rows; ++r) {
+        const float* row = qkv + r * qkv_dim;
+        std::memcpy(q_out + r * embd_dim, row, embd_dim * sizeof(float));
+        std::memcpy(k_out + r * kv_dim, row + embd_dim, kv_dim * sizeof(float));
+        std::memcpy(v_out + r * kv_dim, row + embd_dim + kv_dim, kv_dim * sizeof(float));
+    }
+}
+
+void kernel_argmax_f32(const float* logits, std::int32_t* out_ids,
+                       std::size_t batch_size, std::size_t vocab_size) {
+    for (std::size_t b = 0; b < batch_size; ++b) {
+        const float* row = logits + b * vocab_size;
+        std::int32_t best_i = 0;
+        float best_v = row[0];
+        for (std::size_t i = 1; i < vocab_size; ++i) {
+            if (row[i] > best_v) {
+                best_v = row[i];
+                best_i = static_cast<std::int32_t>(i);
+            }
+        }
+        out_ids[b] = best_i;
+    }
+}
+
 void kernel_attention_gqa_f32(const float* q, const float* k, const float* v, float* out,
                               std::size_t seq_len, std::size_t n_heads, std::size_t n_kv_heads,
                               std::size_t head_dim) {
@@ -325,6 +385,85 @@ void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
     std::vector<std::uint16_t> wf16(out_features * in_features);
     kernel_dequant_q4_to_f16(w_packed, w_scales, wf16.data(), out_features, in_features);
     kernel_linear_xmx_f16_f32(x, wf16.data(), bias, y, m, in_features, out_features);
+}
+
+void kernel_embedding_q4_to_f32(const std::int32_t* tokens, const std::uint32_t* packed,
+                                const std::uint16_t* scales, float* out,
+                                std::size_t seq_len, std::size_t embd_dim, std::size_t vocab_size) {
+    const std::size_t num_groups = embd_dim / 32;
+    for (std::size_t t = 0; t < seq_len; ++t) {
+        std::int32_t tok = tokens[t];
+        float* dst = out + t * embd_dim;
+        if (tok < 0 || static_cast<std::size_t>(tok) >= vocab_size) {
+            std::memset(dst, 0, embd_dim * sizeof(float));
+            continue;
+        }
+        const std::size_t row = static_cast<std::size_t>(tok);
+        for (std::size_t g = 0; g < num_groups; ++g) {
+            float scale = f16_bits_to_f32(scales[row * num_groups + g]);
+            const std::uint32_t* src = packed + (row * num_groups + g) * 4;
+            for (int w = 0; w < 4; ++w) {
+                std::uint32_t p = src[w];
+                for (int k = 0; k < 8; ++k) {
+                    int qi = static_cast<int>((p >> (k * 4)) & 0xFu) - 8;
+                    dst[g * 32 + w * 8 + k] = static_cast<float>(qi) * scale;
+                }
+            }
+        }
+    }
+}
+
+void kernel_embedding_q3_to_f32(const std::int32_t* tokens, const std::uint32_t* packed,
+                                const std::uint16_t* scales, float* out,
+                                std::size_t seq_len, std::size_t embd_dim, std::size_t vocab_size) {
+    const std::size_t num_groups = embd_dim / 32;
+    for (std::size_t t = 0; t < seq_len; ++t) {
+        std::int32_t tok = tokens[t];
+        float* dst = out + t * embd_dim;
+        if (tok < 0 || static_cast<std::size_t>(tok) >= vocab_size) {
+            std::memset(dst, 0, embd_dim * sizeof(float));
+            continue;
+        }
+        const std::size_t row = static_cast<std::size_t>(tok);
+        for (std::size_t g = 0; g < num_groups; ++g) {
+            float scale = f16_bits_to_f32(scales[row * num_groups + g]);
+            std::uint32_t vals[32];
+            unpack_q3_group_cpu(packed + (row * num_groups + g) * 3, vals);
+            for (int i = 0; i < 32; ++i) {
+                dst[g * 32 + i] = static_cast<float>(static_cast<int>(vals[i]) - 4) * scale;
+            }
+        }
+    }
+}
+
+void kernel_embedding_fp8_to_f32(const std::int32_t* tokens, const std::uint8_t* weights_fp8,
+                                 const float* row_scales, float* out,
+                                 std::size_t seq_len, std::size_t embd_dim, std::size_t vocab_size) {
+    for (std::size_t t = 0; t < seq_len; ++t) {
+        std::int32_t tok = tokens[t];
+        float* dst = out + t * embd_dim;
+        if (tok < 0 || static_cast<std::size_t>(tok) >= vocab_size) {
+            std::memset(dst, 0, embd_dim * sizeof(float));
+            continue;
+        }
+        const std::size_t row = static_cast<std::size_t>(tok);
+        float s = row_scales[row];
+        const std::uint8_t* src = weights_fp8 + row * embd_dim;
+        for (std::size_t d = 0; d < embd_dim; ++d) {
+            dst[d] = fp8_e4m3_to_f32_cpu(src[d]) * s;
+        }
+    }
+}
+
+void kernel_linear_q4_gate_up_swiglu_f16(const std::uint16_t* x,
+                                         const std::uint32_t* w_packed,
+                                         const std::uint16_t* w_scales,
+                                         std::uint16_t* out_f16,
+                                         std::size_t in_features,
+                                         std::size_t ffn_dim) {
+    std::vector<float> gu(2 * ffn_dim);
+    kernel_linear_q4_f16_f32(x, w_packed, w_scales, nullptr, gu.data(), 1, in_features, 2 * ffn_dim);
+    kernel_swiglu_split_to_f16(gu.data(), out_f16, 1, ffn_dim);
 }
 
 void kernel_dequant_q3_to_f16(const std::uint32_t* packed, const std::uint16_t* scales,
@@ -481,6 +620,42 @@ void kernel_paged_attention_f32(const float* q, const std::uint16_t* kv_pool_f16
             }
         }
     }
+}
+
+void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
+                                      std::uint16_t* kv_pool_f16,
+                                      const std::int32_t* positions,
+                                      const std::int32_t* slot_pages,
+                                      const std::int32_t* slot_offsets,
+                                      std::size_t num_rows, std::size_t layer,
+                                      std::size_t n_layers, std::size_t page_tokens,
+                                      std::size_t n_heads, std::size_t n_kv_heads,
+                                      std::size_t head_dim, float rope_theta) {
+    const std::size_t embd_dim = n_heads * head_dim;
+    const std::size_t kv_dim = n_kv_heads * head_dim;
+    std::vector<float> k_tmp(num_rows * kv_dim);
+    std::vector<float> v_tmp(num_rows * kv_dim);
+    kernel_split_qkv_f32(qkv, q_out, k_tmp.data(), v_tmp.data(), num_rows, embd_dim, kv_dim);
+    kernel_rope_batched_f32(q_out, k_tmp.data(), positions, num_rows, n_heads, n_kv_heads, head_dim, rope_theta);
+    kernel_kv_cache_write_f16(k_tmp.data(), v_tmp.data(), kv_pool_f16, slot_pages, slot_offsets,
+                              num_rows, layer, n_layers, page_tokens, n_kv_heads, head_dim);
+}
+
+void kernel_paged_attention_f16_out(const float* q, const std::uint16_t* kv_pool_f16,
+                                    const std::int32_t* row_seq_ids,
+                                    const std::int32_t* row_positions,
+                                    const std::int32_t* block_tables,
+                                    std::uint16_t* out_f16,
+                                    std::size_t num_rows, std::size_t max_pages_per_seq,
+                                    std::size_t layer, std::size_t n_layers,
+                                    std::size_t page_tokens,
+                                    std::size_t n_heads, std::size_t n_kv_heads,
+                                    std::size_t head_dim) {
+    std::vector<float> tmp(num_rows * n_heads * head_dim);
+    kernel_paged_attention_f32(q, kv_pool_f16, row_seq_ids, row_positions, block_tables,
+                               tmp.data(), num_rows, max_pages_per_seq, layer, n_layers,
+                               page_tokens, n_heads, n_kv_heads, head_dim);
+    kernel_f32_to_f16(tmp.data(), out_f16, tmp.size());
 }
 
 } // namespace battlemage

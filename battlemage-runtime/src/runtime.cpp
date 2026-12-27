@@ -2,11 +2,17 @@
 #include "kernels.h"
 #include "quant.h"
 
+#ifdef BATTLEMAGE_USE_SYCL
+#include <battlemage/sycl_context.h>
+#include <sycl/ext/oneapi/experimental/graph.hpp>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <iomanip>
 #include <iostream>
 #include <vector>
@@ -59,13 +65,14 @@ Buffer upload_f32_to_device(const Tensor& t) {
     return buf;
 }
 
-GPUWeightMatrix upload_weight_matrix(const Tensor& t, QuantMode requested_mode) {
+GPUWeightMatrix upload_weight_matrix_raw(const float* src,
+                                          std::size_t rows,
+                                          std::size_t cols,
+                                          QuantMode requested_mode) {
     GPUWeightMatrix wm;
-    const auto& shape = t.shape();
-    wm.rows = static_cast<std::size_t>(shape.size() >= 1 ? shape[0] : 0);
-    wm.cols = static_cast<std::size_t>(shape.size() >= 2 ? shape[1] : 1);
-    const std::size_t n = static_cast<std::size_t>(t.numel());
-    const float* src = static_cast<const float*>(t.data());
+    wm.rows = rows;
+    wm.cols = cols;
+    const std::size_t n = rows * cols;
 
     QuantMode actual = requested_mode;
     if ((actual == QuantMode::Q4 || actual == QuantMode::Q3) &&
@@ -114,6 +121,63 @@ GPUWeightMatrix upload_weight_matrix(const Tensor& t, QuantMode requested_mode) 
     return wm;
 }
 
+GPUWeightMatrix upload_weight_matrix(const Tensor& t, QuantMode requested_mode) {
+    const auto& shape = t.shape();
+    const std::size_t rows = static_cast<std::size_t>(shape.size() >= 1 ? shape[0] : 0);
+    const std::size_t cols = static_cast<std::size_t>(shape.size() >= 2 ? shape[1] : 1);
+    return upload_weight_matrix_raw(static_cast<const float*>(t.data()), rows, cols, requested_mode);
+}
+
+GPUWeightMatrix upload_concat_weight_matrices(std::initializer_list<const Tensor*> tensors,
+                                              QuantMode requested_mode) {
+    std::size_t total_rows = 0;
+    std::size_t cols = 0;
+    for (const Tensor* t : tensors) {
+        const auto& s = t->shape();
+        total_rows += static_cast<std::size_t>(s.size() >= 1 ? s[0] : 0);
+        cols = static_cast<std::size_t>(s.size() >= 2 ? s[1] : 1);
+    }
+    std::vector<float> cat;
+    cat.reserve(total_rows * cols);
+    for (const Tensor* t : tensors) {
+        const auto n = static_cast<std::size_t>(t->numel());
+        const float* p = static_cast<const float*>(t->data());
+        cat.insert(cat.end(), p, p + n);
+    }
+    return upload_weight_matrix_raw(cat.data(), total_rows, cols, requested_mode);
+}
+
+void dispatch_embedding_from_weight(const std::int32_t* tok_dev,
+                                    const GPUWeightMatrix& w,
+                                    float* hidden_p,
+                                    std::size_t num_rows) {
+    switch (w.mode) {
+        case QuantMode::FP16:
+            kernel_embedding_f16_to_f32(
+                tok_dev, static_cast<const std::uint16_t*>(w.data.data()),
+                hidden_p, num_rows, w.cols, w.rows);
+            break;
+        case QuantMode::FP8:
+            kernel_embedding_fp8_to_f32(
+                tok_dev, static_cast<const std::uint8_t*>(w.data.data()),
+                static_cast<const float*>(w.scales.data()),
+                hidden_p, num_rows, w.cols, w.rows);
+            break;
+        case QuantMode::Q4:
+            kernel_embedding_q4_to_f32(
+                tok_dev, static_cast<const std::uint32_t*>(w.data.data()),
+                static_cast<const std::uint16_t*>(w.scales.data()),
+                hidden_p, num_rows, w.cols, w.rows);
+            break;
+        case QuantMode::Q3:
+            kernel_embedding_q3_to_f32(
+                tok_dev, static_cast<const std::uint32_t*>(w.data.data()),
+                static_cast<const std::uint16_t*>(w.scales.data()),
+                hidden_p, num_rows, w.cols, w.rows);
+            break;
+    }
+}
+
 void dispatch_linear_gpu(const std::uint16_t* x_f16,
                          const GPUWeightMatrix& w,
                          float* y_f32,
@@ -156,23 +220,21 @@ struct Runtime::GPUModelWeights {
 #ifdef BATTLEMAGE_USE_SYCL
     struct LayerWeights {
         Buffer attn_norm;
-        GPUWeightMatrix wq;
-        GPUWeightMatrix wk;
-        GPUWeightMatrix wv;
+        GPUWeightMatrix wqkv;
         GPUWeightMatrix wo;
         Buffer ffn_norm;
-        GPUWeightMatrix w_gate;
-        GPUWeightMatrix w_up;
+        GPUWeightMatrix w_gate_up;
         GPUWeightMatrix w_down;
         std::int64_t ffn_dim = 0;
         bool has_ffn = false;
 
         std::size_t bytes() const {
-            return attn_norm.size() + wq.bytes() + wk.bytes() + wv.bytes() + wo.bytes() +
-                   ffn_norm.size() + w_gate.bytes() + w_up.bytes() + w_down.bytes();
+            return attn_norm.size() + wqkv.bytes() + wo.bytes() +
+                   ffn_norm.size() + w_gate_up.bytes() + w_down.bytes();
         }
     };
 
+    bool tied_embeddings = false;
     Buffer token_embd_f16;
     Buffer output_norm_f32;
     GPUWeightMatrix lm_head;
@@ -194,73 +256,101 @@ struct Runtime::GPUWorkspace {
 #ifdef BATTLEMAGE_USE_SYCL
     std::size_t cap_rows = 0;
     std::size_t cap_b = 0;
-    std::size_t cap_bt = 0;
+    std::size_t cap_meta = 0;
+    std::uint64_t alloc_gen = 0;
 
-    Buffer tok;
-    Buffer pos;
-    Buffer rseq;
-    Buffer spage;
-    Buffer soff;
-    Buffer bt;
-    Buffer last_rows;
+    // Single pinned host staging buffer + single device metadata buffer (1 async memcpy/step)
+    std::int32_t* meta_host = nullptr;
+    std::int32_t* meta_dev = nullptr;
 
     Buffer hidden;
-    Buffer normed;
     Buffer normed_f16;
+    Buffer qkv;
     Buffer q;
-    Buffer k;
-    Buffer v;
-    Buffer attn_out;
     Buffer attn_out_f16;
     Buffer attn_proj;
-    Buffer ffn_gate;
-    Buffer ffn_up;
-    Buffer ffn_act;
+    Buffer ffn_gu;
     Buffer ffn_act_f16;
     Buffer ffn_down;
 
     Buffer last_hidden;
-    Buffer last_normed;
     Buffer last_normed_f16;
     Buffer logits;
+    Buffer argmax_out;
 
-    void ensure(std::size_t rows, std::size_t B, std::size_t bt_len,
+    // Cached SYCL executable command_graph for static-shape decode replay
+    using ExecGraph = sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>;
+    std::unique_ptr<ExecGraph> decode_graph;
+    bool graph_disabled = false;
+    bool graph_warmed = false;
+    std::size_t graph_b = 0;
+    std::size_t graph_max_pages = 0;
+    const void* graph_kv_ptr = nullptr;
+    const void* graph_gw_ptr = nullptr;
+    std::uint64_t graph_alloc_gen = 0;
+    bool graph_argmax = false;
+
+    void invalidate_graph() {
+        decode_graph.reset();
+        graph_warmed = false;
+    }
+
+    ~GPUWorkspace() {
+        decode_graph.reset();
+        if (has_sycl_gpu()) {
+            auto& q_sycl = get_sycl_queue();
+            if (meta_host) {
+                sycl::free(meta_host, q_sycl);
+                meta_host = nullptr;
+            }
+            if (meta_dev) {
+                sycl::free(meta_dev, q_sycl);
+                meta_dev = nullptr;
+            }
+        }
+    }
+
+    void ensure(std::size_t rows, std::size_t B, std::size_t meta_ints,
                 std::size_t embd_dim, std::size_t kv_dim,
                 std::size_t max_ffn_dim, std::size_t vocab_size) {
+        const std::size_t qkv_dim = embd_dim + 2 * kv_dim;
         if (rows > cap_rows) {
             cap_rows = rows;
-            tok = Buffer(rows * sizeof(std::int32_t));
-            pos = Buffer(rows * sizeof(std::int32_t));
-            rseq = Buffer(rows * sizeof(std::int32_t));
-            spage = Buffer(rows * sizeof(std::int32_t));
-            soff = Buffer(rows * sizeof(std::int32_t));
-
+            ++alloc_gen;
+            invalidate_graph();
             hidden = Buffer(rows * embd_dim * sizeof(float));
-            normed = Buffer(rows * embd_dim * sizeof(float));
             normed_f16 = Buffer(rows * embd_dim * sizeof(std::uint16_t));
+            qkv = Buffer(rows * qkv_dim * sizeof(float));
             q = Buffer(rows * embd_dim * sizeof(float));
-            k = Buffer(rows * kv_dim * sizeof(float));
-            v = Buffer(rows * kv_dim * sizeof(float));
-            attn_out = Buffer(rows * embd_dim * sizeof(float));
             attn_out_f16 = Buffer(rows * embd_dim * sizeof(std::uint16_t));
             attn_proj = Buffer(rows * embd_dim * sizeof(float));
-            ffn_gate = Buffer(rows * max_ffn_dim * sizeof(float));
-            ffn_up = Buffer(rows * max_ffn_dim * sizeof(float));
-            ffn_act = Buffer(rows * max_ffn_dim * sizeof(float));
+            ffn_gu = Buffer(rows * 2 * max_ffn_dim * sizeof(float));
             ffn_act_f16 = Buffer(rows * max_ffn_dim * sizeof(std::uint16_t));
             ffn_down = Buffer(rows * embd_dim * sizeof(float));
         }
         if (B > cap_b) {
             cap_b = B;
-            last_rows = Buffer(B * sizeof(std::int32_t));
+            ++alloc_gen;
+            invalidate_graph();
             last_hidden = Buffer(B * embd_dim * sizeof(float));
-            last_normed = Buffer(B * embd_dim * sizeof(float));
             last_normed_f16 = Buffer(B * embd_dim * sizeof(std::uint16_t));
             logits = Buffer(B * vocab_size * sizeof(float));
+            argmax_out = Buffer(B * sizeof(std::int32_t));
         }
-        if (bt_len > cap_bt) {
-            cap_bt = bt_len;
-            bt = Buffer(bt_len * sizeof(std::int32_t));
+        if (meta_ints > cap_meta) {
+            cap_meta = std::max(meta_ints, std::size_t(1024));
+            ++alloc_gen;
+            invalidate_graph();
+            auto& q_sycl = get_sycl_queue();
+            q_sycl.wait_and_throw();
+            if (meta_host) sycl::free(meta_host, q_sycl);
+            if (meta_dev) sycl::free(meta_dev, q_sycl);
+            meta_host = sycl::malloc_host<std::int32_t>(cap_meta, q_sycl);
+            meta_dev = sycl::malloc_device<std::int32_t>(cap_meta, q_sycl);
+            if (!meta_host || !meta_dev) {
+                throw std::runtime_error("GPUWorkspace: metadata allocation failed");
+            }
         }
     }
 #endif
@@ -418,8 +508,12 @@ bool Runtime::ensure_gpu_weights() {
         fp32_bytes += static_cast<std::size_t>(t.numel()) * sizeof(float);
     };
 
-    // Store embedding table as FP16 (halves VRAM for large 128k+ vocab models like Llama-3.2!)
-    {
+    // Deduplicate tied token_embd / lm_head (saves ~500 MiB VRAM on Llama-3.2-1B!)
+    gw->tied_embeddings = (model_->get_tensor("output.weight") == nullptr);
+    gw->lm_head = upload_weight_matrix(*lm_head_t, quant_mode_);
+    track(*lm_head_t);
+
+    if (!gw->tied_embeddings) {
         const std::size_t en = static_cast<std::size_t>(embd_t->numel());
         Buffer embd_f32_tmp(en * sizeof(float));
         embd_f32_tmp.host_to_device(embd_t->data(), en * sizeof(float));
@@ -429,10 +523,8 @@ bool Runtime::ensure_gpu_weights() {
             static_cast<std::uint16_t*>(gw->token_embd_f16.data()),
             en);
         device_synchronize();
+        track(*embd_t);
     }
-    track(*embd_t);
-    gw->lm_head = upload_weight_matrix(*lm_head_t, quant_mode_);
-    track(*lm_head_t);
     if (tensor_as_f32(norm_t)) {
         gw->output_norm_f32 = upload_f32_to_device(*norm_t);
         track(*norm_t);
@@ -462,9 +554,9 @@ bool Runtime::ensure_gpu_weights() {
             lw.attn_norm = upload_f32_to_device(*attn_norm_t);
             track(*attn_norm_t);
         }
-        lw.wq = upload_weight_matrix(*wq_t, quant_mode_); track(*wq_t);
-        lw.wk = upload_weight_matrix(*wk_t, quant_mode_); track(*wk_t);
-        lw.wv = upload_weight_matrix(*wv_t, quant_mode_); track(*wv_t);
+        // Fuse [wq; wk; wv] into one matrix -> 1 launch instead of 3 per layer
+        lw.wqkv = upload_concat_weight_matrices({wq_t, wk_t, wv_t}, quant_mode_);
+        track(*wq_t); track(*wk_t); track(*wv_t);
         lw.wo = upload_weight_matrix(*wo_t, quant_mode_); track(*wo_t);
 
         const auto* ffn_norm_t = find_layer_tensor(*model_, layer, "ffn_norm.weight", "ffn_norm.weight");
@@ -481,8 +573,9 @@ bool Runtime::ensure_gpu_weights() {
             if (static_cast<std::size_t>(lw.ffn_dim) > gw->max_ffn_dim) {
                 gw->max_ffn_dim = static_cast<std::size_t>(lw.ffn_dim);
             }
-            lw.w_gate = upload_weight_matrix(*w_gate_t, quant_mode_); track(*w_gate_t);
-            lw.w_up = upload_weight_matrix(*w_up_t, quant_mode_); track(*w_up_t);
+            // Fuse [w_gate; w_up] into one matrix -> 1 fused Gate+Up+SwiGLU kernel for BS=1 Q4!
+            lw.w_gate_up = upload_concat_weight_matrices({w_gate_t, w_up_t}, quant_mode_);
+            track(*w_gate_t); track(*w_up_t);
             lw.w_down = upload_weight_matrix(*w_down_t, quant_mode_); track(*w_down_t);
             lw.has_ffn = true;
         }
@@ -528,12 +621,13 @@ bool Runtime::forward_gpu(const std::vector<std::int32_t>& tokens, std::vector<f
         }
     }
 
+    const std::size_t qkv_dim = embd_dim + 2 * kv_dim;
     Buffer tok_buf(seq_len * sizeof(std::int32_t));
     tok_buf.host_to_device(tokens.data(), seq_len * sizeof(std::int32_t));
 
     Buffer hidden(seq_len * embd_dim * sizeof(float));
-    Buffer normed(seq_len * embd_dim * sizeof(float));
     Buffer normed_f16(seq_len * embd_dim * sizeof(std::uint16_t));
+    Buffer qkv_buf(seq_len * qkv_dim * sizeof(float));
     Buffer q_buf(seq_len * embd_dim * sizeof(float));
     Buffer k_buf(seq_len * kv_dim * sizeof(float));
     Buffer v_buf(seq_len * kv_dim * sizeof(float));
@@ -541,77 +635,85 @@ bool Runtime::forward_gpu(const std::vector<std::int32_t>& tokens, std::vector<f
     Buffer attn_out_f16(seq_len * embd_dim * sizeof(std::uint16_t));
     Buffer attn_proj(seq_len * embd_dim * sizeof(float));
 
-    Buffer ffn_gate(seq_len * max_ffn_dim * sizeof(float));
-    Buffer ffn_up(seq_len * max_ffn_dim * sizeof(float));
-    Buffer ffn_act(seq_len * max_ffn_dim * sizeof(float));
+    Buffer ffn_gu(seq_len * 2 * max_ffn_dim * sizeof(float));
     Buffer ffn_act_f16(seq_len * max_ffn_dim * sizeof(std::uint16_t));
     Buffer ffn_down(seq_len * embd_dim * sizeof(float));
 
     Buffer logits_buf(seq_len * vocab_size * sizeof(float));
 
     auto* hidden_p = static_cast<float*>(hidden.data());
-    auto* normed_p = static_cast<float*>(normed.data());
     auto* normed_f16_p = static_cast<std::uint16_t*>(normed_f16.data());
+    auto* qkv_p = static_cast<float*>(qkv_buf.data());
     auto* q_p = static_cast<float*>(q_buf.data());
     auto* k_p = static_cast<float*>(k_buf.data());
     auto* v_p = static_cast<float*>(v_buf.data());
     auto* attn_out_p = static_cast<float*>(attn_out.data());
     auto* attn_out_f16_p = static_cast<std::uint16_t*>(attn_out_f16.data());
     auto* attn_proj_p = static_cast<float*>(attn_proj.data());
-    auto* ffn_gate_p = static_cast<float*>(ffn_gate.data());
-    auto* ffn_up_p = static_cast<float*>(ffn_up.data());
-    auto* ffn_act_p = static_cast<float*>(ffn_act.data());
+    auto* ffn_gu_p = static_cast<float*>(ffn_gu.data());
     auto* ffn_act_f16_p = static_cast<std::uint16_t*>(ffn_act_f16.data());
     auto* ffn_down_p = static_cast<float*>(ffn_down.data());
     auto* logits_p = static_cast<float*>(logits_buf.data());
 
-    kernel_embedding_f16_to_f32(
-        static_cast<const std::int32_t*>(tok_buf.data()),
-        static_cast<const std::uint16_t*>(gw.token_embd_f16.data()),
-        hidden_p, seq_len, embd_dim, vocab_size);
+    if (gw.tied_embeddings) {
+        dispatch_embedding_from_weight(
+            static_cast<const std::int32_t*>(tok_buf.data()),
+            gw.lm_head, hidden_p, seq_len);
+    } else {
+        kernel_embedding_f16_to_f32(
+            static_cast<const std::int32_t*>(tok_buf.data()),
+            static_cast<const std::uint16_t*>(gw.token_embd_f16.data()),
+            hidden_p, seq_len, embd_dim, vocab_size);
+    }
 
-    for (const auto& lw : gw.layers) {
+    for (std::size_t layer = 0; layer < gw.layers.size(); ++layer) {
+        const auto& lw = gw.layers[layer];
         const float* an_p = lw.attn_norm.data()
-            ? static_cast<const float*>(lw.attn_norm.data())
-            : nullptr;
-        kernel_rms_norm_f32(hidden_p, normed_p, an_p, seq_len, embd_dim, gw.rms_norm_eps);
-        kernel_f32_to_f16(normed_p, normed_f16_p, seq_len * embd_dim);
+            ? static_cast<const float*>(lw.attn_norm.data()) : nullptr;
+        if (layer == 0) {
+            kernel_rms_norm_to_f16(hidden_p, normed_f16_p, an_p, seq_len, embd_dim, gw.rms_norm_eps);
+        } else {
+            kernel_add_rms_norm_to_f16(hidden_p, ffn_down_p, normed_f16_p, an_p, seq_len, embd_dim, gw.rms_norm_eps);
+        }
 
-        dispatch_linear_gpu(normed_f16_p, lw.wq, q_p, seq_len);
-        dispatch_linear_gpu(normed_f16_p, lw.wk, k_p, seq_len);
-        dispatch_linear_gpu(normed_f16_p, lw.wv, v_p, seq_len);
+        dispatch_linear_gpu(normed_f16_p, lw.wqkv, qkv_p, seq_len);
+        kernel_split_qkv_f32(qkv_p, q_p, k_p, v_p, seq_len, embd_dim, kv_dim);
 
         kernel_rope_f32(q_p, k_p, seq_len, n_heads, n_kv_heads, head_dim, 0, gw.rope_theta);
         kernel_attention_gqa_f32(q_p, k_p, v_p, attn_out_p, seq_len, n_heads, n_kv_heads, head_dim);
 
         kernel_f32_to_f16(attn_out_p, attn_out_f16_p, seq_len * embd_dim);
         dispatch_linear_gpu(attn_out_f16_p, lw.wo, attn_proj_p, seq_len);
-        kernel_add_f32(hidden_p, attn_proj_p, seq_len * embd_dim);
 
         if (!lw.has_ffn) {
+            kernel_add_f32(hidden_p, attn_proj_p, seq_len * embd_dim);
             continue;
         }
 
         const std::size_t ffn_dim = static_cast<std::size_t>(lw.ffn_dim);
         const float* fn_p = lw.ffn_norm.data()
-            ? static_cast<const float*>(lw.ffn_norm.data())
-            : nullptr;
-        kernel_rms_norm_f32(hidden_p, normed_p, fn_p, seq_len, embd_dim, gw.rms_norm_eps);
-        kernel_f32_to_f16(normed_p, normed_f16_p, seq_len * embd_dim);
+            ? static_cast<const float*>(lw.ffn_norm.data()) : nullptr;
+        kernel_add_rms_norm_to_f16(hidden_p, attn_proj_p, normed_f16_p, fn_p, seq_len, embd_dim, gw.rms_norm_eps);
 
-        dispatch_linear_gpu(normed_f16_p, lw.w_gate, ffn_gate_p, seq_len);
-        dispatch_linear_gpu(normed_f16_p, lw.w_up, ffn_up_p, seq_len);
-        kernel_swiglu_f32(ffn_gate_p, ffn_up_p, ffn_act_p, seq_len * ffn_dim);
-        kernel_f32_to_f16(ffn_act_p, ffn_act_f16_p, seq_len * ffn_dim);
+        if (seq_len == 1 && lw.w_gate_up.mode == QuantMode::Q4) {
+            kernel_linear_q4_gate_up_swiglu_f16(
+                normed_f16_p,
+                static_cast<const std::uint32_t*>(lw.w_gate_up.data.data()),
+                static_cast<const std::uint16_t*>(lw.w_gate_up.scales.data()),
+                ffn_act_f16_p, embd_dim, ffn_dim);
+        } else {
+            dispatch_linear_gpu(normed_f16_p, lw.w_gate_up, ffn_gu_p, seq_len);
+            kernel_swiglu_split_to_f16(ffn_gu_p, ffn_act_f16_p, seq_len, ffn_dim);
+        }
         dispatch_linear_gpu(ffn_act_f16_p, lw.w_down, ffn_down_p, seq_len);
-        kernel_add_f32(hidden_p, ffn_down_p, seq_len * embd_dim);
+        if (layer + 1 == gw.layers.size()) {
+            kernel_add_f32(hidden_p, ffn_down_p, seq_len * embd_dim);
+        }
     }
 
     const float* out_n_p = gw.output_norm_f32.data()
-        ? static_cast<const float*>(gw.output_norm_f32.data())
-        : nullptr;
-    kernel_rms_norm_f32(hidden_p, normed_p, out_n_p, seq_len, embd_dim, gw.rms_norm_eps);
-    kernel_f32_to_f16(normed_p, normed_f16_p, seq_len * embd_dim);
+        ? static_cast<const float*>(gw.output_norm_f32.data()) : nullptr;
+    kernel_rms_norm_to_f16(hidden_p, normed_f16_p, out_n_p, seq_len, embd_dim, gw.rms_norm_eps);
     dispatch_linear_gpu(normed_f16_p, gw.lm_head, logits_p, seq_len);
 
     device_synchronize();
@@ -786,6 +888,17 @@ bool Runtime::forward_cpu(const std::vector<std::int32_t>& tokens, std::vector<f
 
 bool Runtime::forward_batch_paged(const BatchStepInput& batch,
                                   std::vector<std::vector<float>>& last_logits_per_seq) {
+    return forward_batch_paged_impl(batch, &last_logits_per_seq, nullptr);
+}
+
+bool Runtime::forward_batch_paged_argmax(const BatchStepInput& batch,
+                                         std::vector<std::int32_t>& next_tokens_per_seq) {
+    return forward_batch_paged_impl(batch, nullptr, &next_tokens_per_seq);
+}
+
+bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
+                                       std::vector<std::vector<float>>* last_logits_per_seq,
+                                       std::vector<std::int32_t>* next_tokens_per_seq) {
     if (!model_ || !model_loaded_) return false;
     const std::size_t B = batch.seq_ids.size();
     if (B == 0 || B != batch.token_chunks.size()) return false;
@@ -871,118 +984,221 @@ bool Runtime::forward_batch_paged(const BatchStepInput& batch,
         const std::size_t head_dim = static_cast<std::size_t>(gw.head_dim);
         const std::size_t kv_dim = n_kv_heads * head_dim;
         const std::size_t vocab_size = static_cast<std::size_t>(gw.vocab_size);
+        const bool do_argmax = (next_tokens_per_seq != nullptr);
+        const bool is_decode_step = (num_rows == B && B <= 8);
 
-        std::vector<std::int32_t> last_rows_i32(B);
-        for (std::size_t s = 0; s < B; ++s) {
-            last_rows_i32[s] = static_cast<std::int32_t>(last_row_index[s]);
+        // Round block-table stride up to a stable cap during decode so SYCL command_graph
+        // never invalidates as sequences cross KV page boundaries.
+        std::size_t bt_stride = max_pages_per_seq;
+        if (is_decode_step) {
+            std::size_t cap = 64;
+            while (cap < max_pages_per_seq) cap *= 2;
+            bt_stride = std::min(cap, kv_cache_->num_pages());
+            if (bt_stride < max_pages_per_seq) bt_stride = max_pages_per_seq;
         }
+
+        const std::size_t off_tok = 0;
+        const std::size_t off_pos = off_tok + num_rows;
+        const std::size_t off_rseq = off_pos + num_rows;
+        const std::size_t off_spage = off_rseq + num_rows;
+        const std::size_t off_soff = off_spage + num_rows;
+        const std::size_t off_last_rows = off_soff + num_rows;
+        const std::size_t off_bt = off_last_rows + B;
+        const std::size_t total_meta_ints = off_bt + B * bt_stride;
 
         if (!gpu_workspace_) gpu_workspace_ = std::make_unique<GPUWorkspace>();
         auto& ws = *gpu_workspace_;
-        ws.ensure(num_rows, B, block_tables.size(), embd_dim, kv_dim, gw.max_ffn_dim, vocab_size);
+        ws.ensure(num_rows, B, total_meta_ints, embd_dim, kv_dim, gw.max_ffn_dim, vocab_size);
 
-        ws.tok.host_to_device_async(flat_tokens.data(), num_rows * sizeof(std::int32_t));
-        ws.pos.host_to_device_async(flat_positions.data(), num_rows * sizeof(std::int32_t));
-        ws.rseq.host_to_device_async(flat_row_seq_ids.data(), num_rows * sizeof(std::int32_t));
-        ws.spage.host_to_device_async(flat_slot_pages.data(), num_rows * sizeof(std::int32_t));
-        ws.soff.host_to_device_async(flat_slot_offsets.data(), num_rows * sizeof(std::int32_t));
-        ws.bt.host_to_device_async(block_tables.data(), block_tables.size() * sizeof(std::int32_t));
-        ws.last_rows.host_to_device_async(last_rows_i32.data(), B * sizeof(std::int32_t));
+        // Pack all metadata into ONE pinned host buffer -> ONE async memcpy per step
+        std::int32_t* mh = ws.meta_host;
+        std::memcpy(mh + off_tok, flat_tokens.data(), num_rows * sizeof(std::int32_t));
+        std::memcpy(mh + off_pos, flat_positions.data(), num_rows * sizeof(std::int32_t));
+        std::memcpy(mh + off_rseq, flat_row_seq_ids.data(), num_rows * sizeof(std::int32_t));
+        std::memcpy(mh + off_spage, flat_slot_pages.data(), num_rows * sizeof(std::int32_t));
+        std::memcpy(mh + off_soff, flat_slot_offsets.data(), num_rows * sizeof(std::int32_t));
+        for (std::size_t s = 0; s < B; ++s) {
+            mh[off_last_rows + s] = static_cast<std::int32_t>(last_row_index[s]);
+            const auto& seq_pt = sequences_.at(batch.seq_ids[s]).page_table;
+            std::memcpy(mh + off_bt + s * bt_stride, seq_pt.data(),
+                        seq_pt.size() * sizeof(std::int32_t));
+        }
+
+        const std::int32_t* md = ws.meta_dev;
+        const std::int32_t* tok_p = md + off_tok;
+        const std::int32_t* pos_p = md + off_pos;
+        const std::int32_t* rseq_p = md + off_rseq;
+        const std::int32_t* spage_p = md + off_spage;
+        const std::int32_t* soff_p = md + off_soff;
+        const std::int32_t* last_rows_p = md + off_last_rows;
+        const std::int32_t* bt_p = md + off_bt;
 
         auto* hidden_p = static_cast<float*>(ws.hidden.data());
-        auto* normed_p = static_cast<float*>(ws.normed.data());
         auto* normed_f16_p = static_cast<std::uint16_t*>(ws.normed_f16.data());
+        auto* qkv_p = static_cast<float*>(ws.qkv.data());
         auto* q_p = static_cast<float*>(ws.q.data());
-        auto* k_p = static_cast<float*>(ws.k.data());
-        auto* v_p = static_cast<float*>(ws.v.data());
-        auto* attn_out_p = static_cast<float*>(ws.attn_out.data());
         auto* attn_out_f16_p = static_cast<std::uint16_t*>(ws.attn_out_f16.data());
         auto* attn_proj_p = static_cast<float*>(ws.attn_proj.data());
-        auto* ffn_gate_p = static_cast<float*>(ws.ffn_gate.data());
-        auto* ffn_up_p = static_cast<float*>(ws.ffn_up.data());
-        auto* ffn_act_p = static_cast<float*>(ws.ffn_act.data());
+        auto* ffn_gu_p = static_cast<float*>(ws.ffn_gu.data());
         auto* ffn_act_f16_p = static_cast<std::uint16_t*>(ws.ffn_act_f16.data());
         auto* ffn_down_p = static_cast<float*>(ws.ffn_down.data());
         auto* last_hidden_p = static_cast<float*>(ws.last_hidden.data());
-        auto* last_normed_p = static_cast<float*>(ws.last_normed.data());
         auto* last_normed_f16_p = static_cast<std::uint16_t*>(ws.last_normed_f16.data());
         auto* logits_p = static_cast<float*>(ws.logits.data());
+        auto* argmax_p = static_cast<std::int32_t*>(ws.argmax_out.data());
         auto* kv_pool_p = static_cast<std::uint16_t*>(kv_cache_->pool_base());
 
-        kernel_embedding_f16_to_f32(
-            static_cast<const std::int32_t*>(ws.tok.data()),
-            static_cast<const std::uint16_t*>(gw.token_embd_f16.data()),
-            hidden_p, num_rows, embd_dim, vocab_size);
+        auto emit_kernels = [&]() {
+            if (gw.tied_embeddings) {
+                dispatch_embedding_from_weight(tok_p, gw.lm_head, hidden_p, num_rows);
+            } else {
+                kernel_embedding_f16_to_f32(
+                    tok_p,
+                    static_cast<const std::uint16_t*>(gw.token_embd_f16.data()),
+                    hidden_p, num_rows, embd_dim, vocab_size);
+            }
 
-        for (std::size_t layer = 0; layer < n_layers; ++layer) {
-            const auto& lw = gw.layers[layer];
-            const float* an_p = lw.attn_norm.data()
-                ? static_cast<const float*>(lw.attn_norm.data()) : nullptr;
-            kernel_rms_norm_f32(hidden_p, normed_p, an_p, num_rows, embd_dim, gw.rms_norm_eps);
-            kernel_f32_to_f16(normed_p, normed_f16_p, num_rows * embd_dim);
+            for (std::size_t layer = 0; layer < n_layers; ++layer) {
+                const auto& lw = gw.layers[layer];
+                const float* an_p = lw.attn_norm.data()
+                    ? static_cast<const float*>(lw.attn_norm.data()) : nullptr;
+                if (layer == 0) {
+                    kernel_rms_norm_to_f16(hidden_p, normed_f16_p, an_p, num_rows, embd_dim, gw.rms_norm_eps);
+                } else {
+                    kernel_add_rms_norm_to_f16(hidden_p, ffn_down_p, normed_f16_p, an_p, num_rows, embd_dim, gw.rms_norm_eps);
+                }
 
-            dispatch_linear_gpu(normed_f16_p, lw.wq, q_p, num_rows);
-            dispatch_linear_gpu(normed_f16_p, lw.wk, k_p, num_rows);
-            dispatch_linear_gpu(normed_f16_p, lw.wv, v_p, num_rows);
+                // 1 fused QKV matmul instead of 3
+                dispatch_linear_gpu(normed_f16_p, lw.wqkv, qkv_p, num_rows);
 
-            kernel_rope_batched_f32(
-                q_p, k_p, static_cast<const std::int32_t*>(ws.pos.data()),
-                num_rows, n_heads, n_kv_heads, head_dim, gw.rope_theta);
+                // 1 fused RoPE + direct FP16 KV cache write
+                kernel_rope_qkv_and_kv_write_f16(
+                    qkv_p, q_p, kv_pool_p, pos_p, spage_p, soff_p,
+                    num_rows, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim, gw.rope_theta);
 
-            kernel_kv_cache_write_f16(
-                k_p, v_p, kv_pool_p,
-                static_cast<const std::int32_t*>(ws.spage.data()),
-                static_cast<const std::int32_t*>(ws.soff.data()),
-                num_rows, layer, n_layers, page_tokens, n_kv_heads, head_dim);
+                // FlashDecoding Split-K / Vectorized PagedAttention writing directly to FP16
+                kernel_paged_attention_f16_out(
+                    q_p, kv_pool_p, rseq_p, pos_p, bt_p, attn_out_f16_p,
+                    num_rows, bt_stride, layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim);
 
-            kernel_paged_attention_f32(
-                q_p, kv_pool_p,
-                static_cast<const std::int32_t*>(ws.rseq.data()),
-                static_cast<const std::int32_t*>(ws.pos.data()),
-                static_cast<const std::int32_t*>(ws.bt.data()),
-                attn_out_p, num_rows, max_pages_per_seq,
-                layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim);
+                dispatch_linear_gpu(attn_out_f16_p, lw.wo, attn_proj_p, num_rows);
 
-            kernel_f32_to_f16(attn_out_p, attn_out_f16_p, num_rows * embd_dim);
-            dispatch_linear_gpu(attn_out_f16_p, lw.wo, attn_proj_p, num_rows);
-            kernel_add_f32(hidden_p, attn_proj_p, num_rows * embd_dim);
+                if (!lw.has_ffn) {
+                    kernel_add_f32(hidden_p, attn_proj_p, num_rows * embd_dim);
+                    continue;
+                }
 
-            if (!lw.has_ffn) continue;
+                const std::size_t ffn_dim = static_cast<std::size_t>(lw.ffn_dim);
+                const float* fn_p = lw.ffn_norm.data()
+                    ? static_cast<const float*>(lw.ffn_norm.data()) : nullptr;
+                kernel_add_rms_norm_to_f16(hidden_p, attn_proj_p, normed_f16_p, fn_p, num_rows, embd_dim, gw.rms_norm_eps);
 
-            const std::size_t ffn_dim = static_cast<std::size_t>(lw.ffn_dim);
-            const float* fn_p = lw.ffn_norm.data()
-                ? static_cast<const float*>(lw.ffn_norm.data()) : nullptr;
-            kernel_rms_norm_f32(hidden_p, normed_p, fn_p, num_rows, embd_dim, gw.rms_norm_eps);
-            kernel_f32_to_f16(normed_p, normed_f16_p, num_rows * embd_dim);
+                if (num_rows == 1 && lw.w_gate_up.mode == QuantMode::Q4) {
+                    // 4-in-1 fused BMG-Q4 Gate+Up+SwiGLU -> FP16
+                    kernel_linear_q4_gate_up_swiglu_f16(
+                        normed_f16_p,
+                        static_cast<const std::uint32_t*>(lw.w_gate_up.data.data()),
+                        static_cast<const std::uint16_t*>(lw.w_gate_up.scales.data()),
+                        ffn_act_f16_p, embd_dim, ffn_dim);
+                } else {
+                    dispatch_linear_gpu(normed_f16_p, lw.w_gate_up, ffn_gu_p, num_rows);
+                    kernel_swiglu_split_to_f16(ffn_gu_p, ffn_act_f16_p, num_rows, ffn_dim);
+                }
+                dispatch_linear_gpu(ffn_act_f16_p, lw.w_down, ffn_down_p, num_rows);
+                if (layer + 1 == n_layers) {
+                    kernel_add_f32(hidden_p, ffn_down_p, num_rows * embd_dim);
+                }
+            }
 
-            dispatch_linear_gpu(normed_f16_p, lw.w_gate, ffn_gate_p, num_rows);
-            dispatch_linear_gpu(normed_f16_p, lw.w_up, ffn_up_p, num_rows);
-            kernel_swiglu_f32(ffn_gate_p, ffn_up_p, ffn_act_p, num_rows * ffn_dim);
-            kernel_f32_to_f16(ffn_act_p, ffn_act_f16_p, num_rows * ffn_dim);
-            dispatch_linear_gpu(ffn_act_f16_p, lw.w_down, ffn_down_p, num_rows);
-            kernel_add_f32(hidden_p, ffn_down_p, num_rows * embd_dim);
+            const float* out_n_p = gw.output_norm_f32.data()
+                ? static_cast<const float*>(gw.output_norm_f32.data()) : nullptr;
+            if (is_decode_step) {
+                kernel_rms_norm_to_f16(hidden_p, last_normed_f16_p, out_n_p, B, embd_dim, gw.rms_norm_eps);
+            } else {
+                kernel_gather_rows_f32(hidden_p, last_rows_p, last_hidden_p, B, embd_dim);
+                kernel_rms_norm_to_f16(last_hidden_p, last_normed_f16_p, out_n_p, B, embd_dim, gw.rms_norm_eps);
+            }
+            dispatch_linear_gpu(last_normed_f16_p, gw.lm_head, logits_p, B);
+
+            if (do_argmax) {
+                kernel_argmax_f32(logits_p, argmax_p, B, vocab_size);
+            }
+        };
+
+        auto& q_sycl = get_sycl_queue();
+        q_sycl.memcpy(ws.meta_dev, ws.meta_host, total_meta_ints * sizeof(std::int32_t));
+
+        bool launched_via_graph = false;
+        if (is_decode_step && do_argmax && !ws.graph_disabled) {
+            const bool key_match = (ws.graph_b == B &&
+                                    ws.graph_max_pages == bt_stride &&
+                                    ws.graph_kv_ptr == kv_pool_p &&
+                                    ws.graph_gw_ptr == &gw &&
+                                    ws.graph_alloc_gen == ws.alloc_gen &&
+                                    ws.graph_argmax == do_argmax);
+            if (!key_match) {
+                ws.invalidate_graph();
+                ws.graph_b = B;
+                ws.graph_max_pages = bt_stride;
+                ws.graph_kv_ptr = kv_pool_p;
+                ws.graph_gw_ptr = &gw;
+                ws.graph_alloc_gen = ws.alloc_gen;
+                ws.graph_argmax = do_argmax;
+            }
+            if (ws.decode_graph) {
+                try {
+                    q_sycl.ext_oneapi_graph(*ws.decode_graph);
+                    launched_via_graph = true;
+                } catch (const std::exception& e) {
+                    std::cerr << "Runtime: SYCL command_graph replay failed (" << e.what()
+                              << "), falling back to eager launch\n";
+                    ws.decode_graph.reset();
+                    ws.graph_disabled = true;
+                }
+            } else if (ws.graph_warmed) {
+                try {
+                    namespace syclexp = sycl::ext::oneapi::experimental;
+                    q_sycl.wait_and_throw();
+                    syclexp::command_graph<syclexp::graph_state::modifiable> g(
+                        q_sycl.get_context(), q_sycl.get_device(),
+                        {syclexp::property::graph::assume_buffer_outlives_graph{}});
+                    g.begin_recording(q_sycl);
+                    emit_kernels();
+                    g.end_recording();
+                    auto exec = g.finalize();
+                    ws.decode_graph = std::make_unique<GPUWorkspace::ExecGraph>(std::move(exec));
+                    q_sycl.ext_oneapi_graph(*ws.decode_graph);
+                    launched_via_graph = true;
+                } catch (const std::exception& e) {
+                    std::cerr << "Runtime: SYCL command_graph record failed (" << e.what()
+                              << "), falling back to eager launch\n";
+                    ws.decode_graph.reset();
+                    ws.graph_disabled = true;
+                }
+            } else {
+                ws.graph_warmed = true;
+            }
         }
 
-        // Gather ONLY the B last-token hidden states before final RMSNorm + LM head
-        kernel_gather_rows_f32(
-            hidden_p, static_cast<const std::int32_t*>(ws.last_rows.data()),
-            last_hidden_p, B, embd_dim);
-        const float* out_n_p = gw.output_norm_f32.data()
-            ? static_cast<const float*>(gw.output_norm_f32.data()) : nullptr;
-        kernel_rms_norm_f32(last_hidden_p, last_normed_p, out_n_p, B, embd_dim, gw.rms_norm_eps);
-        kernel_f32_to_f16(last_normed_p, last_normed_f16_p, B * embd_dim);
-        dispatch_linear_gpu(last_normed_f16_p, gw.lm_head, logits_p, B);
+        if (!launched_via_graph) {
+            emit_kernels();
+        }
 
-        device_synchronize();
+        if (do_argmax) {
+            next_tokens_per_seq->resize(B);
+            ws.argmax_out.device_to_host(next_tokens_per_seq->data(), B * sizeof(std::int32_t));
+        } else {
+            std::vector<float> b_logits(B * vocab_size);
+            ws.logits.device_to_host(b_logits.data(), b_logits.size() * sizeof(float));
+            last_logits_per_seq->resize(B);
+            for (std::size_t s = 0; s < B; ++s) {
+                (*last_logits_per_seq)[s].assign(
+                    b_logits.begin() + static_cast<std::ptrdiff_t>(s * vocab_size),
+                    b_logits.begin() + static_cast<std::ptrdiff_t>((s + 1) * vocab_size));
+            }
+        }
 
-        std::vector<float> b_logits(B * vocab_size);
-        ws.logits.device_to_host(b_logits.data(), b_logits.size() * sizeof(float));
-
-        last_logits_per_seq.resize(B);
         for (std::size_t s = 0; s < B; ++s) {
-            last_logits_per_seq[s].assign(
-                b_logits.begin() + static_cast<std::ptrdiff_t>(s * vocab_size),
-                b_logits.begin() + static_cast<std::ptrdiff_t>((s + 1) * vocab_size));
             sequences_.at(batch.seq_ids[s]).num_cached_tokens += batch.token_chunks[s].size();
         }
         return true;
@@ -1156,13 +1372,22 @@ bool Runtime::forward_batch_paged(const BatchStepInput& batch,
 
     const float* final_norm_w = tensor_as_f32(find_norm_tensor(*model_));
     const float* lm_head = tensor_as_f32(find_lm_head_tensor(*model_));
-    last_logits_per_seq.resize(B);
+    if (last_logits_per_seq) last_logits_per_seq->resize(B);
+    if (next_tokens_per_seq) next_tokens_per_seq->resize(B);
     std::vector<float> fn(embd_dim);
+    std::vector<float> row_logits(vocab_size);
     for (std::size_t s = 0; s < B; ++s) {
         const std::size_t r = last_row_index[s];
         CPUKernels::rms_norm_f32(&hidden[r * embd_dim], fn.data(), final_norm_w, embd_dim, 1e-5f);
-        last_logits_per_seq[s].assign(vocab_size, 0.0f);
-        CPUKernels::linear_f32(fn.data(), lm_head, nullptr, last_logits_per_seq[s].data(), embd_dim, vocab_size);
+        row_logits.assign(vocab_size, 0.0f);
+        CPUKernels::linear_f32(fn.data(), lm_head, nullptr, row_logits.data(), embd_dim, vocab_size);
+        if (last_logits_per_seq) {
+            (*last_logits_per_seq)[s] = row_logits;
+        }
+        if (next_tokens_per_seq) {
+            auto it = std::max_element(row_logits.begin(), row_logits.end());
+            (*next_tokens_per_seq)[s] = static_cast<std::int32_t>(std::distance(row_logits.begin(), it));
+        }
         sequences_.at(batch.seq_ids[s]).num_cached_tokens += batch.token_chunks[s].size();
     }
     return true;

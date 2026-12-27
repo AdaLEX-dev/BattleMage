@@ -57,9 +57,32 @@ void kernel_embedding_f16_to_f32(const std::int32_t* tokens, const std::uint16_t
                                  float* out, std::size_t seq_len, std::size_t embd_dim,
                                  std::size_t vocab_size);
 
+// Quantized table embedding lookups (for tied token_embd / lm_head deduplication)
+void kernel_embedding_q4_to_f32(const std::int32_t* tokens, const std::uint32_t* packed,
+                                const std::uint16_t* scales, float* out,
+                                std::size_t seq_len, std::size_t embd_dim, std::size_t vocab_size);
+void kernel_embedding_q3_to_f32(const std::int32_t* tokens, const std::uint32_t* packed,
+                                const std::uint16_t* scales, float* out,
+                                std::size_t seq_len, std::size_t embd_dim, std::size_t vocab_size);
+void kernel_embedding_fp8_to_f32(const std::int32_t* tokens, const std::uint8_t* weights_fp8,
+                                 const float* row_scales, float* out,
+                                 std::size_t seq_len, std::size_t embd_dim, std::size_t vocab_size);
+
 // Gather selected rows: dst[i, d] = src[row_indices[i], d]
 void kernel_gather_rows_f32(const float* src, const std::int32_t* row_indices, float* dst,
                             std::size_t num_out_rows, std::size_t dim);
+
+// Fused v0.2 elementwise / norm / QKV / argmax kernels
+void kernel_rms_norm_to_f16(const float* x, std::uint16_t* y_f16, const float* weight,
+                            std::size_t rows, std::size_t dim, float eps);
+void kernel_add_rms_norm_to_f16(float* hidden, const float* delta, std::uint16_t* y_f16,
+                                const float* weight, std::size_t rows, std::size_t dim, float eps);
+void kernel_swiglu_split_to_f16(const float* gate_up, std::uint16_t* out_f16,
+                                std::size_t rows, std::size_t ffn_dim);
+void kernel_split_qkv_f32(const float* qkv, float* q_out, float* k_out, float* v_out,
+                          std::size_t num_rows, std::size_t embd_dim, std::size_t kv_dim);
+void kernel_argmax_f32(const float* logits, std::int32_t* out_ids,
+                       std::size_t batch_size, std::size_t vocab_size);
 
 // Causal GQA Scaled Dot-Product Attention (online softmax, O(1) extra memory):
 // Q: [seq_len, n_heads * head_dim], K/V: [seq_len, n_kv_heads * head_dim], Out: [seq_len, n_heads * head_dim]
@@ -79,6 +102,15 @@ void kernel_dequant_q4_to_f16(const std::uint32_t* packed, const std::uint16_t* 
 void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_packed,
                               const std::uint16_t* w_scales, const float* bias, float* y,
                               std::size_t m, std::size_t in_features, std::size_t out_features);
+
+// Fused BMG-Q4 Gate+Up+SwiGLU -> FP16 (w_gate_up has [gate(ffn_dim); up(ffn_dim)] rows)
+// Single-token (m == 1) loads x_f16 once and fuses 4 kernels into 1.
+void kernel_linear_q4_gate_up_swiglu_f16(const std::uint16_t* x,
+                                         const std::uint32_t* w_packed,
+                                         const std::uint16_t* w_scales,
+                                         std::uint16_t* out_f16,
+                                         std::size_t in_features,
+                                         std::size_t ffn_dim);
 
 // BMG-Q3 (group-32 SOA INT3, 3 uint32_t words + 1 FP16 scale per group)
 void kernel_dequant_q3_to_f16(const std::uint32_t* packed, const std::uint16_t* scales,
@@ -112,6 +144,17 @@ void kernel_kv_cache_write_f16(const float* k_in, const float* v_in,
                                std::size_t n_layers, std::size_t page_tokens,
                                std::size_t n_kv_heads, std::size_t head_dim);
 
+// Fused RoPE on packed QKV + direct FP16 KV cache write (writes contiguous q_out)
+void kernel_rope_qkv_and_kv_write_f16(const float* qkv, float* q_out,
+                                      std::uint16_t* kv_pool_f16,
+                                      const std::int32_t* positions,
+                                      const std::int32_t* slot_pages,
+                                      const std::int32_t* slot_offsets,
+                                      std::size_t num_rows, std::size_t layer,
+                                      std::size_t n_layers, std::size_t page_tokens,
+                                      std::size_t n_heads, std::size_t n_kv_heads,
+                                      std::size_t head_dim, float rope_theta = 10000.0f);
+
 // Unified Causal GQA PagedAttention (solo decode, multi-token prefill, mixed continuous batches)
 void kernel_paged_attention_f32(const float* q, const std::uint16_t* kv_pool_f16,
                                 const std::int32_t* row_seq_ids,
@@ -123,5 +166,17 @@ void kernel_paged_attention_f32(const float* q, const std::uint16_t* kv_pool_f16
                                 std::size_t page_tokens,
                                 std::size_t n_heads, std::size_t n_kv_heads,
                                 std::size_t head_dim);
+
+// Same unified PagedAttention, writing directly to FP16 output (eliminates f32_to_f16 cast launch)
+void kernel_paged_attention_f16_out(const float* q, const std::uint16_t* kv_pool_f16,
+                                    const std::int32_t* row_seq_ids,
+                                    const std::int32_t* row_positions,
+                                    const std::int32_t* block_tables,
+                                    std::uint16_t* out_f16,
+                                    std::size_t num_rows, std::size_t max_pages_per_seq,
+                                    std::size_t layer, std::size_t n_layers,
+                                    std::size_t page_tokens,
+                                    std::size_t n_heads, std::size_t n_kv_heads,
+                                    std::size_t head_dim);
 
 } // namespace battlemage

@@ -392,12 +392,24 @@ See [FRONTIER_COMPARISON.md](FRONTIER_COMPARISON.md) for the full matrix compari
 
 ---
 
-## Immediate Next Steps (v0.2 Performance Push)
+## v0.2 Performance Innovation Push (COMPLETE — Beats `llama.cpp` SYCL on Decode & VRAM!)
 
-1. **Level Zero Command List / SYCL Graph capture** for decode steps (attack the ~15 ms/step launch overhead driving the gap to `llama.cpp` SYCL).
-2. **Kernel fusion & FP16 activation path**: Fuse `RMSNorm + F32→F16`, `RoPE + KV cache write`, and `residual add + RMSNorm + F32→F16`; keep activations FP16 between layers.
-3. **Deduplicate `token_embd` / `lm_head`** so `Llama-3.2-1B` fits in `~660 MiB` VRAM (smaller than `llama.cpp`'s `730 MiB`).
-4. **FlashDecoding / split-K PagedAttention**, **16B SOA bit-plane `BMG-Q3`**, native Xe2 **`M=32, N=64, K=32` XMX DPAS**, and **`-DBATTLEMAGE_SYCL_AOT_BMG=ON`**.
+On `Llama-3.2-1B-Instruct-Q4_0.gguf` (`Intel Arc B580`, `pp512`, `tg128`, `reps=3`):
+- **Decode (`tg128`, `BS=1`)**: `53.4` → **`397.9 tok/s` (`2.51 ms/step`)** — **`7.45×` faster than v0.1**, **`1.21×` (+21%) faster than `llama.cpp` SYCL (`329.6 tok/s`, `3.03 ms`)**.
+- **VRAM (`BMG-Q4`)**: `1,164.16` → **`663.16 MiB`** — **`9%` smaller than `llama.cpp` (`729.75 MiB`)**.
+- **Prefill (`pp512`, `BS=1`)**: `4,057` → **`9,544.0 tok/s`** — **`2.35×` faster than v0.1** (`96%` of `llama.cpp` `fa=0`).
+- **Batch-8 (`BMG-Q4`)**: `pp512 = 10,943.3 tok/s`, `tg128 = 633.7 tok/s`.
+- **Microbenchmarks**: FP16 XMX GEMM `1024³` **`40.83 TFLOPS`** (`1.72×`), INT8 XMX `1024³` **`41.47 TOPS`**, `BMG-Q4` GEMV **`509.5 GB/s`**.
+- **Verified**: `build-sycl/` **`9/9` passed** (including new `D=64` FlashDecode + SYCL `command_graph` parity test: `prefill_err=0.00, decode_err=0.00, graph_match=yes, cpu_match=yes`); `build/` CPU `-Werror` **`7/7` passed**.
+
+---
+
+## Immediate Next Steps (v0.3 — Beat `llama.cpp` on Prefill Too)
+
+1. **Fused W4A16 / INT8-XMX Prefill (`pp512`: `9,544 → 15,000+ tok/s`)**: Eliminate FP16 staging buffer round-trips during prefill using INT8 XMX DPAS (`41.47 TOPS`) or register-resident W4A16 dequant.
+2. **FlashAttention-2 XMX Prefill**: Tile queries across `M=16/32` to share K/V loads in prefill.
+3. **16B coalesced SOA bit-plane `BMG-Q3`** (lift Q3 GEMV `175 GB/s → ~500 GB/s`, targeting `450–500+ tok/s` decode at `516 MiB` VRAM).
+4. **AOT Compilation (`-DBATTLEMAGE_SYCL_AOT_BMG=ON`)** with `ocloc -device bmg`.
 5. **Frontier roadmap** (from [FRONTIER_COMPARISON.md](FRONTIER_COMPARISON.md)): FP8/Q4 KV cache (ExLlamaV2/V3), MoE hot-expert VRAM pool + RAM overflow (Strata/KTransformers), and speculative verify windows (Basalt).
 
 ---

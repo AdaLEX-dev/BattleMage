@@ -10,15 +10,6 @@
 #include <string>
 #include <vector>
 
-namespace {
-
-int argmax(const std::vector<float>& v) {
-    auto it = std::max_element(v.begin(), v.end());
-    return static_cast<int>(std::distance(v.begin(), it));
-}
-
-} // namespace
-
 int main(int argc, char** argv) {
     std::string model_path;
     std::string quant_str = "q4";
@@ -92,23 +83,23 @@ int main(int argc, char** argv) {
             batch.token_chunks.push_back(prompt);
         }
 
-        std::vector<std::vector<float>> logits;
+        std::vector<std::int32_t> next_toks;
         auto p0 = std::chrono::high_resolution_clock::now();
-        if (!rt.forward_batch_paged(batch, logits)) return false;
+        if (!rt.forward_batch_paged_argmax(batch, next_toks)) return false;
         auto p1 = std::chrono::high_resolution_clock::now();
         pp_ms = std::chrono::duration<double, std::milli>(p1 - p0).count();
 
         for (int b = 0; b < batch_size; ++b) {
-            int tok = argmax(logits[static_cast<std::size_t>(b)]);
+            int tok = next_toks[static_cast<std::size_t>(b)];
             if (record_toks && b == 0) sample_toks.push_back(tok);
             batch.token_chunks[static_cast<std::size_t>(b)] = {tok};
         }
 
         auto g0 = std::chrono::high_resolution_clock::now();
         for (int step = 0; step < tg; ++step) {
-            if (!rt.forward_batch_paged(batch, logits)) return false;
+            if (!rt.forward_batch_paged_argmax(batch, next_toks)) return false;
             for (int b = 0; b < batch_size; ++b) {
-                int tok = argmax(logits[static_cast<std::size_t>(b)]);
+                int tok = next_toks[static_cast<std::size_t>(b)];
                 if (record_toks && b == 0 && step < 7) sample_toks.push_back(tok);
                 batch.token_chunks[static_cast<std::size_t>(b)] = {tok};
             }

@@ -66,6 +66,11 @@ public:
     bool forward_batch_paged(const BatchStepInput& batch,
                              std::vector<std::vector<float>>& last_logits_per_seq);
 
+    // Same unified forward pass, returning only greedy next-token IDs (on-GPU argmax,
+    // 4 bytes/seq D2H, eligible for SYCL command_graph decode replay).
+    bool forward_batch_paged_argmax(const BatchStepInput& batch,
+                                    std::vector<std::int32_t>& next_tokens_per_seq);
+
     // Full-prefix forward pass: input token IDs -> output logits [seq_len * vocab_size]
     bool forward_tokens(const std::vector<std::int32_t>& tokens, std::vector<float>& logits);
 
@@ -100,6 +105,9 @@ private:
     bool ensure_gpu_weights();
     bool ensure_kv_cache();
     void reset_kv_cache();
+    bool forward_batch_paged_impl(const BatchStepInput& batch,
+                                  std::vector<std::vector<float>>* last_logits_per_seq,
+                                  std::vector<std::int32_t>* next_tokens_per_seq);
     bool forward_cpu(const std::vector<std::int32_t>& tokens, std::vector<float>& logits);
     bool forward_gpu(const std::vector<std::int32_t>& tokens, std::vector<float>& logits);
 };
