@@ -1,0 +1,40 @@
+# Build
+/build/
+/out/
+bin/
+*.obj
+*.exe
+*.dll
+*.pdb
+*.so
+*.dylib
+*.a
+*.lib
+CMakeCache.txt
+CMakeFiles/
+Makefile
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+.vs/
+.idea/
+*.cache
+
+# Model weights / large binaries (do not commit)
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.exl
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temp
+*.tmp
+*.log
+scratch/
