@@ -52,6 +52,15 @@ void kernel_add_f32(float* y, const float* x, std::size_t n);
 void kernel_embedding_f32(const std::int32_t* tokens, const float* table, float* out,
                           std::size_t seq_len, std::size_t embd_dim, std::size_t vocab_size);
 
+// FP16 table embedding lookup: out[t, d] = float(table_f16[tokens[t], d])
+void kernel_embedding_f16_to_f32(const std::int32_t* tokens, const std::uint16_t* table_f16,
+                                 float* out, std::size_t seq_len, std::size_t embd_dim,
+                                 std::size_t vocab_size);
+
+// Gather selected rows: dst[i, d] = src[row_indices[i], d]
+void kernel_gather_rows_f32(const float* src, const std::int32_t* row_indices, float* dst,
+                            std::size_t num_out_rows, std::size_t dim);
+
 // Causal GQA Scaled Dot-Product Attention (online softmax, O(1) extra memory):
 // Q: [seq_len, n_heads * head_dim], K/V: [seq_len, n_kv_heads * head_dim], Out: [seq_len, n_heads * head_dim]
 void kernel_attention_gqa_f32(const float* q, const float* k, const float* v, float* out,

@@ -114,26 +114,29 @@ void write_tiny_gguf(const std::filesystem::path& path,
     os.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
 
     for (const auto& kv : kvs) {
-        auto raw_type = static_cast<std::uint8_t>(kv.type);
-        os.write(reinterpret_cast<const char*>(&raw_type), 1);
-        auto klen = static_cast<std::uint32_t>(kv.key.size());
-        os.write(reinterpret_cast<const char*>(&klen), 4);
-        os.write(kv.key.data(), klen);
+        std::uint64_t klen = kv.key.size();
+        os.write(reinterpret_cast<const char*>(&klen), sizeof(klen));
+        os.write(kv.key.data(), static_cast<std::streamsize>(klen));
+        auto raw_type = static_cast<std::uint32_t>(kv.type);
+        os.write(reinterpret_cast<const char*>(&raw_type), sizeof(raw_type));
         if (kv.type == GGUFValueType::UINT32) {
             os.write(reinterpret_cast<const char*>(&kv.u32), 4);
         } else if (kv.type == GGUFValueType::FLOAT32) {
             os.write(reinterpret_cast<const char*>(&kv.f32), 4);
         }
     }
-    write_pad32(os);
 
     for (const auto& t : tensors) {
-        auto nlen = static_cast<std::uint32_t>(t.name.size());
-        os.write(reinterpret_cast<const char*>(&nlen), 4);
-        os.write(t.name.data(), nlen);
+        std::uint64_t nlen = t.name.size();
+        os.write(reinterpret_cast<const char*>(&nlen), sizeof(nlen));
+        os.write(t.name.data(), static_cast<std::streamsize>(nlen));
         auto ndims = static_cast<std::uint32_t>(t.dims.size());
         os.write(reinterpret_cast<const char*>(&ndims), 4);
-        for (auto d : t.dims) os.write(reinterpret_cast<const char*>(&d), 8);
+        // Official GGUF v3 stores dims innermost-first [ne0, ne1, ...]
+        for (auto it = t.dims.rbegin(); it != t.dims.rend(); ++it) {
+            std::uint64_t d = static_cast<std::uint64_t>(*it);
+            os.write(reinterpret_cast<const char*>(&d), sizeof(d));
+        }
         auto raw_type = static_cast<std::uint32_t>(GGMLType::F32);
         os.write(reinterpret_cast<const char*>(&raw_type), 4);
         os.write(reinterpret_cast<const char*>(&t.offset), 8);

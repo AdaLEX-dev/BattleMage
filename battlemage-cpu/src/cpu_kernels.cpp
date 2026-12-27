@@ -180,23 +180,33 @@ bool Model::load_from_gguf(const std::string& path) {
 
     const auto& meta = reader.meta();
 
-    // Parse metadata for architecture info
+    // Parse metadata for architecture info (supports any {arch}.* prefix, defaulting to "llama")
+    std::string arch = "llama";
     for (const auto& kv : meta.kv) {
-        if (kv.key == "llama.context_length") ctx_len_ = kv.int_value;
-        if (kv.key == "llama.embedding_length") embedding_dim_ = kv.int_value;
-        if (kv.key == "llama.block_count") n_layers_ = kv.int_value;
-        if (kv.key == "llama.attention.head_count") n_heads_ = kv.int_value;
-        if (kv.key == "llama.attention.head_count_kv") n_kv_heads_ = kv.int_value;
-        if (kv.key == "llama.feed_forward_length") ffn_dim_ = kv.int_value;
-        if (kv.key == "llama.rope.freq_base") rope_theta_ = static_cast<float>(kv.float_value);
+        if (kv.key == "general.architecture" && !kv.string_value.empty()) {
+            arch = kv.string_value;
+        }
+    }
+    for (const auto& kv : meta.kv) {
+        if (kv.key == arch + ".context_length") ctx_len_ = kv.int_value;
+        if (kv.key == arch + ".embedding_length") embedding_dim_ = kv.int_value;
+        if (kv.key == arch + ".block_count") n_layers_ = kv.int_value;
+        if (kv.key == arch + ".attention.head_count") n_heads_ = kv.int_value;
+        if (kv.key == arch + ".attention.head_count_kv") n_kv_heads_ = kv.int_value;
+        if (kv.key == arch + ".feed_forward_length") ffn_dim_ = kv.int_value;
+        if (kv.key == arch + ".rope.freq_base") rope_theta_ = static_cast<float>(kv.float_value);
+        if (kv.key == arch + ".attention.layer_norm_rms_epsilon") {
+            rms_norm_eps_ = static_cast<float>(kv.float_value);
+        }
     }
 
-    std::cout << "Model: ctx_len=" << ctx_len_
+    std::cout << "Model (" << arch << "): ctx_len=" << ctx_len_
               << " emb_dim=" << embedding_dim_
               << " layers=" << n_layers_
               << " heads=" << n_heads_
               << " kv_heads=" << n_kv_heads_
-              << " rope_theta=" << rope_theta_ << "\n";
+              << " rope_theta=" << rope_theta_
+              << " rms_eps=" << rms_norm_eps_ << "\n";
 
     // Load all tensors
     for (std::size_t i = 0; i < meta.tensors.size(); ++i) {
@@ -207,7 +217,7 @@ bool Model::load_from_gguf(const std::string& path) {
             continue;
         }
 
-        // Convert F16 and quantized types to F32 for uniform CPU baseline loading
+        // Convert F16, BF16, and quantized types to F32 for uniform baseline loading
         if (ti.type == GGMLType::F16) {
             Tensor f32_t(Tensor::DType::F32, ti.dims);
             const auto* src = static_cast<const std::uint16_t*>(t.data());
@@ -217,7 +227,16 @@ bool Model::load_from_gguf(const std::string& path) {
                 dst[idx] = fp16_to_f32(reinterpret_cast<const std::uint8_t*>(&src[idx]));
             }
             t = std::move(f32_t);
-        } else if (ti.type != GGMLType::F32 && ti.type != GGMLType::BF16) {
+        } else if (ti.type == GGMLType::BF16) {
+            Tensor f32_t(Tensor::DType::F32, ti.dims);
+            const auto* src = static_cast<const std::uint16_t*>(t.data());
+            auto* dst = static_cast<float*>(f32_t.data());
+            std::size_t n = static_cast<std::size_t>(t.numel());
+            for (std::size_t idx = 0; idx < n; ++idx) {
+                dst[idx] = bf16_bits_to_f32(src[idx]);
+            }
+            t = std::move(f32_t);
+        } else if (ti.type != GGMLType::F32) {
             Tensor dequantized;
             const std::uint8_t* raw = static_cast<const std::uint8_t*>(t.data());
             if (!dequantize_tensor(ti, raw, dequantized)) {

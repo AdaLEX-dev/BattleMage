@@ -260,8 +260,28 @@ See `F:\ProgrammingToolsLocal\README.MD` for the full reference and `F:\Programm
 | M2 | GGUF loader + CPU reference inference (baseline correctness) | ✅ Complete |
 | M3 | Battlemage kernel port (Xe2-HPG XMX) + GPU inference | ✅ Complete (committed `17f62dc`) |
 | M4 | Quantization (INT4/INT3/FP8/INT8 XMX) on Battlemage | ✅ Complete (committed `fe957b5`) |
-| M5 | Paged KV cache + incremental decode + continuous batching | ✅ Complete (9/9 SYCL tests, 7/7 CPU tests) |
-| M6 | Benchmark vs llama.cpp on Battlemage hardware | ⏸️ Next |
+| M5 | Paged KV cache + incremental decode + continuous batching | ✅ Complete (committed `8e7c84e`) |
+| M6 | Benchmark vs llama.cpp on Battlemage hardware | ✅ Complete — see [BENCHMARKS.md](BENCHMARKS.md) |
+
+---
+
+## M6 — Real GGUF v3 & Head-to-Head Benchmark vs `llama.cpp` SYCL (COMPLETE)
+
+See [BENCHMARKS.md](BENCHMARKS.md) for full tables, microbenchmarks, reproduction commands, and bottleneck analysis.
+
+**What was built:**
+- Official **GGUF v3 reader** (`battlemage-gguf/`): `u64` string lengths, nested `ARRAY` skipping, `general.alignment`, GGML→row-major dim reversal, exact `GGMLType` enum values.
+- Exact GGUF v3 block dequantizers (`battlemage-quant/`): `Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q6_K`, `BF16`, `F16`, `F32`.
+- Architecture-agnostic metadata (`{arch}.*`, `rms_norm_eps`) in `battlemage-cpu/`.
+- **Persistent `GPUWorkspace`**, non-blocking `host_to_device_async()`, FP16 embedding table (`kernel_embedding_f16_to_f32`), last-row gather before final RMSNorm + LM head (`kernel_gather_rows_f32`), and dedicated `m == 1` + fused `2 <= m <= 8` multi-row W4A16 kernels.
+- `tools/bench.cpp` (`battlemage-bench`) + reference `build-llamacpp-sycl\bin\llama-bench.exe` (`oneDNN`, `MKL`, `XMX DPAS`, `ESIMD`, `Level Zero`, `SYCL Graph`).
+
+**Headline Arc B580 Results (`Llama-3.2-1B-Instruct-Q4_0.gguf`, `pp512`, `tg128`, `reps=3`):**
+- **Battlemage `BMG-Q4` (`BS=1`)**: `pp512 = 4,057.0 tok/s`, `tg128 = 53.4 tok/s` (`18.72 ms/step`), `1164.16 MiB` VRAM
+- **Battlemage `BMG-Q4` (`BS=4`)**: `pp512 = 4,418.3 tok/s`, `tg128 = 166.6 tok/s` (`41.6/seq`)
+- **Battlemage `BMG-Q4` (`BS=8`)**: `pp512 = 4,674.9 tok/s`, **`tg128 = 267.3 tok/s`** (`33.4/seq`)
+- **`llama.cpp` SYCL (`fa=1`)**: `pp512 = 13,887.0 tok/s`, `tg128 = 329.6 tok/s` (`3.03 ms/step`), `729.75 MiB` VRAM
+- **Unit tests**: `9/9` passed (`build-sycl/`, Release); `7/7` passed (`build/` CPU LLVM-MinGW `-Werror`).
 
 ---
 
@@ -372,12 +392,13 @@ See [FRONTIER_COMPARISON.md](FRONTIER_COMPARISON.md) for the full matrix compari
 
 ---
 
-## Immediate Next Steps (in order)
+## Immediate Next Steps (v0.2 Performance Push)
 
-1. **M6 — Real model test & benchmark vs `llama.cpp` SYCL**: Load a real quantized GGUF model (e.g., Llama-3.2-1B / Qwen2.5-1.5B or 7B) and benchmark prefill & decode tok/s against `llama.cpp` SYCL on the exact same Arc B580.
-2. **BMG-Q3 SOA bit-planes & fused multi-row W4A16**: Move BMG-Q3 to 16-byte coalesced SOA bit-planes (targeting ~500 GB/s like BMG-Q4), and add a fused multi-row W4A16 kernel for small batches (`M = 2..16`) so `BS=8` BMG-Q4 beats FP16 even on small dimensions.
-3. **Native Xe2-HPG XMX tuning & AOT**: Exploit `M=32, N=64, K=32` / `M=1, N=64, K=32` `matrix_combinations` and test `-DBATTLEMAGE_SYCL_AOT_BMG=ON`.
-4. **Post-M6 frontier features** (from [FRONTIER_COMPARISON.md](FRONTIER_COMPARISON.md)): FP8/Q4 quantized KV cache (ExLlamaV2/V3), MoE hot-expert VRAM pool + RAM overflow (Strata/KTransformers), and speculative verify windows (Basalt).
+1. **Level Zero Command List / SYCL Graph capture** for decode steps (attack the ~15 ms/step launch overhead driving the gap to `llama.cpp` SYCL).
+2. **Kernel fusion & FP16 activation path**: Fuse `RMSNorm + F32→F16`, `RoPE + KV cache write`, and `residual add + RMSNorm + F32→F16`; keep activations FP16 between layers.
+3. **Deduplicate `token_embd` / `lm_head`** so `Llama-3.2-1B` fits in `~660 MiB` VRAM (smaller than `llama.cpp`'s `730 MiB`).
+4. **FlashDecoding / split-K PagedAttention**, **16B SOA bit-plane `BMG-Q3`**, native Xe2 **`M=32, N=64, K=32` XMX DPAS**, and **`-DBATTLEMAGE_SYCL_AOT_BMG=ON`**.
+5. **Frontier roadmap** (from [FRONTIER_COMPARISON.md](FRONTIER_COMPARISON.md)): FP8/Q4 KV cache (ExLlamaV2/V3), MoE hot-expert VRAM pool + RAM overflow (Strata/KTransformers), and speculative verify windows (Basalt).
 
 ---
 

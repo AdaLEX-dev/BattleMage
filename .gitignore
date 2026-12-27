@@ -1,6 +1,7 @@
 # Build
 /build/
 /build-sycl/
+/build-llamacpp-sycl/
 /out/
 bin/
 *.obj

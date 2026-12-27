@@ -18,8 +18,8 @@ struct GGUFHeader {
     std::uint64_t kv_count = 0;
 };
 
-// GGUF value types
-enum class GGUFValueType : std::uint8_t {
+// GGUF value types (official GGUF v2/v3 spec)
+enum class GGUFValueType : std::uint32_t {
     UINT8 = 0,
     INT8 = 1,
     UINT16 = 2,
@@ -35,44 +35,42 @@ enum class GGUFValueType : std::uint8_t {
     FLOAT64 = 12,
 };
 
-// GGML tensor types (quantization formats) - deduplicated
+// Official GGML tensor types (matches references/llama.cpp/ggml/include/ggml.h)
 enum class GGMLType : std::uint32_t {
     F32 = 0,
     F16 = 1,
     Q4_0 = 2,
     Q4_1 = 3,
-    Q5_0 = 4,
-    Q5_1 = 5,
-    Q8_0 = 6,
-    Q8_1 = 7,
-    Q2_K = 8,
-    Q3_K_S = 9,
-    Q3_K_M = 10,
-    Q3_K_L = 11,
-    Q4_K_S = 12,
-    Q4_K_M = 13,
-    Q5_K_S = 14,
-    Q5_K_M = 15,
-    Q6_K = 16,
-    Q8_K = 17,
-    IQ2_XXS = 18,
-    IQ2_XS = 19,
-    IQ3_XXS = 20,
-    IQ1_S = 21,
-    IQ1_M = 22,
-    BF16 = 23,
-    Q4_K = 24,
-    Q5_K = 25,
-    IQ2_S = 26,
-    IQ3_S = 27,
-    I32 = 30,
-    I16 = 31,
-    I8 = 32,
+    Q5_0 = 6,
+    Q5_1 = 7,
+    Q8_0 = 8,
+    Q8_1 = 9,
+    Q2_K = 10,
+    Q3_K = 11,
+    Q4_K = 12,
+    Q5_K = 13,
+    Q6_K = 14,
+    Q8_K = 15,
+    IQ2_XXS = 16,
+    IQ2_XS = 17,
+    IQ3_XXS = 18,
+    IQ1_S = 19,
+    IQ4_NL = 20,
+    IQ3_S = 21,
+    IQ2_S = 22,
+    IQ4_XS = 23,
+    I8 = 24,
+    I16 = 25,
+    I32 = 26,
+    I64 = 27,
+    F64 = 28,
+    IQ1_M = 29,
+    BF16 = 30,
 };
 
 struct GGUFMetaKV {
     std::string key;
-    GGUFValueType type;
+    GGUFValueType type = GGUFValueType::UINT32;
     std::string string_value;
     std::int64_t int_value = 0;
     double float_value = 0.0;
@@ -82,8 +80,8 @@ struct GGUFMetaKV {
 
 struct TensorInfo {
     std::string name;
-    std::vector<std::int64_t> dims;
-    GGMLType type;
+    std::vector<std::int64_t> dims; // Row-major order after reversing GGML [ne0, ne1, ...]
+    GGMLType type = GGMLType::F32;
     std::uint64_t offset = 0;
     std::size_t size_bytes = 0;
 };
@@ -94,7 +92,7 @@ struct GGUFMeta {
     std::vector<TensorInfo> tensors;
 };
 
-// Full GGUF reader - parses header, metadata, and tensor table
+// Full GGUF v2/v3 reader - parses header, metadata (including nested arrays), and tensor table
 class GGUFReader {
 public:
     GGUFReader() = default;
@@ -110,6 +108,7 @@ public:
 private:
     GGUFMeta meta_;
     std::size_t file_size_ = 0;
+    std::uint64_t alignment_ = 32;
     std::streampos tensor_data_start_ = 0;
     std::string file_path_;
 

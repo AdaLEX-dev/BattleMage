@@ -78,6 +78,7 @@ public:
 
 private:
     struct GPUModelWeights;
+    struct GPUWorkspace;
     struct SequenceState {
         std::vector<std::int32_t> page_table;
         std::size_t num_cached_tokens = 0;
@@ -87,6 +88,7 @@ private:
     std::unique_ptr<Model> model_;
     std::unique_ptr<Tokenizer> tokenizer_;
     std::unique_ptr<GPUModelWeights> gpu_weights_;
+    std::unique_ptr<GPUWorkspace> gpu_workspace_;
     std::unique_ptr<KVCache> kv_cache_;
     std::map<int, SequenceState> sequences_;
     int next_seq_id_ = 1;

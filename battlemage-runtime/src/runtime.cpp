@@ -173,7 +173,7 @@ struct Runtime::GPUModelWeights {
         }
     };
 
-    Buffer token_embd_f32;
+    Buffer token_embd_f16;
     Buffer output_norm_f32;
     GPUWeightMatrix lm_head;
     std::vector<LayerWeights> layers;
@@ -182,9 +182,87 @@ struct Runtime::GPUModelWeights {
     std::int64_t n_heads = 0;
     std::int64_t n_kv_heads = 0;
     std::int64_t head_dim = 0;
+    std::size_t max_ffn_dim = 0;
     float rope_theta = 10000.0f;
+    float rms_norm_eps = 1e-5f;
     std::size_t total_bytes = 0;
     std::size_t fp32_equiv_bytes = 0;
+#endif
+};
+
+struct Runtime::GPUWorkspace {
+#ifdef BATTLEMAGE_USE_SYCL
+    std::size_t cap_rows = 0;
+    std::size_t cap_b = 0;
+    std::size_t cap_bt = 0;
+
+    Buffer tok;
+    Buffer pos;
+    Buffer rseq;
+    Buffer spage;
+    Buffer soff;
+    Buffer bt;
+    Buffer last_rows;
+
+    Buffer hidden;
+    Buffer normed;
+    Buffer normed_f16;
+    Buffer q;
+    Buffer k;
+    Buffer v;
+    Buffer attn_out;
+    Buffer attn_out_f16;
+    Buffer attn_proj;
+    Buffer ffn_gate;
+    Buffer ffn_up;
+    Buffer ffn_act;
+    Buffer ffn_act_f16;
+    Buffer ffn_down;
+
+    Buffer last_hidden;
+    Buffer last_normed;
+    Buffer last_normed_f16;
+    Buffer logits;
+
+    void ensure(std::size_t rows, std::size_t B, std::size_t bt_len,
+                std::size_t embd_dim, std::size_t kv_dim,
+                std::size_t max_ffn_dim, std::size_t vocab_size) {
+        if (rows > cap_rows) {
+            cap_rows = rows;
+            tok = Buffer(rows * sizeof(std::int32_t));
+            pos = Buffer(rows * sizeof(std::int32_t));
+            rseq = Buffer(rows * sizeof(std::int32_t));
+            spage = Buffer(rows * sizeof(std::int32_t));
+            soff = Buffer(rows * sizeof(std::int32_t));
+
+            hidden = Buffer(rows * embd_dim * sizeof(float));
+            normed = Buffer(rows * embd_dim * sizeof(float));
+            normed_f16 = Buffer(rows * embd_dim * sizeof(std::uint16_t));
+            q = Buffer(rows * embd_dim * sizeof(float));
+            k = Buffer(rows * kv_dim * sizeof(float));
+            v = Buffer(rows * kv_dim * sizeof(float));
+            attn_out = Buffer(rows * embd_dim * sizeof(float));
+            attn_out_f16 = Buffer(rows * embd_dim * sizeof(std::uint16_t));
+            attn_proj = Buffer(rows * embd_dim * sizeof(float));
+            ffn_gate = Buffer(rows * max_ffn_dim * sizeof(float));
+            ffn_up = Buffer(rows * max_ffn_dim * sizeof(float));
+            ffn_act = Buffer(rows * max_ffn_dim * sizeof(float));
+            ffn_act_f16 = Buffer(rows * max_ffn_dim * sizeof(std::uint16_t));
+            ffn_down = Buffer(rows * embd_dim * sizeof(float));
+        }
+        if (B > cap_b) {
+            cap_b = B;
+            last_rows = Buffer(B * sizeof(std::int32_t));
+            last_hidden = Buffer(B * embd_dim * sizeof(float));
+            last_normed = Buffer(B * embd_dim * sizeof(float));
+            last_normed_f16 = Buffer(B * embd_dim * sizeof(std::uint16_t));
+            logits = Buffer(B * vocab_size * sizeof(float));
+        }
+        if (bt_len > cap_bt) {
+            cap_bt = bt_len;
+            bt = Buffer(bt_len * sizeof(std::int32_t));
+        }
+    }
 #endif
 };
 
@@ -291,6 +369,7 @@ std::size_t Runtime::kv_page_tokens() const {
 
 bool Runtime::load_model(const std::string& path) {
     gpu_weights_.reset();
+    gpu_workspace_.reset();
     reset_kv_cache();
     model_ = std::make_unique<Model>();
     if (!model_->load_from_gguf(path)) {
@@ -332,13 +411,25 @@ bool Runtime::ensure_gpu_weights() {
     gw->n_kv_heads = model_->n_kv_heads() > 0 ? model_->n_kv_heads() : gw->n_heads;
     gw->head_dim = gw->embd_dim / gw->n_heads;
     gw->rope_theta = model_->rope_theta();
+    gw->rms_norm_eps = model_->rms_norm_eps();
 
     std::size_t fp32_bytes = 0;
     auto track = [&](const Tensor& t) {
         fp32_bytes += static_cast<std::size_t>(t.numel()) * sizeof(float);
     };
 
-    gw->token_embd_f32 = upload_f32_to_device(*embd_t);
+    // Store embedding table as FP16 (halves VRAM for large 128k+ vocab models like Llama-3.2!)
+    {
+        const std::size_t en = static_cast<std::size_t>(embd_t->numel());
+        Buffer embd_f32_tmp(en * sizeof(float));
+        embd_f32_tmp.host_to_device(embd_t->data(), en * sizeof(float));
+        gw->token_embd_f16 = Buffer(en * sizeof(std::uint16_t));
+        kernel_f32_to_f16(
+            static_cast<const float*>(embd_f32_tmp.data()),
+            static_cast<std::uint16_t*>(gw->token_embd_f16.data()),
+            en);
+        device_synchronize();
+    }
     track(*embd_t);
     gw->lm_head = upload_weight_matrix(*lm_head_t, quant_mode_);
     track(*lm_head_t);
@@ -350,7 +441,8 @@ bool Runtime::ensure_gpu_weights() {
     const std::int64_t n_layers = model_->n_layers();
     gw->layers.reserve(static_cast<std::size_t>(n_layers));
 
-    std::size_t total_bytes = gw->token_embd_f32.size() + gw->output_norm_f32.size() + gw->lm_head.bytes();
+    std::size_t total_bytes = gw->token_embd_f16.size() + gw->output_norm_f32.size() + gw->lm_head.bytes();
+    gw->max_ffn_dim = static_cast<std::size_t>(gw->embd_dim);
 
     for (std::int64_t layer = 0; layer < n_layers; ++layer) {
         GPUModelWeights::LayerWeights lw;
@@ -386,6 +478,9 @@ bool Runtime::ensure_gpu_weights() {
         }
         if (tensor_as_f32(w_gate_t) && tensor_as_f32(w_up_t) && tensor_as_f32(w_down_t)) {
             lw.ffn_dim = w_up_t->shape()[0];
+            if (static_cast<std::size_t>(lw.ffn_dim) > gw->max_ffn_dim) {
+                gw->max_ffn_dim = static_cast<std::size_t>(lw.ffn_dim);
+            }
             lw.w_gate = upload_weight_matrix(*w_gate_t, quant_mode_); track(*w_gate_t);
             lw.w_up = upload_weight_matrix(*w_up_t, quant_mode_); track(*w_up_t);
             lw.w_down = upload_weight_matrix(*w_down_t, quant_mode_); track(*w_down_t);
@@ -406,6 +501,7 @@ bool Runtime::ensure_gpu_weights() {
               << std::fixed << std::setprecision(2) << ratio << "x vs FP32)\n";
 
     gpu_weights_ = std::move(gw);
+    gpu_workspace_ = std::make_unique<GPUWorkspace>();
     return true;
 #else
     return false;
@@ -469,16 +565,16 @@ bool Runtime::forward_gpu(const std::vector<std::int32_t>& tokens, std::vector<f
     auto* ffn_down_p = static_cast<float*>(ffn_down.data());
     auto* logits_p = static_cast<float*>(logits_buf.data());
 
-    kernel_embedding_f32(
+    kernel_embedding_f16_to_f32(
         static_cast<const std::int32_t*>(tok_buf.data()),
-        static_cast<const float*>(gw.token_embd_f32.data()),
+        static_cast<const std::uint16_t*>(gw.token_embd_f16.data()),
         hidden_p, seq_len, embd_dim, vocab_size);
 
     for (const auto& lw : gw.layers) {
         const float* an_p = lw.attn_norm.data()
             ? static_cast<const float*>(lw.attn_norm.data())
             : nullptr;
-        kernel_rms_norm_f32(hidden_p, normed_p, an_p, seq_len, embd_dim, 1e-5f);
+        kernel_rms_norm_f32(hidden_p, normed_p, an_p, seq_len, embd_dim, gw.rms_norm_eps);
         kernel_f32_to_f16(normed_p, normed_f16_p, seq_len * embd_dim);
 
         dispatch_linear_gpu(normed_f16_p, lw.wq, q_p, seq_len);
@@ -500,7 +596,7 @@ bool Runtime::forward_gpu(const std::vector<std::int32_t>& tokens, std::vector<f
         const float* fn_p = lw.ffn_norm.data()
             ? static_cast<const float*>(lw.ffn_norm.data())
             : nullptr;
-        kernel_rms_norm_f32(hidden_p, normed_p, fn_p, seq_len, embd_dim, 1e-5f);
+        kernel_rms_norm_f32(hidden_p, normed_p, fn_p, seq_len, embd_dim, gw.rms_norm_eps);
         kernel_f32_to_f16(normed_p, normed_f16_p, seq_len * embd_dim);
 
         dispatch_linear_gpu(normed_f16_p, lw.w_gate, ffn_gate_p, seq_len);
@@ -514,7 +610,7 @@ bool Runtime::forward_gpu(const std::vector<std::int32_t>& tokens, std::vector<f
     const float* out_n_p = gw.output_norm_f32.data()
         ? static_cast<const float*>(gw.output_norm_f32.data())
         : nullptr;
-    kernel_rms_norm_f32(hidden_p, normed_p, out_n_p, seq_len, embd_dim, 1e-5f);
+    kernel_rms_norm_f32(hidden_p, normed_p, out_n_p, seq_len, embd_dim, gw.rms_norm_eps);
     kernel_f32_to_f16(normed_p, normed_f16_p, seq_len * embd_dim);
     dispatch_linear_gpu(normed_f16_p, gw.lm_head, logits_p, seq_len);
 
@@ -776,71 +872,53 @@ bool Runtime::forward_batch_paged(const BatchStepInput& batch,
         const std::size_t kv_dim = n_kv_heads * head_dim;
         const std::size_t vocab_size = static_cast<std::size_t>(gw.vocab_size);
 
-        std::size_t max_ffn_dim = embd_dim;
-        for (const auto& lw : gw.layers) {
-            if (lw.has_ffn && static_cast<std::size_t>(lw.ffn_dim) > max_ffn_dim) {
-                max_ffn_dim = static_cast<std::size_t>(lw.ffn_dim);
-            }
+        std::vector<std::int32_t> last_rows_i32(B);
+        for (std::size_t s = 0; s < B; ++s) {
+            last_rows_i32[s] = static_cast<std::int32_t>(last_row_index[s]);
         }
 
-        Buffer tok_buf(num_rows * sizeof(std::int32_t));
-        Buffer pos_buf(num_rows * sizeof(std::int32_t));
-        Buffer rseq_buf(num_rows * sizeof(std::int32_t));
-        Buffer spage_buf(num_rows * sizeof(std::int32_t));
-        Buffer soff_buf(num_rows * sizeof(std::int32_t));
-        Buffer bt_buf(block_tables.size() * sizeof(std::int32_t));
+        if (!gpu_workspace_) gpu_workspace_ = std::make_unique<GPUWorkspace>();
+        auto& ws = *gpu_workspace_;
+        ws.ensure(num_rows, B, block_tables.size(), embd_dim, kv_dim, gw.max_ffn_dim, vocab_size);
 
-        tok_buf.host_to_device(flat_tokens.data(), tok_buf.size());
-        pos_buf.host_to_device(flat_positions.data(), pos_buf.size());
-        rseq_buf.host_to_device(flat_row_seq_ids.data(), rseq_buf.size());
-        spage_buf.host_to_device(flat_slot_pages.data(), spage_buf.size());
-        soff_buf.host_to_device(flat_slot_offsets.data(), soff_buf.size());
-        bt_buf.host_to_device(block_tables.data(), bt_buf.size());
+        ws.tok.host_to_device_async(flat_tokens.data(), num_rows * sizeof(std::int32_t));
+        ws.pos.host_to_device_async(flat_positions.data(), num_rows * sizeof(std::int32_t));
+        ws.rseq.host_to_device_async(flat_row_seq_ids.data(), num_rows * sizeof(std::int32_t));
+        ws.spage.host_to_device_async(flat_slot_pages.data(), num_rows * sizeof(std::int32_t));
+        ws.soff.host_to_device_async(flat_slot_offsets.data(), num_rows * sizeof(std::int32_t));
+        ws.bt.host_to_device_async(block_tables.data(), block_tables.size() * sizeof(std::int32_t));
+        ws.last_rows.host_to_device_async(last_rows_i32.data(), B * sizeof(std::int32_t));
 
-        Buffer hidden(num_rows * embd_dim * sizeof(float));
-        Buffer normed(num_rows * embd_dim * sizeof(float));
-        Buffer normed_f16(num_rows * embd_dim * sizeof(std::uint16_t));
-        Buffer q_buf(num_rows * embd_dim * sizeof(float));
-        Buffer k_buf(num_rows * kv_dim * sizeof(float));
-        Buffer v_buf(num_rows * kv_dim * sizeof(float));
-        Buffer attn_out(num_rows * embd_dim * sizeof(float));
-        Buffer attn_out_f16(num_rows * embd_dim * sizeof(std::uint16_t));
-        Buffer attn_proj(num_rows * embd_dim * sizeof(float));
-
-        Buffer ffn_gate(num_rows * max_ffn_dim * sizeof(float));
-        Buffer ffn_up(num_rows * max_ffn_dim * sizeof(float));
-        Buffer ffn_act(num_rows * max_ffn_dim * sizeof(float));
-        Buffer ffn_act_f16(num_rows * max_ffn_dim * sizeof(std::uint16_t));
-        Buffer ffn_down(num_rows * embd_dim * sizeof(float));
-        Buffer logits_buf(num_rows * vocab_size * sizeof(float));
-
-        auto* hidden_p = static_cast<float*>(hidden.data());
-        auto* normed_p = static_cast<float*>(normed.data());
-        auto* normed_f16_p = static_cast<std::uint16_t*>(normed_f16.data());
-        auto* q_p = static_cast<float*>(q_buf.data());
-        auto* k_p = static_cast<float*>(k_buf.data());
-        auto* v_p = static_cast<float*>(v_buf.data());
-        auto* attn_out_p = static_cast<float*>(attn_out.data());
-        auto* attn_out_f16_p = static_cast<std::uint16_t*>(attn_out_f16.data());
-        auto* attn_proj_p = static_cast<float*>(attn_proj.data());
-        auto* ffn_gate_p = static_cast<float*>(ffn_gate.data());
-        auto* ffn_up_p = static_cast<float*>(ffn_up.data());
-        auto* ffn_act_p = static_cast<float*>(ffn_act.data());
-        auto* ffn_act_f16_p = static_cast<std::uint16_t*>(ffn_act_f16.data());
-        auto* ffn_down_p = static_cast<float*>(ffn_down.data());
-        auto* logits_p = static_cast<float*>(logits_buf.data());
+        auto* hidden_p = static_cast<float*>(ws.hidden.data());
+        auto* normed_p = static_cast<float*>(ws.normed.data());
+        auto* normed_f16_p = static_cast<std::uint16_t*>(ws.normed_f16.data());
+        auto* q_p = static_cast<float*>(ws.q.data());
+        auto* k_p = static_cast<float*>(ws.k.data());
+        auto* v_p = static_cast<float*>(ws.v.data());
+        auto* attn_out_p = static_cast<float*>(ws.attn_out.data());
+        auto* attn_out_f16_p = static_cast<std::uint16_t*>(ws.attn_out_f16.data());
+        auto* attn_proj_p = static_cast<float*>(ws.attn_proj.data());
+        auto* ffn_gate_p = static_cast<float*>(ws.ffn_gate.data());
+        auto* ffn_up_p = static_cast<float*>(ws.ffn_up.data());
+        auto* ffn_act_p = static_cast<float*>(ws.ffn_act.data());
+        auto* ffn_act_f16_p = static_cast<std::uint16_t*>(ws.ffn_act_f16.data());
+        auto* ffn_down_p = static_cast<float*>(ws.ffn_down.data());
+        auto* last_hidden_p = static_cast<float*>(ws.last_hidden.data());
+        auto* last_normed_p = static_cast<float*>(ws.last_normed.data());
+        auto* last_normed_f16_p = static_cast<std::uint16_t*>(ws.last_normed_f16.data());
+        auto* logits_p = static_cast<float*>(ws.logits.data());
         auto* kv_pool_p = static_cast<std::uint16_t*>(kv_cache_->pool_base());
 
-        kernel_embedding_f32(
-            static_cast<const std::int32_t*>(tok_buf.data()),
-            static_cast<const float*>(gw.token_embd_f32.data()),
+        kernel_embedding_f16_to_f32(
+            static_cast<const std::int32_t*>(ws.tok.data()),
+            static_cast<const std::uint16_t*>(gw.token_embd_f16.data()),
             hidden_p, num_rows, embd_dim, vocab_size);
 
         for (std::size_t layer = 0; layer < n_layers; ++layer) {
             const auto& lw = gw.layers[layer];
             const float* an_p = lw.attn_norm.data()
                 ? static_cast<const float*>(lw.attn_norm.data()) : nullptr;
-            kernel_rms_norm_f32(hidden_p, normed_p, an_p, num_rows, embd_dim, 1e-5f);
+            kernel_rms_norm_f32(hidden_p, normed_p, an_p, num_rows, embd_dim, gw.rms_norm_eps);
             kernel_f32_to_f16(normed_p, normed_f16_p, num_rows * embd_dim);
 
             dispatch_linear_gpu(normed_f16_p, lw.wq, q_p, num_rows);
@@ -848,20 +926,20 @@ bool Runtime::forward_batch_paged(const BatchStepInput& batch,
             dispatch_linear_gpu(normed_f16_p, lw.wv, v_p, num_rows);
 
             kernel_rope_batched_f32(
-                q_p, k_p, static_cast<const std::int32_t*>(pos_buf.data()),
+                q_p, k_p, static_cast<const std::int32_t*>(ws.pos.data()),
                 num_rows, n_heads, n_kv_heads, head_dim, gw.rope_theta);
 
             kernel_kv_cache_write_f16(
                 k_p, v_p, kv_pool_p,
-                static_cast<const std::int32_t*>(spage_buf.data()),
-                static_cast<const std::int32_t*>(soff_buf.data()),
+                static_cast<const std::int32_t*>(ws.spage.data()),
+                static_cast<const std::int32_t*>(ws.soff.data()),
                 num_rows, layer, n_layers, page_tokens, n_kv_heads, head_dim);
 
             kernel_paged_attention_f32(
                 q_p, kv_pool_p,
-                static_cast<const std::int32_t*>(rseq_buf.data()),
-                static_cast<const std::int32_t*>(pos_buf.data()),
-                static_cast<const std::int32_t*>(bt_buf.data()),
+                static_cast<const std::int32_t*>(ws.rseq.data()),
+                static_cast<const std::int32_t*>(ws.pos.data()),
+                static_cast<const std::int32_t*>(ws.bt.data()),
                 attn_out_p, num_rows, max_pages_per_seq,
                 layer, n_layers, page_tokens, n_heads, n_kv_heads, head_dim);
 
@@ -874,7 +952,7 @@ bool Runtime::forward_batch_paged(const BatchStepInput& batch,
             const std::size_t ffn_dim = static_cast<std::size_t>(lw.ffn_dim);
             const float* fn_p = lw.ffn_norm.data()
                 ? static_cast<const float*>(lw.ffn_norm.data()) : nullptr;
-            kernel_rms_norm_f32(hidden_p, normed_p, fn_p, num_rows, embd_dim, 1e-5f);
+            kernel_rms_norm_f32(hidden_p, normed_p, fn_p, num_rows, embd_dim, gw.rms_norm_eps);
             kernel_f32_to_f16(normed_p, normed_f16_p, num_rows * embd_dim);
 
             dispatch_linear_gpu(normed_f16_p, lw.w_gate, ffn_gate_p, num_rows);
@@ -885,23 +963,26 @@ bool Runtime::forward_batch_paged(const BatchStepInput& batch,
             kernel_add_f32(hidden_p, ffn_down_p, num_rows * embd_dim);
         }
 
+        // Gather ONLY the B last-token hidden states before final RMSNorm + LM head
+        kernel_gather_rows_f32(
+            hidden_p, static_cast<const std::int32_t*>(ws.last_rows.data()),
+            last_hidden_p, B, embd_dim);
         const float* out_n_p = gw.output_norm_f32.data()
             ? static_cast<const float*>(gw.output_norm_f32.data()) : nullptr;
-        kernel_rms_norm_f32(hidden_p, normed_p, out_n_p, num_rows, embd_dim, 1e-5f);
-        kernel_f32_to_f16(normed_p, normed_f16_p, num_rows * embd_dim);
-        dispatch_linear_gpu(normed_f16_p, gw.lm_head, logits_p, num_rows);
+        kernel_rms_norm_f32(last_hidden_p, last_normed_p, out_n_p, B, embd_dim, gw.rms_norm_eps);
+        kernel_f32_to_f16(last_normed_p, last_normed_f16_p, B * embd_dim);
+        dispatch_linear_gpu(last_normed_f16_p, gw.lm_head, logits_p, B);
 
         device_synchronize();
 
-        std::vector<float> all_logits(num_rows * vocab_size);
-        logits_buf.device_to_host(all_logits.data(), all_logits.size() * sizeof(float));
+        std::vector<float> b_logits(B * vocab_size);
+        ws.logits.device_to_host(b_logits.data(), b_logits.size() * sizeof(float));
 
         last_logits_per_seq.resize(B);
         for (std::size_t s = 0; s < B; ++s) {
-            const std::size_t r = last_row_index[s];
             last_logits_per_seq[s].assign(
-                all_logits.begin() + static_cast<std::ptrdiff_t>(r * vocab_size),
-                all_logits.begin() + static_cast<std::ptrdiff_t>((r + 1) * vocab_size));
+                b_logits.begin() + static_cast<std::ptrdiff_t>(s * vocab_size),
+                b_logits.begin() + static_cast<std::ptrdiff_t>((s + 1) * vocab_size));
             sequences_.at(batch.seq_ids[s]).num_cached_tokens += batch.token_chunks[s].size();
         }
         return true;

@@ -24,20 +24,22 @@ std::vector<std::uint8_t> quantize_block_int4(const float* block, std::size_t n)
 float fp16_to_f32(const std::uint8_t* ptr);
 float fp16_bits_to_f32(std::uint16_t bits);
 std::uint16_t f32_to_fp16_bits(float v);
+float bf16_bits_to_f32(std::uint16_t bits);
 
 // ----- GGUF quantized type dequantization -----
 
-// Dequantize Q4_0 block: 32 elements packed as 4-bit (16 bytes) + scale fp16 (2 bytes) = 18 bytes
+// Legacy helpers (kept for existing unit test compatibility)
 void dequantize_q4_0(const std::uint8_t* block_data, float* out);
-
-// Dequantize Q4_1 block: 32 elements + scale fp16 + min fp16 = 20 bytes
 void dequantize_q4_1(const std::uint8_t* block_data, float* out);
-
-// Dequantize Q8_0 block: 32 elements as int8 (32 bytes) + scale fp16 (2 bytes) = 34 bytes
 void dequantize_q8_0(const std::uint8_t* block_data, float* out);
-
-// Dequantize Q8_1 block: 32 elements + scale fp16 + min fp16 = 36 bytes
 void dequantize_q8_1(const std::uint8_t* block_data, float* out);
+
+// Official GGUF v3 block dequantizers (matches ggml-common.h layout exactly)
+void dequantize_gguf_q4_0(const std::uint8_t* block_data, float* out);
+void dequantize_gguf_q4_1(const std::uint8_t* block_data, float* out);
+void dequantize_gguf_q8_0(const std::uint8_t* block_data, float* out);
+void dequantize_gguf_q4_k(const std::uint8_t* block_data, float* out);
+void dequantize_gguf_q6_k(const std::uint8_t* block_data, float* out);
 
 // Generic dequantizer: takes a TensorInfo (from GGUF) and raw bytes, produces F32 tensor
 bool dequantize_tensor(const TensorInfo& info, const std::uint8_t* raw, Tensor& out);

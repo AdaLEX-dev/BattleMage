@@ -83,6 +83,106 @@ void dequantize_q8_1(const std::uint8_t* block_data, float* out) {
     }
 }
 
+// ----- Official GGUF v3 block dequantizers (matches ggml-common.h) -----
+
+float bf16_bits_to_f32(std::uint16_t bits) {
+    std::uint32_t f = static_cast<std::uint32_t>(bits) << 16;
+    float out;
+    std::memcpy(&out, &f, sizeof(out));
+    return out;
+}
+
+void dequantize_gguf_q4_0(const std::uint8_t* block, float* out) {
+    const float d = fp16_to_f32(block);
+    const std::uint8_t* qs = block + 2;
+    for (int j = 0; j < 16; ++j) {
+        int x0 = static_cast<int>(qs[j] & 0x0Fu) - 8;
+        int x1 = static_cast<int>(qs[j] >> 4) - 8;
+        out[j] = static_cast<float>(x0) * d;
+        out[j + 16] = static_cast<float>(x1) * d;
+    }
+}
+
+void dequantize_gguf_q4_1(const std::uint8_t* block, float* out) {
+    const float d = fp16_to_f32(block);
+    const float m = fp16_to_f32(block + 2);
+    const std::uint8_t* qs = block + 4;
+    for (int j = 0; j < 16; ++j) {
+        int x0 = static_cast<int>(qs[j] & 0x0Fu);
+        int x1 = static_cast<int>(qs[j] >> 4);
+        out[j] = static_cast<float>(x0) * d + m;
+        out[j + 16] = static_cast<float>(x1) * d + m;
+    }
+}
+
+void dequantize_gguf_q8_0(const std::uint8_t* block, float* out) {
+    const float d = fp16_to_f32(block);
+    const auto* qs = reinterpret_cast<const std::int8_t*>(block + 2);
+    for (int j = 0; j < 32; ++j) {
+        out[j] = static_cast<float>(qs[j]) * d;
+    }
+}
+
+static void get_scale_min_k4(int j, const std::uint8_t* q, std::uint8_t& d, std::uint8_t& m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = static_cast<std::uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+        m = static_cast<std::uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+void dequantize_gguf_q4_k(const std::uint8_t* block, float* out) {
+    const float d = fp16_to_f32(block);
+    const float dmin = fp16_to_f32(block + 2);
+    const std::uint8_t* scales = block + 4;
+    const std::uint8_t* q = block + 16;
+    int is = 0;
+    for (int j = 0; j < 256; j += 64) {
+        std::uint8_t sc, m;
+        get_scale_min_k4(is + 0, scales, sc, m);
+        const float d1 = d * static_cast<float>(sc);
+        const float m1 = dmin * static_cast<float>(m);
+        get_scale_min_k4(is + 1, scales, sc, m);
+        const float d2 = d * static_cast<float>(sc);
+        const float m2 = dmin * static_cast<float>(m);
+        for (int l = 0; l < 32; ++l) {
+            out[l] = d1 * static_cast<float>(q[l] & 0x0Fu) - m1;
+        }
+        for (int l = 0; l < 32; ++l) {
+            out[l + 32] = d2 * static_cast<float>(q[l] >> 4) - m2;
+        }
+        q += 32;
+        out += 64;
+        is += 2;
+    }
+}
+
+void dequantize_gguf_q6_k(const std::uint8_t* block, float* out) {
+    const std::uint8_t* ql = block;
+    const std::uint8_t* qh = block + 128;
+    const auto* sc = reinterpret_cast<const std::int8_t*>(block + 192);
+    const float d = fp16_to_f32(block + 208);
+    for (int n = 0; n < 256; n += 128) {
+        for (int l = 0; l < 32; ++l) {
+            const int is = l / 16;
+            const std::int8_t q1 = static_cast<std::int8_t>((ql[l + 0] & 0x0Fu) | (((qh[l] >> 0) & 3) << 4)) - 32;
+            const std::int8_t q2 = static_cast<std::int8_t>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            const std::int8_t q3 = static_cast<std::int8_t>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            const std::int8_t q4 = static_cast<std::int8_t>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+            out[l + 0] = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+            out[l + 32] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+            out[l + 64] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+            out[l + 96] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+        }
+        out += 128;
+        ql += 64;
+        qh += 32;
+        sc += 8;
+    }
+}
+
 // ----- Generic dequantizer -----
 
 bool dequantize_tensor(const TensorInfo& info, const std::uint8_t* raw, Tensor& out) {
@@ -96,54 +196,73 @@ bool dequantize_tensor(const TensorInfo& info, const std::uint8_t* raw, Tensor& 
             return true;
         }
         case GGMLType::F16: {
-            out = Tensor(Tensor::DType::F16, info.dims);
-            std::memcpy(out.data(), raw, numel * 2);
+            out = Tensor(Tensor::DType::F32, info.dims);
+            auto* f32 = static_cast<float*>(out.data());
+            for (std::size_t i = 0; i < numel; ++i) {
+                f32[i] = fp16_to_f32(raw + i * 2);
+            }
             return true;
         }
         case GGMLType::BF16: {
-            out = Tensor(Tensor::DType::BF16, info.dims);
-            std::memcpy(out.data(), raw, numel * 2);
+            out = Tensor(Tensor::DType::F32, info.dims);
+            auto* f32 = static_cast<float*>(out.data());
+            const auto* bf = reinterpret_cast<const std::uint16_t*>(raw);
+            for (std::size_t i = 0; i < numel; ++i) {
+                f32[i] = bf16_bits_to_f32(bf[i]);
+            }
             return true;
         }
         case GGMLType::Q4_0: {
             out = Tensor(Tensor::DType::F32, info.dims);
             float* f32 = static_cast<float*>(out.data());
-            std::size_t block_bytes = 18;
             for (std::size_t b = 0; b * 32 < numel; ++b) {
-                dequantize_q4_0(raw + b * block_bytes, f32 + b * 32);
+                dequantize_gguf_q4_0(raw + b * 18, f32 + b * 32);
             }
             return true;
         }
         case GGMLType::Q4_1: {
             out = Tensor(Tensor::DType::F32, info.dims);
             float* f32 = static_cast<float*>(out.data());
-            std::size_t block_bytes = 20;
             for (std::size_t b = 0; b * 32 < numel; ++b) {
-                dequantize_q4_1(raw + b * block_bytes, f32 + b * 32);
+                dequantize_gguf_q4_1(raw + b * 20, f32 + b * 32);
             }
             return true;
         }
         case GGMLType::Q8_0: {
             out = Tensor(Tensor::DType::F32, info.dims);
             float* f32 = static_cast<float*>(out.data());
-            std::size_t block_bytes = 34;
             for (std::size_t b = 0; b * 32 < numel; ++b) {
-                dequantize_q8_0(raw + b * block_bytes, f32 + b * 32);
+                dequantize_gguf_q8_0(raw + b * 34, f32 + b * 32);
             }
             return true;
         }
         case GGMLType::Q8_1: {
             out = Tensor(Tensor::DType::F32, info.dims);
             float* f32 = static_cast<float*>(out.data());
-            std::size_t block_bytes = 36;
             for (std::size_t b = 0; b * 32 < numel; ++b) {
-                dequantize_q8_1(raw + b * block_bytes, f32 + b * 32);
+                dequantize_q8_1(raw + b * 36, f32 + b * 32);
+            }
+            return true;
+        }
+        case GGMLType::Q4_K: {
+            out = Tensor(Tensor::DType::F32, info.dims);
+            float* f32 = static_cast<float*>(out.data());
+            for (std::size_t b = 0; b * 256 < numel; ++b) {
+                dequantize_gguf_q4_k(raw + b * 144, f32 + b * 256);
+            }
+            return true;
+        }
+        case GGMLType::Q6_K: {
+            out = Tensor(Tensor::DType::F32, info.dims);
+            float* f32 = static_cast<float*>(out.data());
+            for (std::size_t b = 0; b * 256 < numel; ++b) {
+                dequantize_gguf_q6_k(raw + b * 210, f32 + b * 256);
             }
             return true;
         }
         default: {
             std::cerr << "dequantize_tensor: unsupported GGML type "
-                      << static_cast<std::uint32_t>(info.type) << "\n";
+                      << static_cast<std::uint32_t>(info.type) << " (" << info.name << ")\n";
             return false;
         }
     }

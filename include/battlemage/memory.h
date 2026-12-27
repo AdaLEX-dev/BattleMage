@@ -26,6 +26,7 @@ public:
     void* map();
     void unmap();
     void host_to_device(const void* src, std::size_t bytes);
+    void host_to_device_async(const void* src, std::size_t bytes);
     void device_to_host(void* dst, std::size_t bytes) const;
 
 private:

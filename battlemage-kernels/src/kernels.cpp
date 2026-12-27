@@ -171,6 +171,29 @@ void kernel_embedding_f32(const std::int32_t* tokens, const float* table, float*
     }
 }
 
+void kernel_embedding_f16_to_f32(const std::int32_t* tokens, const std::uint16_t* table_f16,
+                                 float* out, std::size_t seq_len, std::size_t embd_dim,
+                                 std::size_t vocab_size) {
+    for (std::size_t t = 0; t < seq_len; ++t) {
+        std::int32_t tok = tokens[t];
+        if (tok >= 0 && static_cast<std::size_t>(tok) < vocab_size) {
+            const std::uint16_t* src = table_f16 + static_cast<std::size_t>(tok) * embd_dim;
+            float* dst = out + t * embd_dim;
+            for (std::size_t d = 0; d < embd_dim; ++d) dst[d] = f16_bits_to_f32(src[d]);
+        } else {
+            std::memset(out + t * embd_dim, 0, embd_dim * sizeof(float));
+        }
+    }
+}
+
+void kernel_gather_rows_f32(const float* src, const std::int32_t* row_indices, float* dst,
+                            std::size_t num_out_rows, std::size_t dim) {
+    for (std::size_t o = 0; o < num_out_rows; ++o) {
+        std::size_t r = static_cast<std::size_t>(row_indices[o]);
+        std::memcpy(dst + o * dim, src + r * dim, dim * sizeof(float));
+    }
+}
+
 void kernel_attention_gqa_f32(const float* q, const float* k, const float* v, float* out,
                               std::size_t seq_len, std::size_t n_heads, std::size_t n_kv_heads,
                               std::size_t head_dim) {

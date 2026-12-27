@@ -114,6 +114,18 @@ void Buffer::host_to_device(const void* src, std::size_t bytes) {
     std::memcpy(ptr_, src, bytes);
 }
 
+void Buffer::host_to_device_async(const void* src, std::size_t bytes) {
+    if (bytes > size_) throw std::runtime_error("Buffer: host_to_device_async overflow");
+    if (bytes == 0) return;
+#ifdef BATTLEMAGE_USE_SYCL
+    if (is_device_) {
+        get_sycl_queue().memcpy(ptr_, src, bytes);
+        return;
+    }
+#endif
+    std::memcpy(ptr_, src, bytes);
+}
+
 void Buffer::device_to_host(void* dst, std::size_t bytes) const {
     if (bytes > size_) throw std::runtime_error("Buffer: device_to_host overflow");
     if (bytes == 0) return;

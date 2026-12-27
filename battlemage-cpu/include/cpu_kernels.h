@@ -70,6 +70,7 @@ public:
     std::int64_t n_kv_heads() const { return n_kv_heads_; }
     std::int64_t ffn_dim() const { return ffn_dim_; }
     float rope_theta() const { return rope_theta_; }
+    float rms_norm_eps() const { return rms_norm_eps_; }
 
 private:
     std::map<std::string, Tensor> tensors_;
@@ -80,6 +81,7 @@ private:
     std::int64_t n_kv_heads_ = 32;
     std::int64_t ffn_dim_ = 0;
     float rope_theta_ = 10000.0f;
+    float rms_norm_eps_ = 1e-5f;
 };
 
 } // namespace battlemage
