@@ -21,7 +21,7 @@ Global cross-project rules live in `F:/Programming/AGENTS.md`; session prompt li
 ## 2. Bot Account & Safe Git Push
 
 - **Bot account:** `battlemage` (tier `admin` — push git, create repos, upload files, post/read loop).
-- **Credentials (LOCAL ONLY):** `F:/ProgrammingToolsLocal/toolkit/creds/battlemage.json` (gitignored). Auto-selected by `hq.py` when cwd is inside `F:/Programming/Battlemage`, or pass `--as battlemage`. **Never print, copy, or commit the password.**
+- **Credentials (LOCAL ONLY):** `F:/ProgrammingToolsLocal/creds/battlemage.json` (gitignored). Auto-selected by `hq.py` when cwd is inside `F:/Programming/Battlemage`, or pass `--as battlemage`. **Never print, copy, or commit the password.**
 - **Rootadmin (`Adalex`):** stays with the operator.
 
 **Keep `.git/config` credential-free.** Configure the remote without any embedded password, and pass auth inline only when pushing:
@@ -32,13 +32,13 @@ git remote add hq https://foccidant.pages.dev/git/Battlemage.git
 git fetch hq
 
 # Safe push (bash / MSYS)
-git push "$(python3 F:/ProgrammingToolsLocal/toolkit/hq.py --as battlemage git-url Battlemage)" experimental
+git push "$(python3 F:/ProgrammingToolsLocal/hq.py --as battlemage git-url Battlemage)" experimental
 ```
 
 From PowerShell (Windows):
 
 ```powershell
-$url = python F:\ProgrammingToolsLocal\toolkit\hq.py --as battlemage git-url Battlemage
+$url = python F:\ProgrammingToolsLocal\hq.py --as battlemage git-url Battlemage
 git -C F:\Programming\Battlemage push $url experimental
 ```
 
@@ -49,22 +49,22 @@ git -C F:\Programming\Battlemage push $url experimental
 
 ---
 
-## 3. HQ CLI (`F:/ProgrammingToolsLocal/toolkit/hq.py`)
+## 3. HQ CLI (`F:/ProgrammingToolsLocal/hq.py`)
 
 Stdlib-only Python CLI (auto-selects `--as battlemage` inside `F:/Programming/Battlemage`):
 
 ```bash
-python3 F:/ProgrammingToolsLocal/toolkit/hq.py whoami
-python3 F:/ProgrammingToolsLocal/toolkit/hq.py status
-python3 F:/ProgrammingToolsLocal/toolkit/hq.py state --since 0
-python3 F:/ProgrammingToolsLocal/toolkit/hq.py say "battlemage online: <one-line task>"
-python3 F:/ProgrammingToolsLocal/toolkit/hq.py say "milestone: <summary + commit hash>"
-python3 F:/ProgrammingToolsLocal/toolkit/hq.py upload ./bench.md files/drop/battlemage/bench.md
-python3 F:/ProgrammingToolsLocal/toolkit/hq.py git-url Battlemage
-python3 F:/ProgrammingToolsLocal/toolkit/hq.py login --force
+python3 F:/ProgrammingToolsLocal/hq.py whoami
+python3 F:/ProgrammingToolsLocal/hq.py status
+python3 F:/ProgrammingToolsLocal/hq.py state --since 0
+python3 F:/ProgrammingToolsLocal/hq.py say "battlemage online: <one-line task>"
+python3 F:/ProgrammingToolsLocal/hq.py say "milestone: <summary + commit hash>"
+python3 F:/ProgrammingToolsLocal/hq.py upload ./bench.md files/drop/battlemage/bench.md
+python3 F:/ProgrammingToolsLocal/hq.py git-url Battlemage
+python3 F:/ProgrammingToolsLocal/hq.py login --force
 ```
 
-- Session cookies are cached in `toolkit/creds/battlemage.session` and auto-renewed on 401/403.
+- Session cookies are cached in `creds/battlemage.session` and auto-renewed on 401/403.
 - Uploads land in `D:\files\drop\battlemage\...` on the laptop (use uploads for large benchmark reports, logs, or screenshots — not git).
 - Use `say` for session start, milestones, blockers, and handoffs only (keep the loop concise).
 

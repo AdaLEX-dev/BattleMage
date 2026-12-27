@@ -8,7 +8,7 @@
 - **Compiler**: Clang 23.1.8 (LLVM-MinGW `20261215`) for CPU; Intel oneAPI `icx` 2026.3.0 (DPC++/SYCL, MSVC frontend) for GPU
 - **Project root**: `F:\Programming\Battlemage\`
 - **Git remote (source of truth)**: `https://foccidant.pages.dev/git/Battlemage.git` (default branch `experimental`, web UI `https://foccidant.pages.dev/handoff/Battlemage`; see [`SERVER_USAGE.md`](SERVER_USAGE.md)). GitHub is retired/flagged — do not push there.
-- **HQ bot account**: `battlemage` (tier `admin`, creds local in `F:/ProgrammingToolsLocal/toolkit/creds/battlemage.json`)
+- **HQ bot account**: `battlemage` (tier `admin`, creds local in `F:/ProgrammingToolsLocal/creds/battlemage.json`)
 - **Git user**: AdaLEX-dev / alex@adalex.dev
 - **Tools path**: `F:\ProgrammingToolsLocal\` (all tools installed here and exposed on User `PATH`; see `F:\ProgrammingToolsLocal\README.MD`)
 
@@ -66,10 +66,10 @@
 - Commit all `v0.9.0` C++ + doc changes on `experimental`.
 - Push ONLY to Fortress Occidant HQ (never print `$url`!):
   ```powershell
-  $url = python F:\ProgrammingToolsLocal\toolkit\hq.py --as battlemage git-url Battlemage
+  $url = python F:\ProgrammingToolsLocal\hq.py --as battlemage git-url Battlemage
   git -C F:\Programming\Battlemage push $url experimental
   ```
-- Post milestone via `python F:\ProgrammingToolsLocal\toolkit\hq.py --as battlemage say "..."` and verify `https://foccidant.pages.dev/sites/Battlemage/` returns HTTP 200 (custom `User-Agent` header required for Cloudflare).
+- Post milestone via `python F:\ProgrammingToolsLocal\hq.py --as battlemage say "..."` and verify `https://foccidant.pages.dev/sites/Battlemage/` returns HTTP 200 (custom `User-Agent` header required for Cloudflare).
 
 **Step E — Continue to Phase 2 (`v0.9.5`)** in [`docs/ROADMAP_V09_V12.md`](docs/ROADMAP_V09_V12.md) (GPU-side router + device pointer table `-40` syncs, GPU QSA indexer/RMSNorm/mRoPE `-10` syncs, hidden Layer-0 PLE prefetch, GPU argmax, `SYCL command_graph`, `ROWS_PER_SG=2` MoE, FP16/BF16 GDN state).
 
