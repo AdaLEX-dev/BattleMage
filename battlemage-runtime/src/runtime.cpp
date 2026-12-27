@@ -248,11 +248,19 @@ void dispatch_linear_gpu(const std::uint16_t* x_f16,
                 nullptr, y_f32, m, w.cols, w.rows);
             break;
         case QuantMode::Q4:
-            kernel_linear_q4_f16_f32(
-                x_f16,
-                static_cast<const std::uint32_t*>(w.data.data()),
-                static_cast<const std::uint16_t*>(w.scales.data()),
-                nullptr, y_f32, m, w.cols, w.rows);
+            if (m >= 16) {
+                kernel_linear_q4_w4a8_f16_f32(
+                    x_f16,
+                    static_cast<const std::uint32_t*>(w.data.data()),
+                    static_cast<const std::uint16_t*>(w.scales.data()),
+                    y_f32, m, w.cols, w.rows);
+            } else {
+                kernel_linear_q4_f16_f32(
+                    x_f16,
+                    static_cast<const std::uint32_t*>(w.data.data()),
+                    static_cast<const std::uint16_t*>(w.scales.data()),
+                    nullptr, y_f32, m, w.cols, w.rows);
+            }
             break;
         case QuantMode::Q3:
             kernel_linear_q3_f16_f32(

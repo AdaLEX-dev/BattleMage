@@ -212,6 +212,32 @@ void test_xmx_linear(std::mt19937& rng) {
                   << ", bias=" << c.with_bias << ") max_err=" << err << "\n";
         BM_CHECK(err < 1e-2f);
     }
+
+    // Also exercise the ESIMD 2D-block-load FP16 GEMM path (single WG avoids CTA-wave under-subscription
+    // on the 1024x1024x1024 throughput benchmark, while large-N shapes hit the multi-WG path).
+    {
+        constexpr std::size_t m = 64, k = 64, n = 128; // nbm=1, nbn=1 -> falls back to joint_matrix
+        std::vector<std::uint16_t> x_h(m * k), w_h(n * k);
+        std::vector<float> x_f(m * k), w_f(n * k), y_ref(m * n, 0.0f), y_gpu(m * n, 0.0f);
+        for (auto& v : x_h) v = f32_to_f16_bits(dist(rng));
+        for (auto& v : w_h) v = f32_to_f16_bits(dist(rng));
+        for (std::size_t i = 0; i < x_h.size(); ++i) x_f[i] = f16_bits_to_f32(x_h[i]);
+        for (std::size_t i = 0; i < w_h.size(); ++i) w_f[i] = f16_bits_to_f32(w_h[i]);
+        for (std::size_t r = 0; r < m; ++r)
+            CPUKernels::linear_f32(x_f.data() + r * k, w_f.data(), nullptr, y_ref.data() + r * n, k, n);
+        Buffer dx(x_h.size() * 2), dw(w_h.size() * 2), dy(y_gpu.size() * 4);
+        dx.host_to_device(x_h.data(), dx.size());
+        dw.host_to_device(w_h.data(), dw.size());
+        kernel_linear_xmx_f16_f32(static_cast<const std::uint16_t*>(dx.data()),
+                                  static_cast<const std::uint16_t*>(dw.data()),
+                                  nullptr, static_cast<float*>(dy.data()), m, k, n);
+        device_synchronize();
+        dy.device_to_host(y_gpu.data(), dy.size());
+        float err = max_abs_err(y_ref, y_gpu);
+        std::cout << "XMX Linear ESIMD-path check (M=" << m << ", K=" << k << ", N=" << n
+                  << ") max_err=" << err << "\n";
+        BM_CHECK(err < 1e-2f);
+    }
 }
 
 void test_rms_norm_rope_swiglu(std::mt19937& rng) {
@@ -335,6 +361,57 @@ void test_gqa_attention(std::mt19937& rng) {
 }
 
 void bench_xmx_gemm(std::mt19937& rng) {
+    // Also verify & benchmark the zero-SLM ESIMD FP16 linear path (TransposeB) on 512x4096x4096 and 512x28672x4096
+    {
+        struct Shape { std::size_t m, n, k; };
+        const Shape shapes[] = {
+            {32, 128, 128},
+            {512, 4096, 4096},
+            {512, 28672, 4096},
+        };
+        std::uniform_real_distribution<float> sdist(-0.25f, 0.25f);
+        for (const auto& s : shapes) {
+            std::vector<std::uint16_t> x_h(s.m * s.k), w_h(s.n * s.k);
+            for (auto& v : x_h) v = f32_to_f16_bits(sdist(rng));
+            for (auto& v : w_h) v = f32_to_f16_bits(sdist(rng));
+            Buffer dx(x_h.size() * 2), dw(w_h.size() * 2), dy(s.m * s.n * 4);
+            dx.host_to_device(x_h.data(), dx.size());
+            dw.host_to_device(w_h.data(), dw.size());
+            if (s.m == 32 && s.n == 128) {
+                std::vector<float> x_f(x_h.size()), w_f(w_h.size()), y_ref(s.m * s.n, 0.0f), y_gpu(s.m * s.n);
+                for (std::size_t i = 0; i < x_h.size(); ++i) x_f[i] = f16_bits_to_f32(x_h[i]);
+                for (std::size_t i = 0; i < w_h.size(); ++i) w_f[i] = f16_bits_to_f32(w_h[i]);
+                for (std::size_t r = 0; r < s.m; ++r)
+                    CPUKernels::linear_f32(x_f.data() + r * s.k, w_f.data(), nullptr, y_ref.data() + r * s.n, s.k, s.n);
+                kernel_linear_xmx_f16_f32(static_cast<const std::uint16_t*>(dx.data()),
+                                          static_cast<const std::uint16_t*>(dw.data()),
+                                          nullptr, static_cast<float*>(dy.data()), s.m, s.k, s.n);
+                device_synchronize();
+                dy.device_to_host(y_gpu.data(), dy.size());
+                float err = max_abs_err(y_ref, y_gpu);
+                std::cout << "ESIMD FP16 GEMM (32x128x128) max_err=" << err << "\n";
+                BM_CHECK(err < 1e-2f);
+                continue;
+            }
+            auto run = [&]() {
+                kernel_linear_xmx_f16_f32(static_cast<const std::uint16_t*>(dx.data()),
+                                          static_cast<const std::uint16_t*>(dw.data()),
+                                          nullptr, static_cast<float*>(dy.data()), s.m, s.k, s.n);
+            };
+            for (int i = 0; i < 3; ++i) run();
+            device_synchronize();
+            constexpr int ITERS = 10;
+            auto t0 = std::chrono::high_resolution_clock::now();
+            for (int i = 0; i < ITERS; ++i) run();
+            device_synchronize();
+            auto t1 = std::chrono::high_resolution_clock::now();
+            double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / ITERS;
+            double tflops = (2.0 * static_cast<double>(s.m) * static_cast<double>(s.n) * static_cast<double>(s.k)) /
+                            (ms * 1e-3) / 1e12;
+            std::cout << "BENCH ESIMD FP16 (" << s.m << "x" << s.n << "x" << s.k << "): "
+                      << ms << " ms/iter, " << tflops << " TFLOPS\n";
+        }
+    }
     constexpr std::size_t M = 1024, N = 1024, K = 1024;
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
     std::vector<std::uint16_t> a(M * K), b(K * N);

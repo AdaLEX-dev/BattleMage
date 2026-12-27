@@ -105,6 +105,26 @@ void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
                               const std::uint16_t* w_scales, const float* bias, float* y,
                               std::size_t m, std::size_t in_features, std::size_t out_features);
 
+// W4A8 s4 x s8 XMX prefill: dynamic per-32-group INT8 quantization of row-major FP16 activations
+// into tile-VNNI layout [ceil(M/8)][K/32][64 int32] + scales [ceil(M/8)][K/32][8] fp32.
+// Pads rows up to ceil(M/8)*8 with zeros. K must be a multiple of 32.
+void kernel_quantize_rows_q8_tile_f16(const std::uint16_t* x_f16, std::int32_t* out_tile,
+                                      float* out_scales, std::size_t M, std::size_t K);
+
+// W4A8 s4 x s8 XMX GEMM directly from BMG-Q4 weights [N][K/32][4] uint32 + fp16 scales [N][K/32]
+// and FP16 activations (Fused on-the-fly quantization + ESIMD DPAS s4 x s8).
+// Requires K % 32 == 0 and N % 32 == 0.
+void kernel_linear_q4_w4a8_f16_f32(const std::uint16_t* x_f16, const std::uint32_t* w_packed,
+                                   const std::uint16_t* w_scales, float* y,
+                                   std::size_t M, std::size_t K, std::size_t N);
+
+// W4A8 s4 x s8 GEMM for concatenated [gate; up] weights followed by fused SwiGLU to FP16.
+void kernel_linear_q4_w4a8_gate_up_swiglu_f16(const std::uint16_t* x_f16,
+                                              const std::uint32_t* w_packed,
+                                              const std::uint16_t* w_scales,
+                                              std::uint16_t* out_f16,
+                                              std::size_t M, std::size_t K, std::size_t ffn_dim);
+
 // Fused BMG-Q4 Gate+Up+SwiGLU -> FP16 (w_gate_up has [gate(ffn_dim); up(ffn_dim)] rows)
 // m == 1 uses 4-in-1 decode kernel; m > 1 uses paired-tile XMX prefill with fused SwiGLU.
 void kernel_linear_q4_gate_up_swiglu_f16(const std::uint16_t* x,

@@ -459,13 +459,31 @@ Fused zero-staging W4A16 XMX prefill (`SM_ROW_STRIDE=36` `half2` SLM + `half8` l
 
 ---
 
-## Immediate Next Steps (v0.7 — Break Compute & Bandwidth Limits)
+## v0.7 Experimental — W4A8 `s4×s8` XMX Prefill + ESIMD 2D-Block-Load FP16 GEMM (COMPLETE locally)
 
-1. **W4A8 / INT8 / INT4 XMX Prefill** (`dpas.u8.s8` / `dpas.s4.s8` + dynamic per-32-group INT8 activation quantization).
-2. **ESIMD 2D-block-load + `ext_intel_packed` VNNI-2 GEMM** with prefetch.
-3. **Quantized Paged KV Cache (`KV-Q8` / `KV-Q4` + FWHT-256 rotation)** to fit 32K context on 12 GB Arc B580 and cut attention bandwidth 2–4×.
-4. **Lossless Speculative Decoding** using multi-row W4A16 verify windows + n-gram / compact draft model.
-5. **MoE + Tiered VRAM/RAM/SSD Hot-Expert Cache** and sub-4-bit `BMG-Q2`.
+- **Direct `s4 × s8` XMX DPAS W4A8 Prefill (`kernels_sycl.cpp`, `kernels.h`, `kernels.cpp`)**:
+  - Dynamic per-32-group INT8 quantization of FP16 activations (`kernel_quantize_rows_q8_tile_f16`) into tile-VNNI layout `[tm_pad][ng][64 int32]` + scales `[tm_pad][ng][8 fp32]`.
+  - Direct BMG-Q4 W4A8 ESIMD kernel (`W4A8DirectKernel<MT, NT, CHECK_BOUNDS>`): loads BMG-Q4 weights directly via `load_2d<uint32_t, 4, 16, true>` transposed 2D block loads, XORs `0x88888888` in-register (excess-8 → signed `s4`), executes hardware `xmx::dpas<8, 8, s4, s8>`, and rescales per-group with outer-product `ws * xs` into FP32 accumulators. Branchless exact-bounds specialization for aligned shapes.
+  - Integrated into `kernel_linear_q4_f16_f32` (for `m >= 16`) and `kernel_linear_q4_w4a8_gate_up_swiglu_f16` (fused Gate+Up+SwiGLU).
+  - Standalone benchmark: `56.6 TOPS` (`512×4096×4096`), `48.3 TOPS` (`512×4096×14336`), **`71.5 TOPS`** (`512×28672×4096`), `max_err = 0.01` vs FP32 reference.
+- **ESIMD 2D-Block-Load FP16 GEMM (`launch_esimd_f16_gemm<GRF, MT, NT>`)**:
+  - Zero-SLM `load_2d` + `prefetch_2d` (2 steps ahead) + 4×4 WG L1/L2 panel swizzle (`kPanelN=8`), transposed `W` loads directly into VNNI-2 packed B operand, dispatched for aligned `TransposeB` linear layers.
+  - Standalone benchmark: `69.0 TFLOPS` (`512×4096×4096`), **`84.25 TFLOPS`** (`512×28672×4096`, `max_err = 1.3e-7`).
+- **End-to-End Arc B580 Benchmarks (`pp512 / tg128 / VRAM`, AOT `bmg-g21`)**:
+  - **Llama 3.2 1B Q4**: `pp512 = 23,886 tok/s` (+17% vs v0.5, +72% vs llama.cpp), `tg128 = 438.1 tok/s`, `663.16 MiB`.
+  - **Llama 3.2 3B Q4**: `pp512 = 8,815 tok/s` (+25% vs v0.5, +87% vs llama.cpp), `tg128 = 177.8 tok/s`, `1,724.03 MiB`.
+  - **Llama 3.1 8B Q4_K_M**: `pp512 = 3,973 tok/s` (+25% vs v0.5, +35% vs llama.cpp), `tg128 = 89.3 tok/s`, `4,308.64 MiB`.
+  - **1B FP16**: `pp512 = 18,139 tok/s (JIT)`, `tg128 = 155.3 tok/s`.
+- **Tests**: `build/` CPU `7/7` passed, `build-sycl/` GPU `9/9` passed (`battlemage-test-sycl-kernels` + `battlemage-test-quant-sycl` cover ESIMD FP16 GEMM and W4A8 ESIMD GEMM).
+
+---
+
+## Immediate Next Steps (v0.7 continued)
+
+1. **Quantized Paged KV Cache (`KV-Q8` / `KV-Q4` + FWHT-256 rotation)** to fit 32K context in <5.5 GB VRAM and cut attention KV bandwidth 2–4×.
+2. **Lossless Speculative Decoding** using multi-row W4A16 verify windows + n-gram / compact draft model.
+3. **Unified KV cache & CHAT verification across 1B/3B/8B after W4A8 changes.**
+4. **MoE + Tiered VRAM/RAM/SSD Hot-Expert Cache** and sub-4-bit `BMG-Q2`.
 
 ---
 

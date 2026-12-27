@@ -8,9 +8,11 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
-#include <sycl/sycl.hpp>
 
 namespace battlemage {
 
@@ -18,6 +20,8 @@ namespace {
 
 namespace syclex = sycl::ext::oneapi::experimental::matrix;
 namespace syclexp = sycl::ext::oneapi::experimental;
+namespace esimd_ns = sycl::ext::intel::esimd;
+namespace esimd_xmx = sycl::ext::intel::esimd::xmx;
 
 // Xe2-HPG (Intel Arc B580) native XMX DPAS tile dimensions (SIMD16)
 constexpr std::size_t XMX_TM = 8;
@@ -48,6 +52,135 @@ constexpr std::size_t ceil_div(std::size_t a, std::size_t b) {
     return (a + b - 1) / b;
 }
 
+// ----- ESIMD 2D-block-load FP16 GEMM (zero-SLM, prefetch_2d, L2 swizzle, transposed W) -----
+template <int GRF, int MT = 2, int NT = 2>
+void launch_esimd_f16_gemm(sycl::queue& q,
+                           const sycl::half* X, std::size_t ldx,
+                           const sycl::half* W, std::size_t ldw,
+                           float* Y, std::size_t ldy,
+                           std::size_t M, std::size_t N, std::size_t K) {
+    constexpr int TM = MT * 8;   // 16 rows per thread (MT=2)
+    constexpr int TN = NT * 16;  // 32 cols per thread (NT=2)
+    constexpr int WGM = 4, WGN = 4, WG = WGM * WGN; // 64 x 128 per WG
+    constexpr int BM = WGM * TM, BN = WGN * TN;
+    constexpr int kPanelN = 8;
+
+    const std::size_t nbm = (M + BM - 1) / BM;
+    const std::size_t nbn = (N + BN - 1) / BN;
+    const unsigned a_w = static_cast<unsigned>(ldx * 2 - 1);
+    const unsigned a_h = static_cast<unsigned>(M - 1);
+    const unsigned a_p = a_w;
+    const unsigned b_w = static_cast<unsigned>(ldw * 2 - 1);
+    const unsigned b_h = static_cast<unsigned>(N - 1);
+    const unsigned b_p = b_w;
+    const unsigned y_w = static_cast<unsigned>(N * 4 - 1);
+    const unsigned y_h = static_cast<unsigned>(M - 1);
+    const unsigned y_p = static_cast<unsigned>(ldy * 4 - 1);
+
+    const std::uint32_t* Au = reinterpret_cast<const std::uint32_t*>(X);
+    const std::uint32_t* Wu = reinterpret_cast<const std::uint32_t*>(W);
+
+    q.submit([&](sycl::handler& h) {
+        struct EsimdF16GemmKernel {
+            const std::uint32_t* Au;
+            const std::uint32_t* Wu;
+            float* Y;
+            std::size_t M, N, K;
+            unsigned a_w, a_h, a_p, b_w, b_h, b_p, y_w, y_h, y_p;
+            std::size_t nbm, nbn;
+
+            auto get(syclexp::properties_tag) const {
+                return syclexp::properties{sycl::ext::intel::experimental::grf_size<GRF>};
+            }
+
+            void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+                const int wg_id = static_cast<int>(it.get_group(0));
+                const int lid = static_cast<int>(it.get_local_id(0));
+                const int tm = lid / WGN;
+                const int tn = lid % WGN;
+
+                const int nbm_i = static_cast<int>(nbm);
+                const int nbn_i = static_cast<int>(nbn);
+                const int wg_per_full = kPanelN * nbm_i;
+                const int full_panels = nbn_i / kPanelN;
+                int bm, bn;
+                if (wg_id < full_panels * wg_per_full) {
+                    const int p = wg_id / wg_per_full;
+                    const int rem = wg_id - p * wg_per_full;
+                    bm = rem / kPanelN;
+                    bn = p * kPanelN + (rem % kPanelN);
+                } else {
+                    const int rem = wg_id - full_panels * wg_per_full;
+                    const int rem_n = nbn_i - full_panels * kPanelN;
+                    bm = rem / rem_n;
+                    bn = full_panels * kPanelN + (rem % rem_n);
+                }
+
+                const int m0 = bm * BM + tm * TM;
+                const int n0 = bn * BN + tn * TN;
+                if (m0 >= static_cast<int>(M) || n0 >= static_cast<int>(N)) return;
+
+                esimd_ns::simd<float, 128> acc[MT][NT];
+                #pragma unroll
+                for (int i = 0; i < MT; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < NT; ++j) acc[i][j] = 0.0f;
+
+                const auto pfp = syclexp::properties{
+                    esimd_ns::cache_hint_L1<esimd_ns::cache_hint::cached>,
+                    esimd_ns::cache_hint_L2<esimd_ns::cache_hint::cached>};
+
+                for (std::size_t k = 0; k < K; k += 16) {
+                    const int kd = static_cast<int>(k >> 1);
+                    esimd_ns::simd<std::uint32_t, TM * 8> a =
+                        esimd_ns::load_2d<std::uint32_t, 8, TM, 1, false, false>(
+                            Au, a_w, a_h, a_p, kd, m0);
+                    esimd_ns::simd<int, 128> b[NT];
+                    #pragma unroll
+                    for (int j = 0; j < NT; ++j) {
+                        esimd_ns::simd<std::uint32_t, 128> bw =
+                            esimd_ns::load_2d<std::uint32_t, 8, 16, 1, true, false>(
+                                Wu, b_w, b_h, b_p, kd, n0 + 16 * j);
+                        b[j] = bw.template bit_cast_view<int>();
+                    }
+                    if (k + 32 < K) {
+                        const int kp = static_cast<int>((k + 32) >> 1);
+                        esimd_ns::prefetch_2d<std::uint32_t, 8, TM, 1>(Au, a_w, a_h, a_p, kp, m0, pfp);
+                        #pragma unroll
+                        for (int j = 0; j < NT; ++j)
+                            esimd_ns::prefetch_2d<std::uint32_t, 8, 16, 1>(Wu, b_w, b_h, b_p, kp, n0 + 16 * j, pfp);
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < MT; ++i) {
+                        esimd_ns::simd<std::uint32_t, 64> au = a.template select<64, 1>(64 * i);
+                        esimd_ns::simd<int, 64> ai = au.template bit_cast_view<int>();
+                        #pragma unroll
+                        for (int j = 0; j < NT; ++j) {
+                            acc[i][j] = esimd_xmx::dpas<8, 8, float, float, int, int,
+                                                        esimd_xmx::dpas_argument_type::fp16,
+                                                        esimd_xmx::dpas_argument_type::fp16>(
+                                acc[i][j], b[j], ai);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < MT; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < NT; ++j) {
+                        esimd_ns::store_2d<float, 16, 8>(
+                            Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i, acc[i][j]);
+                    }
+                }
+            }
+        };
+
+        h.parallel_for(
+            sycl::nd_range<1>(nbm * nbn * WG, WG),
+            EsimdF16GemmKernel{Au, Wu, Y, M, N, K,
+                               a_w, a_h, a_p, b_w, b_h, b_p, y_w, y_h, y_p, nbm, nbn});
+    });
+}
+
 // Fast direct-global Xe2-HPG XMX GEMM:
 //   - Interior tiles (full 8x16 output and full K in steps of 16) execute directly on
 //     hardware XMX DPAS units using global joint_matrix_load/store (2D block loads, no SLM).
@@ -74,6 +207,37 @@ void launch_xmx_gemm_f16_f32(sycl::queue& q,
     const std::size_t k_full = (K / XMX_TK) * XMX_TK;
     const std::size_t tiles_m = ceil_div(M, XMX_TM);
     const std::size_t tiles_n = ceil_div(N, XMX_TN);
+
+    // Tier 0: zero-SLM ESIMD 2D-block-load FP16 GEMM (transposed W loads + 2-step prefetch + L2 swizzle)
+    // Requires contiguous row-major A[M, K], W[N, K] (TransposeB), C[M, N] with 64B-aligned bases,
+    // K % 16 == 0 (and K divisible by 8 for uint32 half2 pitch), N % 16 == 0 / M >= 16, no bias.
+    if constexpr (TransposeB) {
+        const bool esimd_aligned =
+            (bias_ptr == nullptr) && (ldc == N) &&
+            (K % 16 == 0) && (K >= 16) && (M >= 16) && (N >= 16) &&
+            ((reinterpret_cast<std::uintptr_t>(a_ptr) & 63u) == 0) &&
+            ((reinterpret_cast<std::uintptr_t>(b_ptr) & 63u) == 0) &&
+            ((reinterpret_cast<std::uintptr_t>(c_ptr) & 63u) == 0) &&
+            (N * sizeof(float) % 64 == 0);
+        if (esimd_aligned) {
+            const std::size_t nbm = ceil_div(M, 64);
+            const std::size_t nbn = ceil_div(N, 128);
+            if (nbm * nbn >= 8) {
+                if (M >= 256 && N >= 4096) {
+                    launch_esimd_f16_gemm<256, 4, 2>(
+                        q, reinterpret_cast<const sycl::half*>(a_ptr), K,
+                        reinterpret_cast<const sycl::half*>(b_ptr), K,
+                        c_ptr, N, M, N, K);
+                } else {
+                    launch_esimd_f16_gemm<128, 2, 2>(
+                        q, reinterpret_cast<const sycl::half*>(a_ptr), K,
+                        reinterpret_cast<const sycl::half*>(b_ptr), K,
+                        c_ptr, N, M, N, K);
+                }
+                return;
+            }
+        }
+    }
 
     // Hardware 2D block loads (joint_matrix_load/store) require aligned row strides
     // (16 bytes = 8 half elements or 4 float elements).
@@ -2060,6 +2224,8 @@ void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
         return;
     }
 
+            // Prefill: ESIMD 2D-block-load FP16 GEMM directly from quantized BMG-Q4 weights when aligned
+            // (quantize A[M,K] -> Q8, W[N,K] -> Q8 in group-32 or use BMG-Q4 direct? For now keep fused W4A16).
     // Prefill: fused zero-staging W4A16 XMX DPAS when shapes are aligned and no bias
     if (bias == nullptr && (in_features % 128 == 0) && (out_features % WG3_BN == 0)) {
         if (m >= WG3_BM && (m % WG3_BM == 0)) {
@@ -2106,6 +2272,10 @@ void kernel_linear_q4_gate_up_swiglu_f16(const std::uint16_t* x,
     auto* out_h = reinterpret_cast<sycl::half*>(out_f16);
 
     if (m > 1 && (in_features % 128 == 0) && (ffn_dim % 64 == 0)) {
+        if (m >= 16 && (in_features % 32 == 0) && (ffn_dim % 8 == 0)) {
+            kernel_linear_q4_w4a8_gate_up_swiglu_f16(x, w_packed, w_scales, out_f16, m, in_features, ffn_dim);
+            return;
+        }
         if (m >= WG3_BM && (m % WG3_BM == 0)) {
             launch_w4a16_gate_up_swiglu_f16<4>(q, xh, w_packed, scales_h, out_h, m, ffn_dim, in_features);
             return;
@@ -2196,7 +2366,325 @@ void kernel_linear_q4_gate_up_swiglu_f16(const std::uint16_t* x,
     });
 }
 
-// ----- BMG-Q3 (group-32 SOA INT3) -----
+// =========================================================================
+// v0.7: W4A8 s4 x s8 ESIMD XMX Prefill (direct BMG-Q4 weights, on-the-fly Q8 activations)
+// =========================================================================
+
+namespace {
+
+// Dynamic per-32-group INT8 quantization of FP16 activations [M, K] -> tile-VNNI layout
+// [tm_pad][K/32][64 int32] + scales [tm_pad][K/32][8 fp32].
+// Rows >= M are zero-padded up to tm_pad*8.
+struct QuantRowsQ8TileKernel {
+    const std::uint16_t* x_f16;
+    std::int32_t* out_tile;
+    float* out_scales;
+    std::size_t M, K, ng, tm_pad;
+
+    void operator()(sycl::id<1> idx) const {
+        const std::size_t m = idx[0] / ng;
+        const std::size_t g = idx[0] % ng;
+        const std::size_t ti = m / 8;
+        const std::size_t r = m % 8;
+        std::int32_t* dst = out_tile + (ti * ng + g) * 64 + r * 8;
+        if (m >= M) {
+            #pragma unroll
+            for (int d = 0; d < 8; ++d) dst[d] = 0;
+            out_scales[(ti * ng + g) * 8 + r] = 0.0f;
+            return;
+        }
+        (void)tm_pad;
+        const auto* xv = reinterpret_cast<const sycl::vec<sycl::half, 8>*>(x_f16 + m * K + g * 32);
+        float vals[32];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            const auto h8 = xv[v];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float f = static_cast<float>(h8[j]);
+                vals[v * 8 + j] = f;
+                const float av = sycl::fabs(f);
+                if (av > amax) amax = av;
+            }
+        }
+        const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+        const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+        out_scales[(ti * ng + g) * 8 + r] = sc;
+        #pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            std::uint32_t w = 0;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const float v = vals[d * 4 + b] * inv;
+                int q = static_cast<int>(v + (v >= 0.0f ? 0.5f : -0.5f));
+                q = q > 127 ? 127 : (q < -127 ? -127 : q);
+                w |= (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q))) << (b * 8));
+            }
+            dst[d] = static_cast<std::int32_t>(w);
+        }
+    }
+};
+
+// Direct BMG-Q4 W4A8 s4 x s8 GEMM using ESIMD load_2d transpose + dpas.
+// C[M, N] (fp32) = A_tile[ceil(M/8)][ng][64 int32] * Q8 scales * (W4[N][ng][4 uint32] ^ 0x88888888) * W16 scales.
+template <int MT, int NT, bool CHECK_BOUNDS>
+struct W4A8DirectKernel {
+    const std::int32_t* A;      // [tm_pad][ng][64 int32]
+    const std::uint32_t* W;     // [N][ng][4] uint32 (BMG-Q4 excess-8 nibbles)
+    const float* x_scales;      // [tm_pad][ng][8 fp32]
+    const std::uint16_t* w_scales; // [N][ng] fp16
+    float* C;
+    int M, N, K;
+    int tm_pad, tiles_m, tiles_n;
+
+    auto get(syclexp::properties_tag) const {
+        return syclexp::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int tid = static_cast<int>(it.get_global_id(0));
+        const int tx = tid % tiles_m;
+        const int ty = tid / tiles_m;
+        if (tx >= tiles_m || ty >= tiles_n) return;
+        const int tm0 = tx * MT;
+        const int tn0 = ty * NT;
+        const int ng = K >> 5;
+        const unsigned w_pitch = static_cast<unsigned>(ng * 16 - 1);
+        const unsigned w_width = 15u;
+        const unsigned w_height = CHECK_BOUNDS ? static_cast<unsigned>(N - 1) : 65535u;
+
+        esimd_ns::simd<float, 128> facc[MT][NT];
+        #pragma unroll
+        for (int i = 0; i < MT; ++i)
+            #pragma unroll
+            for (int j = 0; j < NT; ++j) facc[i][j] = 0.0f;
+
+        const esimd_ns::simd<std::uint32_t, 16> lane16(0, 1);
+        const std::uint32_t ng_u = static_cast<std::uint32_t>(ng);
+        const std::uint32_t n_max = CHECK_BOUNDS ? static_cast<std::uint32_t>(N - 1) : 0u;
+        const esimd_ns::simd<std::uint32_t, 16> col_base0 = static_cast<std::uint32_t>(tn0 * 16) + lane16;
+
+        #pragma unroll 1
+        for (int g = 0; g < ng; ++g) {
+            esimd_ns::simd<int, 64> a[MT];
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                a[i] = esimd_ns::block_load<int, 64>(A + ((tm0 + i) * ng + g) * 64);
+            }
+
+            // Preload B tiles + scales for all NT tiles in this group, then DPAS.
+            esimd_ns::simd<int, 64> b_reg[NT];
+            esimd_ns::simd<float, 16> ws_reg[NT];
+            #pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const int n_base = (tn0 + j) * 16;
+                esimd_ns::simd<std::uint32_t, 64> bw = esimd_ns::load_2d<std::uint32_t, 4, 16, 1, true, false>(
+                    W + static_cast<std::size_t>(g) * 4, w_width, w_height, w_pitch, 0, n_base);
+                b_reg[j] = bw.template bit_cast_view<int>();
+                b_reg[j] ^= static_cast<int>(0x88888888u);
+
+                esimd_ns::simd<std::uint32_t, 16> col_base =
+                    CHECK_BOUNDS ? esimd_ns::min(col_base0 + static_cast<std::uint32_t>(j * 16), n_max)
+                                 : (col_base0 + static_cast<std::uint32_t>(j * 16));
+                const esimd_ns::simd<std::uint32_t, 16> soffs =
+                    (col_base * ng_u + static_cast<std::uint32_t>(g)) * 2u;
+                esimd_ns::simd<std::uint16_t, 16> s16 = esimd_ns::gather<std::uint16_t, 16>(w_scales, soffs);
+                esimd_ns::simd<sycl::half, 16> sh = s16.template bit_cast_view<sycl::half>();
+                ws_reg[j] = sh;
+            }
+
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                const float* xsp = x_scales + ((tm0 + i) * ng + g) * 8;
+                #pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    esimd_ns::simd<int, 128> d = esimd_xmx::dpas<8, 8, int, int, int, int,
+                                                                 esimd_xmx::dpas_argument_type::s4,
+                                                                 esimd_xmx::dpas_argument_type::s8>(
+                        esimd_ns::simd<int, 128>(0), b_reg[j], a[i]);
+                    esimd_ns::simd<float, 128> df = static_cast<esimd_ns::simd<float, 128>>(d);
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        facc[i][j].template select<16, 1>(r * 16) +=
+                            df.template select<16, 1>(r * 16) * (ws_reg[j] * xsp[r]);
+                    }
+                }
+            }
+        }
+        if constexpr (!CHECK_BOUNDS) {
+            #pragma unroll
+            for (int i = 0; i < MT; ++i)
+                #pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    const int n = (tn0 + j) * 16;
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const int m = (tm0 + i) * 8 + r;
+                        esimd_ns::block_store(
+                            C + static_cast<std::size_t>(m) * N + n,
+                            facc[i][j].template select<16, 1>(r * 16));
+                    }
+                }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < MT; ++i)
+                #pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    const int n = (tn0 + j) * 16;
+                    if (n >= N) continue;
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const int m = (tm0 + i) * 8 + r;
+                        if (m < M) {
+                            const auto v = facc[i][j].template select<16, 1>(r * 16);
+                            float* dst = C + static_cast<std::size_t>(m) * N + n;
+                            const int lim = (n + 16 <= N) ? 16 : (N - n);
+                            for (int k = 0; k < lim; ++k) dst[k] = v[k];
+                        }
+                    }
+                }
+        }
+    }
+};
+} // namespace
+
+void kernel_quantize_rows_q8_tile_f16(const std::uint16_t* x_f16, std::int32_t* out_tile,
+                                      float* out_scales, std::size_t M, std::size_t K) {
+    if (M == 0 || K == 0) return;
+    const std::size_t tm = (M + 7) / 8;
+    const std::size_t ng = K / 32;
+    auto& q = get_sycl_queue();
+    q.parallel_for(sycl::range<1>(tm * 8 * ng),
+                   QuantRowsQ8TileKernel{x_f16, out_tile, out_scales, M, K, ng, tm});
+}
+
+namespace {
+void quantize_rows_q8_tile_pad(const std::uint16_t* x_f16, std::int32_t* out_tile,
+                               float* out_scales, std::size_t M, std::size_t K,
+                               std::size_t tm_pad) {
+    const std::size_t ng = K / 32;
+    auto& q = get_sycl_queue();
+    q.parallel_for(sycl::range<1>(tm_pad * 8 * ng),
+                   QuantRowsQ8TileKernel{x_f16, out_tile, out_scales, M, K, ng, tm_pad});
+}
+} // namespace
+
+namespace {
+void w4a8_gemm_launch(const std::uint16_t* x_f16, const std::uint32_t* w_packed,
+                      const std::uint16_t* w_scales, float* y,
+                      std::size_t M, std::size_t K, std::size_t N,
+                      void* scratch_base) {
+    const std::size_t tm = (M + 7) / 8;
+    const std::size_t ng = K / 32;
+    const std::size_t tn = N / 16;
+    bool use_3x3 = false;
+    if (tm % 3 == 0 && tn % 3 == 0 && M >= 96) {
+        use_3x3 = true;
+    } else if (!(tm % 4 == 0 && tn % 2 == 0) && tm >= 3 && tn >= 3 && M >= 96) {
+        use_3x3 = true;
+    }
+    const std::size_t tx = use_3x3 ? ((tm + 2) / 3) : ((tm + 3) / 4);
+    const std::size_t mt = use_3x3 ? 3 : 4;
+    const std::size_t nt = use_3x3 ? 3 : 2;
+    const std::size_t ty = (tn + nt - 1) / nt;
+    const std::size_t tm_pad = tx * mt;
+    const bool exact_bounds = (tm_pad == tm && (tn % nt == 0));
+
+    const std::size_t tile_bytes = tm_pad * ng * 64 * sizeof(std::int32_t);
+    const std::size_t scale_bytes = tm_pad * ng * 8 * sizeof(float);
+    const std::size_t scale_off = (tile_bytes + 63u) & ~std::size_t(63u);
+    auto* base = static_cast<std::uint8_t*>(scratch_base);
+    auto* x_tile = reinterpret_cast<std::int32_t*>(base);
+    auto* x_scales = reinterpret_cast<float*>(base + scale_off);
+
+    quantize_rows_q8_tile_pad(x_f16, x_tile, x_scales, M, K, tm_pad);
+
+    auto& q = get_sycl_queue();
+    const std::size_t total = tx * ty;
+    const std::size_t wg = 16;
+    const std::size_t nwg = (total + wg - 1) / wg;
+    const int M_i = static_cast<int>(M), N_i = static_cast<int>(N), K_i = static_cast<int>(K);
+    const int tm_pad_i = static_cast<int>(tm_pad), tx_i = static_cast<int>(tx), ty_i = static_cast<int>(ty);
+    if (use_3x3) {
+        if (exact_bounds) {
+            q.parallel_for(sycl::nd_range<1>(nwg * wg, wg),
+                           W4A8DirectKernel<3, 3, false>{x_tile, w_packed, x_scales, w_scales, y,
+                                                         M_i, N_i, K_i, tm_pad_i, tx_i, ty_i});
+        } else {
+            q.parallel_for(sycl::nd_range<1>(nwg * wg, wg),
+                           W4A8DirectKernel<3, 3, true>{x_tile, w_packed, x_scales, w_scales, y,
+                                                        M_i, N_i, K_i, tm_pad_i, tx_i, ty_i});
+        }
+    } else {
+        if (exact_bounds) {
+            q.parallel_for(sycl::nd_range<1>(nwg * wg, wg),
+                           W4A8DirectKernel<4, 2, false>{x_tile, w_packed, x_scales, w_scales, y,
+                                                         M_i, N_i, K_i, tm_pad_i, tx_i, ty_i});
+        } else {
+            q.parallel_for(sycl::nd_range<1>(nwg * wg, wg),
+                           W4A8DirectKernel<4, 2, true>{x_tile, w_packed, x_scales, w_scales, y,
+                                                        M_i, N_i, K_i, tm_pad_i, tx_i, ty_i});
+        }
+    }
+}
+} // namespace
+
+void kernel_linear_q4_w4a8_f16_f32(const std::uint16_t* x_f16, const std::uint32_t* w_packed,
+                                   const std::uint16_t* w_scales, float* y,
+                                   std::size_t M, std::size_t K, std::size_t N) {
+    if (M == 0 || K == 0 || N == 0) return;
+    if ((K % 32) != 0 || (N % 16) != 0) {
+        std::vector<std::uint16_t> wf16(N * K);
+        kernel_dequant_q4_to_f16(w_packed, w_scales, wf16.data(), N, K);
+        kernel_linear_xmx_f16_f32(x_f16, wf16.data(), nullptr, y, M, K, N);
+        return;
+    }
+    const std::size_t tm_pad_bound = ((M + 7) / 8 + 3) * 4;
+    const std::size_t ng = K / 32;
+    const std::size_t need = ((tm_pad_bound * ng * 64 * 4 + 63u) & ~std::size_t(63u)) +
+                             tm_pad_bound * ng * 8 * 4;
+    auto* scratch = get_sycl_scratch(need);
+    w4a8_gemm_launch(x_f16, w_packed, w_scales, y, M, K, N, scratch);
+}
+
+void kernel_linear_q4_w4a8_gate_up_swiglu_f16(const std::uint16_t* x_f16,
+                                              const std::uint32_t* w_packed,
+                                              const std::uint16_t* w_scales,
+                                              std::uint16_t* out_f16,
+                                              std::size_t M, std::size_t K, std::size_t ffn_dim) {
+    if (M == 0 || K == 0 || ffn_dim == 0) return;
+    const std::size_t N = 2 * ffn_dim;
+    if ((K % 32) != 0 || (N % 16) != 0) {
+        std::vector<std::uint16_t> wf16(N * K);
+        kernel_dequant_q4_to_f16(w_packed, w_scales, wf16.data(), N, K);
+        std::vector<float> gu(M * N);
+        kernel_linear_xmx_f16_f32(x_f16, wf16.data(), nullptr, gu.data(), M, K, N);
+        std::vector<std::uint16_t> tmp_out(M * ffn_dim);
+        for (std::size_t r = 0; r < M; ++r) {
+            const float* g_row = gu.data() + r * N;
+            const float* u_row = g_row + ffn_dim;
+            auto* o_row = reinterpret_cast<sycl::half*>(tmp_out.data() + r * ffn_dim);
+            for (std::size_t d = 0; d < ffn_dim; ++d) {
+                const float g = g_row[d];
+                const float s = g / (1.0f + std::exp(-g));
+                o_row[d] = static_cast<sycl::half>(s * u_row[d]);
+            }
+        }
+        std::memcpy(out_f16, tmp_out.data(), tmp_out.size() * sizeof(std::uint16_t));
+        return;
+    }
+    const std::size_t tm_pad_bound = ((M + 7) / 8 + 3) * 4;
+    const std::size_t ng = K / 32;
+    const std::size_t x_off = (tm_pad_bound * ng * 64 * 4 + 63u) & ~std::size_t(63u);
+    const std::size_t x_need = x_off + tm_pad_bound * ng * 8 * 4;
+    const std::size_t y_off = (x_need + 63u) & ~std::size_t(63u);
+    const std::size_t y_bytes = M * N * sizeof(float);
+    auto* scratch = static_cast<std::uint8_t*>(get_sycl_scratch(y_off + y_bytes));
+    auto* gu = reinterpret_cast<float*>(scratch + y_off);
+    w4a8_gemm_launch(x_f16, w_packed, w_scales, gu, M, K, N, scratch);
+    kernel_swiglu_split_to_f16(gu, out_f16, M, ffn_dim);
+}
 
 void kernel_dequant_q3_to_f16(const std::uint32_t* packed, const std::uint16_t* scales,
                               std::uint16_t* out_f16, std::size_t rows, std::size_t cols) {

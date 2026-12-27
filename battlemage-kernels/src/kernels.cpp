@@ -394,6 +394,98 @@ void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
     kernel_linear_xmx_f16_f32(x, wf16.data(), bias, y, m, in_features, out_features);
 }
 
+void kernel_quantize_rows_q8_tile_f16(const std::uint16_t* x_f16, std::int32_t* out_tile,
+                                      float* out_scales, std::size_t M, std::size_t K) {
+    const std::size_t tm = (M + 7) / 8;
+    const std::size_t ng = K / 32;
+    for (std::size_t m = 0; m < tm * 8; ++m) {
+        const std::size_t ti = m / 8;
+        const std::size_t r = m % 8;
+        for (std::size_t g = 0; g < ng; ++g) {
+            std::int32_t* dst = out_tile + (ti * ng + g) * 64 + r * 8;
+            if (m >= M) {
+                for (int d = 0; d < 8; ++d) dst[d] = 0;
+                out_scales[(ti * ng + g) * 8 + r] = 0.0f;
+                continue;
+            }
+            const std::uint16_t* src = x_f16 + m * K + g * 32;
+            float vals[32];
+            float amax = 0.0f;
+            for (int k = 0; k < 32; ++k) {
+                vals[k] = f16_bits_to_f32(src[k]);
+                const float av = std::fabs(vals[k]);
+                if (av > amax) amax = av;
+            }
+            const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+            const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+            out_scales[(ti * ng + g) * 8 + r] = sc;
+            for (int d = 0; d < 8; ++d) {
+                std::uint32_t w = 0;
+                for (int b = 0; b < 4; ++b) {
+                    int q = static_cast<int>(std::lround(vals[d * 4 + b] * inv));
+                    q = std::clamp(q, -127, 127);
+                    w |= (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q))) << (b * 8));
+                }
+                dst[d] = static_cast<std::int32_t>(w);
+            }
+        }
+    }
+}
+
+void kernel_linear_q4_w4a8_f16_f32(const std::uint16_t* x_f16, const std::uint32_t* w_packed,
+                                   const std::uint16_t* w_scales, float* y,
+                                   std::size_t M, std::size_t K, std::size_t N) {
+    const std::size_t tm = (M + 7) / 8;
+    const std::size_t ng = K / 32;
+    std::vector<std::int32_t> x_tile(tm * ng * 64);
+    std::vector<float> x_scales(tm * ng * 8);
+    kernel_quantize_rows_q8_tile_f16(x_f16, x_tile.data(), x_scales.data(), M, K);
+
+    for (std::size_t m = 0; m < M; ++m) {
+        const std::size_t ti = m / 8;
+        const std::size_t r = m % 8;
+        for (std::size_t n = 0; n < N; ++n) {
+            float sum = 0.0f;
+            for (std::size_t g = 0; g < ng; ++g) {
+                const float xs = x_scales[(ti * ng + g) * 8 + r];
+                const float ws = f16_bits_to_f32(w_scales[n * ng + g]);
+                int dot = 0;
+                for (int d = 0; d < 8; ++d) {
+                    const std::int32_t xw = x_tile[(ti * ng + g) * 64 + r * 8 + d];
+                    const std::uint32_t ww = w_packed[(n * ng + g) * 4 + (d / 2)];
+                    for (int b = 0; b < 4; ++b) {
+                        const int xq = static_cast<std::int8_t>((static_cast<std::uint32_t>(xw) >> (b * 8)) & 0xFFu);
+                        const int kk = d * 4 + b;
+                        const int wq = static_cast<int>((ww >> ((kk & 7) * 4)) & 0x0Fu) - 8;
+                        dot += xq * wq;
+                    }
+                }
+                sum += static_cast<float>(dot) * xs * ws;
+            }
+            y[m * N + n] = sum;
+        }
+    }
+}
+
+void kernel_linear_q4_w4a8_gate_up_swiglu_f16(const std::uint16_t* x_f16,
+                                              const std::uint32_t* w_packed,
+                                              const std::uint16_t* w_scales,
+                                              std::uint16_t* out_f16,
+                                              std::size_t M, std::size_t K, std::size_t ffn_dim) {
+    std::vector<float> gu(M * 2 * ffn_dim);
+    kernel_linear_q4_w4a8_f16_f32(x_f16, w_packed, w_scales, gu.data(), M, K, 2 * ffn_dim);
+    for (std::size_t r = 0; r < M; ++r) {
+        const float* g_row = gu.data() + r * 2 * ffn_dim;
+        const float* u_row = g_row + ffn_dim;
+        std::uint16_t* o_row = out_f16 + r * ffn_dim;
+        for (std::size_t d = 0; d < ffn_dim; ++d) {
+            const float g = g_row[d];
+            const float s = g / (1.0f + std::exp(-g));
+            o_row[d] = f32_to_f16_bits(s * u_row[d]);
+        }
+    }
+}
+
 void kernel_embedding_q4_to_f32(const std::int32_t* tokens, const std::uint32_t* packed,
                                 const std::uint16_t* scales, float* out,
                                 std::size_t seq_len, std::size_t embd_dim, std::size_t vocab_size) {
