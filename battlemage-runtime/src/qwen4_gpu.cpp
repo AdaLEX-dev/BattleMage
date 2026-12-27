@@ -306,6 +306,9 @@ struct Qwen4GpuBackend::Impl {
            gdn_gate_dev, gdn_w_dev;
     std::size_t gdn_qkvz_cap = 0, gdn_ba_cap = 0, gdn_head_cap = 0, gdn_w_cap = 0;
     std::vector<float> gdn_pack_host;
+    // Cached per-layer constant GDN weights on device: [conv_w, dt, a, ssm_norm].
+    struct GdnStatic { std::unique_ptr<Buffer> buf; std::size_t floats = 0; };
+    std::vector<GdnStatic> gdn_static;
 
     // GPU QSA KV caches (fp32) per layer and staging buffers.
     struct QsaLayer {
@@ -594,6 +597,7 @@ struct Qwen4GpuBackend::Impl {
     }
     // Called on main thread: promote any finished background transcodes into VRAM slots.
     void poll_promotions() {
+        if (promo_pending.load() <= 0 && promo_storage.empty()) return;
         std::lock_guard<std::mutex> lk(promo_mu);
         for (auto& up : promo_storage) {
             PromoReq& r = *up;
@@ -970,6 +974,7 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
     im.resident.clear();
     im.hc_cache.clear();
     im.hc_norm_dev.clear();
+    im.gdn_static.clear();
     im.layer_slots.clear();
     im.raw_arena.reset();
     im.raw_arena_size = 0;
@@ -1257,18 +1262,21 @@ bool Qwen4GpuBackend::gdn_layer_step(int il, std::int64_t pos, const float* cur,
     const std::size_t a_off = dt_off + n_dt;
     const std::size_t norm_off = a_off + n_dt;
     const std::size_t total_f16_slots = norm_off + n_norm; // in fp16 units for the f16 buffer
-    // Pack two separate buffers: x f16 and weights f32.
+    // Pack per-layer constant GDN weights once into a persistent device buffer.
     const std::size_t w_floats = n_convw + 2 * n_dt + n_norm;
-    if (im.gdn_w_cap < w_floats) {
-        im.gdn_w_dev = Buffer(w_floats * sizeof(float));
-        im.gdn_w_cap = w_floats;
+    if (im.gdn_static.empty()) im.gdn_static.resize(static_cast<std::size_t>(im.n_layers));
+    auto& gs = im.gdn_static[static_cast<std::size_t>(il)];
+    if (!gs.buf || gs.floats < w_floats) {
+        gs.buf = std::make_unique<Buffer>(w_floats * sizeof(float));
+        gs.floats = w_floats;
+        std::vector<float>& wh = im.gdn_pack_host;
+        wh.resize(w_floats);
+        std::memcpy(wh.data(), conv_w, n_convw * sizeof(float));
+        std::memcpy(wh.data() + n_convw, dt, n_dt * sizeof(float));
+        std::memcpy(wh.data() + n_convw + n_dt, a, n_dt * sizeof(float));
+        std::memcpy(wh.data() + n_convw + 2 * n_dt, ssm_norm, n_norm * sizeof(float));
+        gs.buf->host_to_device(wh.data(), w_floats * sizeof(float));
     }
-    std::vector<float>& wh = im.gdn_pack_host;
-    wh.resize(w_floats);
-    std::memcpy(wh.data(), conv_w, n_convw * sizeof(float));
-    std::memcpy(wh.data() + n_convw, dt, n_dt * sizeof(float));
-    std::memcpy(wh.data() + n_convw + n_dt, a, n_dt * sizeof(float));
-    std::memcpy(wh.data() + n_convw + 2 * n_dt, ssm_norm, n_norm * sizeof(float));
 
     // x f16 buffer via existing x_dev_f16.
     if (im.x_host_f16.size() < static_cast<std::size_t>(embd)) {
@@ -1330,9 +1338,8 @@ bool Qwen4GpuBackend::gdn_layer_step(int il, std::int64_t pos, const float* cur,
     }
 
     auto& q = get_sycl_queue();
-    q.memcpy(im.x_dev_f16.data(), im.x_host_f16.data(), static_cast<std::size_t>(embd) * sizeof(std::uint16_t));
-    q.memcpy(im.gdn_w_dev.data(), wh.data(), w_floats * sizeof(float));
-    const float* wptr = static_cast<const float*>(im.gdn_w_dev.data());
+    q.memcpy(im.x_dev_f16.data(), im.x_host_f16.data(), static_cast<std::size_t>(embd) * sizeof(std::uint16_t)).wait();
+    const float* wptr = static_cast<const float*>(gs.buf->data());
     const float* conv_w_d = wptr;
     const float* dt_d = wptr + n_convw;
     const float* a_d = wptr + n_convw + n_dt;
