@@ -243,4 +243,68 @@ void kernel_paged_attention_q8_f16_out(const float* q,
                                        std::size_t n_heads, std::size_t n_kv_heads,
                                        std::size_t head_dim);
 
+// Native-quant GGUF MoE expert GEMV on device (no weight transcode):
+// Raw GGUF blocks of gate/up/down expert slices live directly in VRAM.
+// `exps` packs, per selected expert e (0..n_exp-1):
+//   ptr_gate_lo, ptr_gate_hi, ptr_up_lo, ptr_up_hi, ptr_down_lo, ptr_down_hi (device byte offsets),
+//   expert index (u32), weight (f32 bits as u32).
+// Supports gate/up types Q4_K(12)/Q5_K(13)/IQ4_XS(23), down types Q4_K(12)/Q5_K(13)/Q6_K(14).
+// x_f16[embd] fp16 activation, y_f32[embd] fp32 output.
+void kernel_moe_native_f16(const std::uint16_t* x_f16,
+                           const std::uint8_t* slot_base,
+                           const std::uint32_t* exp_desc, // [n_exp * 8] u32
+                           float* y_f32,
+                           std::size_t n_exp, std::size_t embd, std::size_t ffn,
+                           std::uint32_t gate_type, std::uint32_t down_type);
+
+// Gated DeltaNet recurrent state update (fused single-pass, in-place on device fp32 state).
+// state: [n_v, S, S] row-major (row j = state[j][0..S-1]), q/k: [n_k, S], v/gate/beta: [n_v],
+// out: [n_v, S]. Each work-item handles one (head h, row j): reads row j once, decays by
+// exp(gate[h]), computes dot(state_row, k), applies delta update, computes dot(state_row, q).
+// `out` is written with either 0 (not computed) or the per-row output value p[j]; a second tiny
+// kernel (or the same kernel with reduction) produces attn_out[h][i] = sum_j p[j]*...
+// Simpler contract: compute the full updated row and write p[j] = out_proj[j] (dot with q).
+// If reset_state is true, zero the state rows rather than reusing them.
+void kernel_gdn_state_update_f32(float* state, const float* q, const float* k, const float* v,
+                                 const float* gate, const float* beta, float* out_rows,
+                                 std::size_t n_v, std::size_t n_k, std::size_t S,
+                                 bool reset_state);
+
+// Per-head RMSNorm + sigmoid(z) gate + multiply by norm[S], writing fp16 output.
+// oh: [n_v, S] fp32 (from kernel_gdn_state_update_f32), z: [n_v, S], norm: [S],
+// out_f16: [n_v, S] uint16 fp16.
+void kernel_gdn_norm_gate_f16(const float* oh, const float* z, const float* norm,
+                              std::uint16_t* out_f16, std::size_t n_v, std::size_t S,
+                              float eps);
+
+// Tiny helper kernels for fused HC mix on device.
+// lo_inject[n_total] = down_out[n_total] / hc; lo_f16[hc_lr] = fp16(silu(lo_inject[0..hc_lr-1]));
+// inject[hc] = 2*sigmoid(lo_inject[hc_lr + s]) (if has_inject).
+void kernel_hc_down_post_f32(const float* down_out, std::uint16_t* lo_f16, float* inject,
+                             int hc, int hc_lr, bool has_inject);
+// mixed[i] = (sum_s xn[s,i] * sigmoid(gate[s,i])) / hc.
+void kernel_hc_mix_final_f32(const float* xn, const float* gate, float* mixed, int hc, int embd);
+
+// QSA gated attention over device-resident K/V cache (fp32 rows appended in-place):
+// kcache/vcache layout: [total_tok, n_kv * hd] fp32. For token `pos` (0-based, total = pos+1):
+//   q_norm: [n_heads * hd], k_new/v_new: [n_kv * hd] appended at row pos,
+//   gate_q: [n_heads * hd], keep_mask: [pos+1] u8 (may be null => keep all),
+//   out_gated: [n_heads * hd] = attn_out[h] * sigmoid(gate_q[h]).
+void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max_tok,
+                                   const float* q_norm, const float* k_new, const float* v_new,
+                                   const float* gate_q, const std::uint8_t* keep_mask,
+                                   float* out_gated, std::size_t pos,
+                                   std::size_t n_heads, std::size_t n_kv, std::size_t hd);
+
+// Hyper-connections mix on device:
+//   xn[s,i] = res[s,i] * w_norm[s,i] / sqrt(mean(res[s]^2) + eps)  (per stream s)
+//   lo_inject = (xn @ w_down^T) / hc      (w_down layout: [n_total, hc*embd] row-major)
+//   inject[s] = 2*sigmoid(lo_inject[hc_lr + s])  (if has_inject)
+//   gate = silu(lo_inject[0:hc_lr]) @ w_up^T   (w_up layout: [hc*embd, hc_lr])
+//   mixed[i] = (sum_s xn[s,i] * sigmoid(gate[s,i])) / hc
+// Uses BMG-Q4 packed weights (w_norm/w_down/w_up are fp32 on host, uploaded on the fly).
+void kernel_hc_mix_f32(const float* res_hc, const float* w_norm, const float* w_down,
+                       const float* w_up, float* mixed, float* inject,
+                       int hc, int embd, int hc_lr, bool has_inject, float eps);
+
 } // namespace battlemage

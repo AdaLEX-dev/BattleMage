@@ -40,6 +40,45 @@ public:
     virtual bool expert_ffn_layer(int /*il*/, const std::vector<int>& /*experts*/,
                                   const std::vector<float>& /*weights*/, const float* /*x*/,
                                   float* /*acc_out*/, int /*embd*/, int /*n_ff*/) { return false; }
+    // True if expert (il, ex) is fully resident in fast backend memory (VRAM).
+    virtual bool is_expert_resident(int /*il*/, int /*ex*/) const { return false; }
+    // Profiling hooks: return and reset accumulated GPU batch time/calls since last query.
+    virtual double take_batch_ms() { return 0.0; }
+    virtual std::size_t take_batch_calls() { return 0; }
+    virtual double take_moe_ms() { return 0.0; }
+    virtual std::size_t take_moe_syncs() { return 0; }
+    // Optional GPU GDN tail: state update + per-head RMSNorm/sigmoid(z) gate + ssm_out linear.
+    // Writes out[embd] fp32. Returns true if handled on GPU.
+    virtual bool gdn_tail_step(int /*il*/, std::int64_t /*pos*/,
+                               const float* /*qn*/, const float* /*kn*/,
+                               const float* /*v*/, const float* /*z_raw*/,
+                               const float* /*gate*/, const float* /*beta*/,
+                               const float* /*ssm_norm*/, int /*n_v*/, int /*n_k*/,
+                               int /*S*/, int /*embd*/, float /*eps*/,
+                               float* /*out*/) { return false; }
+    // Optional GPU QSA attention: full causal attention + gate over K/V cache for the current token.
+    // q_norm: [n_heads, hd], k_new/v_new: [n_kv, hd], gate_q: [n_heads, hd], keep_mask: [total_tok]
+    // (empty => all tokens kept), out_gated: [n_heads * hd] (attn_out * sigmoid(gate_q)).
+    virtual bool qsa_attention_step(int /*il*/, std::int64_t /*pos*/,
+                                    const float* /*q_norm*/, const float* /*k_new*/,
+                                    const float* /*v_new*/, const float* /*gate_q*/,
+                                    const std::uint8_t* /*keep_mask*/, std::size_t /*total_tok*/,
+                                    int /*n_heads*/, int /*n_kv*/, int /*hd*/,
+                                    float* /*out_gated*/) { return false; }
+    // Optional GPU hyper-connection mix: computes mixed[embd] and inject[hc] from res_hc[hc*embd].
+    virtual bool hc_mix_step(const std::string& /*prefix*/, const float* /*res_hc*/,
+                             const float* /*w_norm*/, const float* /*w_down*/,
+                             const float* /*w_up*/, bool /*has_inject*/, int /*hc*/, int /*embd*/,
+                             int /*hc_lr*/, float /*eps*/, float* /*mixed*/, float* /*inject*/) {
+        return false;
+    }
+    // Optional PLE embedding fetch + linear projections (ple_key + ple_value) on backend;
+    // rows are the n_heads n-gram hash row indices. Returns true if handled.
+    virtual bool ple_forward_step(int /*il*/, const std::int64_t* /*rows*/, int /*n_heads*/,
+                                  int /*head_dim*/, int /*hc_dim*/, int /*embd*/,
+                                  float* /*emb*/, float* /*key*/, float* /*value*/) {
+        return false;
+    }
 };
 
 // Complete CPU reference implementation for Qwen4 (qwen4exp) inference:
@@ -123,6 +162,8 @@ private:
     Qwen4Config cfg_;
     Qwen4LinearBackend* backend_ = nullptr;
     mutable std::vector<std::unique_ptr<LayerWeights>> layers_;
+    mutable std::vector<float> head_hc_norm_, head_hc_up_, head_hc_down_;
+    mutable bool head_hc_loaded_ = false;
     std::map<int, SeqState> seqs_;
 };
 

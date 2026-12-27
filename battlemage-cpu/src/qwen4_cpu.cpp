@@ -2,18 +2,203 @@
 
 #include "quant.h"
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <numeric>
+#include <thread>
 
 namespace battlemage {
 
 namespace {
+
+double g_gdn_proj_ms = 0, g_gdn_conv_ms = 0, g_gdn_state_ms = 0, g_gdn_out_ms = 0;
+double g_qsa_proj_ms = 0, g_qsa_attn_ms = 0, g_ple_emb_ms = 0, g_ple_proj_ms = 0, g_ple_rest_ms = 0;
+double now_ms_dbg() {
+    return std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now().time_since_epoch()).count();
+}
+
+// Lightweight persistent thread pool for CPU-side state math (GDN heads etc.).
+class CpuPool {
+public:
+    CpuPool() {
+        unsigned n = std::max(1u, std::thread::hardware_concurrency());
+        n_ = std::min(n, 12u);
+        for (unsigned i = 0; i < n_ - 1; ++i) workers_.emplace_back([this] { work(); });
+    }
+    ~CpuPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) if (t.joinable()) t.join();
+    }
+    void run(std::size_t total, const std::function<void(std::size_t)>& fn) {
+        if (total == 0) return;
+        if (n_ <= 1 || total == 1) {
+            for (std::size_t i = 0; i < total; ++i) fn(i);
+            return;
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        fn_ = &fn;
+        total_ = total;
+        next_.store(0);
+        done_ = 0;
+        ++gen_;
+        lk.unlock();
+        cv_.notify_all();
+        consume();
+        lk.lock();
+        done_cv_.wait(lk, [&] { return done_ == n_ - 1; });
+    }
+private:
+    void consume() {
+        const auto* fn = fn_;
+        const std::size_t total = total_;
+        for (;;) {
+            const std::size_t i = next_.fetch_add(1);
+            if (i >= total) break;
+            (*fn)(i);
+        }
+    }
+    void work() {
+        std::uint64_t seen = 0;
+        for (;;) {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
+            if (stop_) return;
+            seen = gen_;
+            lk.unlock();
+            consume();
+            lk.lock();
+            if (++done_ == n_ - 1) done_cv_.notify_one();
+        }
+    }
+    unsigned n_ = 1;
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_, done_cv_;
+    const std::function<void(std::size_t)>* fn_ = nullptr;
+    std::size_t total_ = 0;
+    std::atomic<std::size_t> next_{0};
+    std::size_t done_ = 0;
+    std::uint64_t gen_ = 0;
+    bool stop_ = false;
+};
+CpuPool& cpu_pool() {
+    static CpuPool pool;
+    return pool;
+}
+
+#if defined(__AVX2__)
+inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(lo);
+    __m128 sums = _mm_add_ps(lo, shuf);
+    shuf = _mm_movehl_ps(shuf, sums);
+    sums = _mm_add_ss(sums, shuf);
+    return _mm_cvtss_f32(sums);
+}
+inline float dot_f32_avx2(const float* a, const float* b, int n) {
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+    }
+    float s = hsum256_ps(acc);
+    for (; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+
+// Fast vectorized SiLU on n elements (n multiple of 8 typical; handles remainder scalar).
+// Uses exp(x) = exp2(x * log2(e)) via a minimax polynomial on [-0.5,0.5] with range reduction.
+inline __m256 exp256_ps(__m256 x) {
+    const __m256 hi = _mm256_set1_ps(88.3762626647949f);
+    const __m256 lo = _mm256_set1_ps(-88.3762626647949f);
+    x = _mm256_min_ps(_mm256_max_ps(x, lo), hi);
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 c1 = _mm256_set1_ps(0.693359375f);
+    const __m256 c2 = _mm256_set1_ps(-2.12194440e-4f);
+    __m256 fx = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 t = _mm256_fnmadd_ps(fx, c1, x);
+    t = _mm256_fnmadd_ps(fx, c2, t);
+    const __m256 p0 = _mm256_set1_ps(1.9875691500e-4f);
+    const __m256 p1 = _mm256_set1_ps(1.3981999507e-3f);
+    const __m256 p2 = _mm256_set1_ps(8.3334519073e-3f);
+    const __m256 p3 = _mm256_set1_ps(4.1665795894e-2f);
+    const __m256 p4 = _mm256_set1_ps(1.6666665459e-1f);
+    const __m256 p5 = _mm256_set1_ps(5.0000001201e-1f);
+    __m256 y = _mm256_fmadd_ps(p0, t, p1);
+    y = _mm256_fmadd_ps(y, t, p2);
+    y = _mm256_fmadd_ps(y, t, p3);
+    y = _mm256_fmadd_ps(y, t, p4);
+    y = _mm256_fmadd_ps(y, t, p5);
+    y = _mm256_fmadd_ps(y, _mm256_mul_ps(t, t), _mm256_add_ps(t, _mm256_set1_ps(1.0f)));
+    const __m256i emm0 = _mm256_cvtps_epi32(fx);
+    const __m256i emm = _mm256_add_epi32(emm0, _mm256_set1_epi32(127));
+    const __m256 e2 = _mm256_castsi256_ps(_mm256_slli_epi32(emm, 23));
+    return _mm256_mul_ps(y, e2);
+}
+inline float sigmoidf_fast_vec(float x) {
+    // scalar fallback for odd counts
+    return 1.0f / (1.0f + std::exp(-x));
+}
+// out[i] = sigmoid(x[i]) for n elements (AVX2 fast path).
+inline void sigmoid_inplace_f32(float* x, int n) {
+    int i = 0;
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        __m256 neg = _mm256_sub_ps(zero, v);
+        __m256 e = exp256_ps(neg);
+        _mm256_storeu_ps(x + i, _mm256_div_ps(one, _mm256_add_ps(one, e)));
+    }
+    for (; i < n; ++i) x[i] = 1.0f / (1.0f + std::exp(-x[i]));
+}
+// out[i] = x[i] * sigmoid(x[i]) for n elements (AVX2 fast path).
+inline void silu_f32_vec(const float* src, float* dst, int n) {
+    int i = 0;
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(src + i);
+        __m256 neg = _mm256_sub_ps(zero, v);
+        __m256 e = exp256_ps(neg);
+        _mm256_storeu_ps(dst + i, _mm256_div_ps(v, _mm256_add_ps(one, e)));
+    }
+    for (; i < n; ++i) dst[i] = src[i] / (1.0f + std::exp(-src[i]));
+}
+#else
+inline float dot_f32_avx2(const float* a, const float* b, int n) {
+    double s = 0.0;
+    for (int i = 0; i < n; ++i) s += static_cast<double>(a[i]) * b[i];
+    return static_cast<float>(s);
+}
+inline void sigmoid_inplace_f32(float* x, int n) {
+    for (int i = 0; i < n; ++i) x[i] = 1.0f / (1.0f + std::exp(-x[i]));
+}
+inline void silu_f32_vec(const float* src, float* dst, int n) {
+    for (int i = 0; i < n; ++i) dst[i] = src[i] / (1.0f + std::exp(-src[i]));
+}
+#endif
 
 float sigmoidf_fast(float x) {
     if (x >= 0.0f) {
@@ -269,6 +454,16 @@ void Qwen4CpuEngine::hc_mix(const std::vector<float>& res_hc,
                             int hc, int embd, float eps) const {
     const std::size_t hc_dim = static_cast<std::size_t>(hc) * embd;
     const std::size_t hc_lr = static_cast<std::size_t>(cfg_.hc_low_rank);
+    mixed.assign(static_cast<std::size_t>(embd), 0.0f);
+    inject.assign(static_cast<std::size_t>(hc), 0.0f);
+    if (backend_) {
+        auto* mbe = const_cast<Qwen4LinearBackend*>(backend_);
+        if (mbe->hc_mix_step(prefix, res_hc.data(), w_norm.data(), w_down.data(), w_up.data(),
+                             has_inject, hc, embd, static_cast<int>(hc_lr), eps,
+                             mixed.data(), inject.data())) {
+            return;
+        }
+    }
     std::vector<float> xn(hc_dim);
     for (int s = 0; s < hc; ++s) {
         const float* xs = res_hc.data() + static_cast<std::size_t>(s) * embd;
@@ -366,6 +561,35 @@ void Qwen4CpuEngine::apply_imrope_head(float* x, int head_dim, int rope_dim,
     }
 }
 
+// Precomputed RoPE (partial mRoPE, NEOX pairs) cos/sin table for a single (pos, rope_dim).
+// Avoids recomputing pow/cos/sin per head (kernels call apply for ~22 heads per QSA layer).
+struct MropeTable {
+    int half = 0;
+    std::vector<float> c, s;
+    void build(int rope_dim, float freq_base, double pos) {
+        half = rope_dim / 2;
+        c.resize(static_cast<std::size_t>(half));
+        s.resize(static_cast<std::size_t>(half));
+        const double inv_base = 1.0 / static_cast<double>(freq_base);
+        for (int i = 0; i < half; ++i) {
+            const double freq = std::pow(inv_base, (2.0 * static_cast<double>(i)) / static_cast<double>(rope_dim));
+            const double theta = pos * freq;
+            c[static_cast<std::size_t>(i)] = static_cast<float>(std::cos(theta));
+            s[static_cast<std::size_t>(i)] = static_cast<float>(std::sin(theta));
+        }
+    }
+    inline void apply(float* x) const {
+        for (int i = 0; i < half; ++i) {
+            const float x0 = x[i];
+            const float x1 = x[i + half];
+            const float ci = c[static_cast<std::size_t>(i)];
+            const float si = s[static_cast<std::size_t>(i)];
+            x[i] = x0 * ci - x1 * si;
+            x[i + half] = x0 * si + x1 * ci;
+        }
+    }
+};
+
 bool Qwen4CpuEngine::forward(const std::vector<std::int32_t>& tokens,
                              std::vector<float>& last_logits,
                              int seq_id,
@@ -423,26 +647,49 @@ void Qwen4CpuEngine::ple_layer(const LayerWeights& lw, SeqState& st, int il,
         }
     }
 
-    std::vector<float> emb(static_cast<std::size_t>(n_heads) * head_dim, 0.0f);
-    for (int h = 0; h < n_heads; ++h) {
-        const std::int64_t r = rows[static_cast<std::size_t>(h)];
-        if (r < 0 || r >= cfg_.ple_rows) continue;
-        std::vector<float> row_f;
-        if (model_->load_tensor_f32_rows("per_layer_token_embd.weight",
-                                         static_cast<std::uint64_t>(r), 1, row_f)) {
-            std::memcpy(emb.data() + static_cast<std::size_t>(h) * head_dim,
-                        row_f.data(), static_cast<std::size_t>(head_dim) * sizeof(float));
-        }
-    }
-
     const int ple_in = n_heads * head_dim;
     const std::string lpfx = "blk." + std::to_string(il) + ".";
+    std::vector<float> emb(static_cast<std::size_t>(ple_in), 0.0f);
     std::vector<float> key(static_cast<std::size_t>(hc_dim), 0.0f);
     std::vector<float> value(static_cast<std::size_t>(embd), 0.0f);
-    linear_named(backend_, lpfx + "ple_key.weight", emb.data(), lw.ple_key.data(), key.data(),
-                 static_cast<std::size_t>(ple_in), static_cast<std::size_t>(hc_dim));
-    linear_named(backend_, lpfx + "ple_value.weight", emb.data(), lw.ple_value.data(), value.data(),
-                 static_cast<std::size_t>(ple_in), static_cast<std::size_t>(embd));
+    bool ple_done = false;
+    if (backend_) {
+        auto* mbe = const_cast<Qwen4LinearBackend*>(backend_);
+        ple_done = mbe->ple_forward_step(il, rows.data(), n_heads, head_dim, hc_dim, embd,
+                                         emb.data(), key.data(), value.data());
+    }
+    if (!ple_done) {
+        for (int h = 0; h < n_heads; ++h) {
+            const std::int64_t r = rows[static_cast<std::size_t>(h)];
+            if (r < 0 || r >= cfg_.ple_rows) continue;
+            std::vector<float> row_f;
+            if (model_->load_tensor_f32_rows("per_layer_token_embd.weight",
+                                             static_cast<std::uint64_t>(r), 1, row_f)) {
+                std::memcpy(emb.data() + static_cast<std::size_t>(h) * head_dim,
+                            row_f.data(), static_cast<std::size_t>(head_dim) * sizeof(float));
+            }
+        }
+        if (backend_ && backend_->has_weight(lpfx + "ple_key.weight") &&
+            backend_->has_weight(lpfx + "ple_value.weight")) {
+            std::vector<Qwen4LinearJob> jobs(2);
+            jobs[0].name = lpfx + "ple_key.weight";
+            jobs[0].x = emb.data();
+            jobs[0].in_dim = static_cast<std::size_t>(ple_in);
+            jobs[0].out_dim = static_cast<std::size_t>(hc_dim);
+            jobs[0].y = key.data();
+            jobs[1].name = lpfx + "ple_value.weight";
+            jobs[1].x = emb.data();
+            jobs[1].in_dim = static_cast<std::size_t>(ple_in);
+            jobs[1].out_dim = static_cast<std::size_t>(embd);
+            jobs[1].y = value.data();
+            const_cast<Qwen4LinearBackend*>(backend_)->run_batch(jobs);
+        } else {
+            linear_named(backend_, lpfx + "ple_key.weight", emb.data(), lw.ple_key.data(), key.data(),
+                         static_cast<std::size_t>(ple_in), static_cast<std::size_t>(hc_dim));
+            linear_named(backend_, lpfx + "ple_value.weight", emb.data(), lw.ple_value.data(), value.data(),
+                         static_cast<std::size_t>(ple_in), static_cast<std::size_t>(embd));
+        }
+    }
 
     std::vector<float> key_n(static_cast<std::size_t>(hc_dim));
     std::vector<float> query_n(static_cast<std::size_t>(hc_dim));
@@ -504,8 +751,9 @@ void Qwen4CpuEngine::ple_layer(const LayerWeights& lw, SeqState& st, int il,
                                               : hist[static_cast<std::size_t>(idx)][static_cast<std::size_t>(c)];
             acc += static_cast<double>(wc[k]) * v;
         }
-        conv_out[static_cast<std::size_t>(c)] = silu_f(static_cast<float>(acc));
+        conv_out[static_cast<std::size_t>(c)] = static_cast<float>(acc);
     }
+    silu_f32_vec(conv_out.data(), conv_out.data(), hc_dim);
 
     if (hist_len > 0) {
         hist.erase(hist.begin());
@@ -533,15 +781,33 @@ void Qwen4CpuEngine::linear_attn_layer(const LayerWeights& lw, SeqState& st, int
 
     const int qkvz_rows = qkv_dim + z_dim;
     const std::string lpfx = "blk." + std::to_string(il) + ".";
+    const double d0 = now_ms_dbg();
     std::vector<float> qkvz(static_cast<std::size_t>(qkvz_rows));
-    linear_named(backend_, lpfx + "attn_qkv_gate.weight", cur, lw.wqkv_gate.data(), qkvz.data(),
-                 static_cast<std::size_t>(embd), static_cast<std::size_t>(qkvz_rows));
+    std::vector<float> ba(static_cast<std::size_t>(2 * n_v));
+    if (backend_ && backend_->has_weight(lpfx + "attn_qkv_gate.weight") &&
+        backend_->has_weight(lpfx + "ssm_beta_alpha.weight")) {
+        std::vector<Qwen4LinearJob> jobs(2);
+        jobs[0].name = lpfx + "attn_qkv_gate.weight";
+        jobs[0].x = cur;
+        jobs[0].in_dim = static_cast<std::size_t>(embd);
+        jobs[0].out_dim = static_cast<std::size_t>(qkvz_rows);
+        jobs[0].y = qkvz.data();
+        jobs[1].name = lpfx + "ssm_beta_alpha.weight";
+        jobs[1].x = cur;
+        jobs[1].in_dim = static_cast<std::size_t>(embd);
+        jobs[1].out_dim = static_cast<std::size_t>(2 * n_v);
+        jobs[1].y = ba.data();
+        const_cast<Qwen4LinearBackend*>(backend_)->run_batch(jobs);
+    } else {
+        linear_named(backend_, lpfx + "attn_qkv_gate.weight", cur, lw.wqkv_gate.data(), qkvz.data(),
+                     static_cast<std::size_t>(embd), static_cast<std::size_t>(qkvz_rows));
+        linear_named(backend_, lpfx + "ssm_beta_alpha.weight", cur, lw.ssm_ba.data(), ba.data(),
+                     static_cast<std::size_t>(embd), static_cast<std::size_t>(2 * n_v));
+    }
+    const double d1 = now_ms_dbg();
+    g_gdn_proj_ms += d1 - d0;
     const float* qkv_raw = qkvz.data();
     const float* z_raw = qkvz.data() + qkv_dim;
-
-    std::vector<float> ba(static_cast<std::size_t>(2 * n_v));
-    linear_named(backend_, lpfx + "ssm_beta_alpha.weight", cur, lw.ssm_ba.data(), ba.data(),
-                 static_cast<std::size_t>(embd), static_cast<std::size_t>(2 * n_v));
     std::vector<float> beta(static_cast<std::size_t>(n_v));
     std::vector<float> gate(static_cast<std::size_t>(n_v));
     for (int h = 0; h < n_v; ++h) {
@@ -570,8 +836,9 @@ void Qwen4CpuEngine::linear_attn_layer(const LayerWeights& lw, SeqState& st, int
         for (int k = 0; k < d_conv; ++k) {
             acc += static_cast<double>(wc[k]) * conv_buf[static_cast<std::size_t>(k) * conv_channels + c];
         }
-        conv_out[static_cast<std::size_t>(c)] = silu_f(static_cast<float>(acc));
+        conv_out[static_cast<std::size_t>(c)] = static_cast<float>(acc);
     }
+    silu_f32_vec(conv_out.data(), conv_out.data(), conv_channels);
     if (hist_rows > 0) {
         for (int t = 0; t < hist_rows - 1; ++t) {
             std::memcpy(hist.data() + static_cast<std::size_t>(t) * conv_channels,
@@ -596,53 +863,119 @@ void Qwen4CpuEngine::linear_attn_layer(const LayerWeights& lw, SeqState& st, int
     auto& state = st.ssm_state[static_cast<std::size_t>(il)];
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(hv_dim));
     std::vector<float> attn_out(static_cast<std::size_t>(val_dim), 0.0f);
-    std::vector<float> delta(static_cast<std::size_t>(hv_dim));
-    for (int h = 0; h < n_v; ++h) {
-        const float g = std::exp(gate[static_cast<std::size_t>(h)]);
-        const float b = beta[static_cast<std::size_t>(h)];
-        const int kh = h % n_k;
-        const float* qh = qn.data() + kh * hk_dim;
-        const float* khp = kn.data() + kh * hk_dim;
-        const float* vh = v_conv + h * hv_dim;
-        float* M = state.data() + static_cast<std::size_t>(h) * hv_dim * hv_dim;
+    bool gpu_gdn_tail = false;
+    if (backend_) {
+        auto* mbe = const_cast<Qwen4LinearBackend*>(backend_);
+        out.assign(static_cast<std::size_t>(embd), 0.0f);
+        gpu_gdn_tail = mbe->gdn_tail_step(il, st.num_tokens, qn.data(), kn.data(), v_conv,
+                                          z_raw, gate.data(), beta.data(), lw.ssm_norm.data(),
+                                          n_v, n_k, hv_dim, embd, cfg_.rms_eps, out.data());
+    }
+    if (gpu_gdn_tail) {
+        g_gdn_state_ms += now_ms_dbg() - d1;
+        return;
+    }
+    const bool gpu_gdn = false;
+    if (!gpu_gdn) {
+    // Parallel over the n_v state heads; each head's SxS matrix is updated in a single
+    // cache-resident pass per row (decay + dot + delta update + output dot) instead of four
+    // separate full-matrix sweeps (4x63 MB -> ~63 MB of memory traffic per layer).
+    const float* qn_data = qn.data();
+    const float* kn_data = kn.data();
+    const float* v_conv_data = v_conv;
+    float* state_data = state.data();
+    float* attn_out_data = attn_out.data();
+    const float* gate_data = gate.data();
+    const float* beta_data = beta.data();
+    cpu_pool().run(static_cast<std::size_t>(n_v), [&](std::size_t h) {
+        const int hi = static_cast<int>(h);
+        const float g = std::exp(gate_data[hi]);
+        const float b = beta_data[hi];
+        const int kh = hi % n_k;
+        const float* qh = qn_data + static_cast<std::size_t>(kh) * hk_dim;
+        const float* khp = kn_data + static_cast<std::size_t>(kh) * hk_dim;
+        const float* vh = v_conv_data + static_cast<std::size_t>(hi) * hv_dim;
+        float* M = state_data + static_cast<std::size_t>(hi) * hv_dim * hv_dim;
+        float* oh = attn_out_data + static_cast<std::size_t>(hi) * hv_dim;
         const int S = hv_dim;
-        for (int idx = 0; idx < S * S; ++idx) M[idx] *= g;
         for (int j = 0; j < S; ++j) {
-            const float* row = M + j * S;
-            double dot = 0.0;
-            for (int i = 0; i < S; ++i) dot += static_cast<double>(row[i]) * khp[i];
-            delta[static_cast<std::size_t>(j)] = (vh[j] - static_cast<float>(dot)) * b;
+            float* row = M + static_cast<std::size_t>(j) * S;
+            float dot = 0.0f;
+#if defined(__AVX2__)
+            const __m256 vg = _mm256_set1_ps(g);
+            const __m256 kvec0 = _mm256_loadu_ps(khp);
+            __m256 acc = _mm256_setzero_ps();
+            int i = 0;
+            for (; i + 8 <= S; i += 8) {
+                __m256 rv = _mm256_mul_ps(_mm256_loadu_ps(row + i), vg);
+                _mm256_storeu_ps(row + i, rv);
+                acc = _mm256_fmadd_ps(rv, _mm256_loadu_ps(khp + i), acc);
+            }
+            dot = hsum256_ps(acc);
+            for (; i < S; ++i) {
+                const float rv = row[i] * g;
+                row[i] = rv;
+                dot += rv * khp[i];
+            }
+            (void)kvec0;
+            const float dj = (vh[j] - dot) * b;
+            const __m256 vd = _mm256_set1_ps(dj);
+            const __m256 qv = _mm256_loadu_ps(qh);
+            __m256 oacc = _mm256_setzero_ps();
+            i = 0;
+            for (; i + 8 <= S; i += 8) {
+                __m256 rv = _mm256_fmadd_ps(_mm256_loadu_ps(khp + i), vd, _mm256_loadu_ps(row + i));
+                _mm256_storeu_ps(row + i, rv);
+                oacc = _mm256_fmadd_ps(rv, _mm256_loadu_ps(qh + i), oacc);
+            }
+            float od = hsum256_ps(oacc);
+            for (; i < S; ++i) {
+                const float rv = row[i] + khp[i] * dj;
+                row[i] = rv;
+                od += rv * qh[i];
+            }
+            (void)qv;
+            oh[j] = od * q_scale;
+#else
+            for (int i = 0; i < S; ++i) {
+                const float rv = row[i] * g;
+                row[i] = rv;
+                dot += rv * khp[i];
+            }
+            const float dj = (vh[j] - dot) * b;
+            float od = 0.0f;
+            for (int i = 0; i < S; ++i) {
+                const float rv = row[i] + khp[i] * dj;
+                row[i] = rv;
+                od += rv * qh[i];
+            }
+            oh[j] = od * q_scale;
+#endif
         }
-        for (int j = 0; j < S; ++j) {
-            float* row = M + j * S;
-            const float dj = delta[static_cast<std::size_t>(j)];
-            for (int i = 0; i < S; ++i) row[i] += khp[i] * dj;
-        }
-        float* oh = attn_out.data() + h * hv_dim;
-        for (int j = 0; j < S; ++j) {
-            const float* row = M + j * S;
-            double dot = 0.0;
-            for (int i = 0; i < S; ++i) dot += static_cast<double>(row[i]) * qh[i];
-            oh[j] = static_cast<float>(dot) * q_scale;
-        }
+    });
     }
 
     std::vector<float> normed(static_cast<std::size_t>(val_dim));
-    for (int h = 0; h < n_v; ++h) {
-        const float* oh = attn_out.data() + h * hv_dim;
-        const float* zh = z_raw + h * hv_dim;
-        float* nh = normed.data() + h * hv_dim;
-        double ss = 0.0;
-        for (int i = 0; i < hv_dim; ++i) ss += static_cast<double>(oh[i]) * oh[i];
-        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(hv_dim)) + cfg_.rms_eps);
-        for (int i = 0; i < hv_dim; ++i) {
-            nh[i] = oh[i] * inv * lw.ssm_norm[static_cast<std::size_t>(i)] * sigmoidf_fast(zh[i]);
+    {
+        for (int h = 0; h < n_v; ++h) {
+            const float* oh = attn_out.data() + static_cast<std::size_t>(h) * hv_dim;
+            float* nh = normed.data() + static_cast<std::size_t>(h) * hv_dim;
+            float ss = dot_f32_avx2(oh, oh, hv_dim);
+            const float inv = 1.0f / std::sqrt(ss / static_cast<float>(hv_dim) + cfg_.rms_eps);
+            for (int i = 0; i < hv_dim; ++i) nh[i] = oh[i] * inv * lw.ssm_norm[static_cast<std::size_t>(i)];
         }
+        std::vector<float> sig(static_cast<std::size_t>(val_dim));
+        std::memcpy(sig.data(), z_raw, static_cast<std::size_t>(val_dim) * sizeof(float));
+        sigmoid_inplace_f32(sig.data(), val_dim);
+        for (std::size_t i = 0; i < normed.size(); ++i) normed[i] *= sig[i];
     }
 
     out.assign(static_cast<std::size_t>(embd), 0.0f);
+    const double d2 = now_ms_dbg();
+    g_gdn_state_ms += d2 - d1;
     linear_named(backend_, lpfx + "ssm_out.weight", normed.data(), lw.ssm_out.data(), out.data(),
                  static_cast<std::size_t>(val_dim), static_cast<std::size_t>(embd));
+    g_gdn_out_ms += now_ms_dbg() - d2;
 }
 
 void Qwen4CpuEngine::full_attn_layer(const LayerWeights& lw, SeqState& st, int il,
@@ -664,12 +997,88 @@ void Qwen4CpuEngine::full_attn_layer(const LayerWeights& lw, SeqState& st, int i
     const std::string lpfx = "blk." + std::to_string(il) + ".";
     std::vector<std::uint8_t> keep_mask;
 
+    // Pre-build RoPE twiddle tables for this position once per layer.
+    MropeTable rope_pos;
+    rope_pos.build(rope_dim, cfg_.rope_theta, static_cast<double>(pos));
+
+    // Batch all independent input projections (cur) into a single GPU sync when the backend
+    // holds them: indexer.k_proj (if any), attn_q, attn_k, attn_v.
+    const bool batched_proj = (backend_ && backend_->has_weight(lpfx + "attn_q.weight") &&
+                               backend_->has_weight(lpfx + "attn_k.weight") &&
+                               backend_->has_weight(lpfx + "attn_v.weight"));
+    std::vector<float> qgate(static_cast<std::size_t>(qg_dim));
+    std::vector<float> kcur(static_cast<std::size_t>(kv_dim));
+    std::vector<float> vcur(static_cast<std::size_t>(kv_dim));
+    std::vector<float> idx_kraw;
+    std::vector<float> idx_q;
     if (idx_h > 0 && idx_dim > 0) {
-        std::vector<float> k_raw(static_cast<std::size_t>(idx_dim), 0.0f);
-        linear_named(backend_, lpfx + "indexer.k_proj.weight", cur, lw.idx_k_proj.data(), k_raw.data(),
-                     static_cast<std::size_t>(embd), static_cast<std::size_t>(idx_dim));
+        idx_kraw.assign(static_cast<std::size_t>(idx_dim), 0.0f);
+        idx_q.assign(static_cast<std::size_t>(idx_h) * static_cast<std::size_t>(idx_dim), 0.0f);
+    }
+    const bool have_idx_k = (idx_h > 0 && idx_dim > 0 && backend_ &&
+                             backend_->has_weight(lpfx + "indexer.k_proj.weight"));
+    const bool have_idx_q = (idx_h > 0 && idx_dim > 0 && backend_ &&
+                             backend_->has_weight(lpfx + "indexer.q_proj.weight"));
+    if (batched_proj) {
+        std::vector<Qwen4LinearJob> jobs;
+        jobs.reserve(5);
+        if (have_idx_k) {
+            Qwen4LinearJob j;
+            j.name = lpfx + "indexer.k_proj.weight";
+            j.x = cur;
+            j.in_dim = static_cast<std::size_t>(embd);
+            j.out_dim = static_cast<std::size_t>(idx_dim);
+            j.y = idx_kraw.data();
+            jobs.push_back(std::move(j));
+        }
+        if (have_idx_q) {
+            Qwen4LinearJob j;
+            j.name = lpfx + "indexer.q_proj.weight";
+            j.x = cur;
+            j.in_dim = static_cast<std::size_t>(embd);
+            j.out_dim = static_cast<std::size_t>(idx_h) * static_cast<std::size_t>(idx_dim);
+            j.y = idx_q.data();
+            jobs.push_back(std::move(j));
+        }
+        {
+            Qwen4LinearJob j;
+            j.name = lpfx + "attn_q.weight";
+            j.x = cur;
+            j.in_dim = static_cast<std::size_t>(embd);
+            j.out_dim = static_cast<std::size_t>(qg_dim);
+            j.y = qgate.data();
+            jobs.push_back(std::move(j));
+        }
+        {
+            Qwen4LinearJob j;
+            j.name = lpfx + "attn_k.weight";
+            j.x = cur;
+            j.in_dim = static_cast<std::size_t>(embd);
+            j.out_dim = static_cast<std::size_t>(kv_dim);
+            j.y = kcur.data();
+            jobs.push_back(std::move(j));
+        }
+        {
+            Qwen4LinearJob j;
+            j.name = lpfx + "attn_v.weight";
+            j.x = cur;
+            j.in_dim = static_cast<std::size_t>(embd);
+            j.out_dim = static_cast<std::size_t>(kv_dim);
+            j.y = vcur.data();
+            jobs.push_back(std::move(j));
+        }
+        if (!const_cast<Qwen4LinearBackend*>(backend_)->run_batch(jobs)) {
+            std::cerr << "Qwen4CpuEngine: batched QSA projection failed\n";
+        }
+    }
+
+    if (idx_h > 0 && idx_dim > 0) {
+        if (!batched_proj) {
+            linear_named(backend_, lpfx + "indexer.k_proj.weight", cur, lw.idx_k_proj.data(),
+                         idx_kraw.data(), static_cast<std::size_t>(embd), static_cast<std::size_t>(idx_dim));
+        }
         auto& idx_raw_cache = st.idx_raw[static_cast<std::size_t>(il)];
-        idx_raw_cache.insert(idx_raw_cache.end(), k_raw.begin(), k_raw.end());
+        idx_raw_cache.insert(idx_raw_cache.end(), idx_kraw.begin(), idx_kraw.end());
 
         auto& idx_pool = st.idx_pooled[static_cast<std::size_t>(il)];
         if (kpool > 0) {
@@ -686,20 +1095,22 @@ void Qwen4CpuEngine::full_attn_layer(const LayerWeights& lw, SeqState& st, int i
                 for (int d = 0; d < idx_dim; ++d) pooled[static_cast<std::size_t>(d)] *= inv_k;
                 rms_norm(pooled.data(), lw.idx_k_norm.data(), pooled.data(),
                          static_cast<std::size_t>(idx_dim), cfg_.rms_eps);
-                apply_imrope_head(pooled.data(), idx_dim, rope_dim, cfg_.rope_theta,
-                                  static_cast<double>(b * static_cast<std::size_t>(kpool)));
+                MropeTable rope_b;
+                rope_b.build(rope_dim, cfg_.rope_theta, static_cast<double>(b * static_cast<std::size_t>(kpool)));
+                rope_b.apply(pooled.data());
                 idx_pool.insert(idx_pool.end(), pooled.begin(), pooled.end());
             }
         }
 
-        std::vector<float> idx_q(static_cast<std::size_t>(idx_h) * static_cast<std::size_t>(idx_dim), 0.0f);
-        linear_named(backend_, lpfx + "indexer.q_proj.weight", cur, lw.idx_q_proj.data(), idx_q.data(),
-                     static_cast<std::size_t>(embd),
-                     static_cast<std::size_t>(idx_h) * static_cast<std::size_t>(idx_dim));
+        if (!batched_proj) {
+            linear_named(backend_, lpfx + "indexer.q_proj.weight", cur, lw.idx_q_proj.data(), idx_q.data(),
+                         static_cast<std::size_t>(embd),
+                         static_cast<std::size_t>(idx_h) * static_cast<std::size_t>(idx_dim));
+        }
         for (int h = 0; h < idx_h; ++h) {
             float* qh = idx_q.data() + static_cast<std::size_t>(h) * idx_dim;
             rms_norm(qh, lw.idx_q_norm.data(), qh, static_cast<std::size_t>(idx_dim), cfg_.rms_eps);
-            apply_imrope_head(qh, idx_dim, rope_dim, cfg_.rope_theta, static_cast<double>(pos));
+            rope_pos.apply(qh);
         }
 
         const std::size_t n_pool = idx_pool.size() / static_cast<std::size_t>(idx_dim);
@@ -707,14 +1118,13 @@ void Qwen4CpuEngine::full_attn_layer(const LayerWeights& lw, SeqState& st, int i
         std::vector<std::pair<float, std::size_t>> scores(n_pool);
         for (std::size_t b = 0; b < n_pool; ++b) {
             const float* kb = &idx_pool[b * static_cast<std::size_t>(idx_dim)];
-            double score = 0.0;
+            float score = 0.0f;
             for (int h = 0; h < idx_h; ++h) {
                 const float* qh = idx_q.data() + static_cast<std::size_t>(h) * static_cast<std::size_t>(idx_dim);
-                double dot = 0.0;
-                for (int d = 0; d < idx_dim; ++d) dot += static_cast<double>(qh[d]) * kb[d];
-                if (dot > 0.0) score += dot;
+                const float dot = dot_f32_avx2(qh, kb, idx_dim);
+                if (dot > 0.0f) score += dot;
             }
-            scores[b] = {static_cast<float>(score) * inv_sqrt_d, b};
+            scores[b] = {score * inv_sqrt_d, b};
         }
         const std::size_t n_top_blocks = std::min<std::size_t>(
             n_pool, std::max<std::size_t>(0, static_cast<std::size_t>(top_k) / static_cast<std::size_t>(std::max(kpool, 1))));
@@ -741,15 +1151,14 @@ void Qwen4CpuEngine::full_attn_layer(const LayerWeights& lw, SeqState& st, int i
         }
     }
 
-    std::vector<float> qgate(static_cast<std::size_t>(qg_dim));
-    linear_named(backend_, lpfx + "attn_q.weight", cur, lw.wq.data(), qgate.data(),
-                 static_cast<std::size_t>(embd), static_cast<std::size_t>(qg_dim));
-    std::vector<float> kcur(static_cast<std::size_t>(kv_dim));
-    std::vector<float> vcur(static_cast<std::size_t>(kv_dim));
-    linear_named(backend_, lpfx + "attn_k.weight", cur, lw.wk.data(), kcur.data(),
-                 static_cast<std::size_t>(embd), static_cast<std::size_t>(kv_dim));
-    linear_named(backend_, lpfx + "attn_v.weight", cur, lw.wv.data(), vcur.data(),
-                 static_cast<std::size_t>(embd), static_cast<std::size_t>(kv_dim));
+    if (!batched_proj) {
+        linear_named(backend_, lpfx + "attn_q.weight", cur, lw.wq.data(), qgate.data(),
+                     static_cast<std::size_t>(embd), static_cast<std::size_t>(qg_dim));
+        linear_named(backend_, lpfx + "attn_k.weight", cur, lw.wk.data(), kcur.data(),
+                     static_cast<std::size_t>(embd), static_cast<std::size_t>(kv_dim));
+        linear_named(backend_, lpfx + "attn_v.weight", cur, lw.wv.data(), vcur.data(),
+                     static_cast<std::size_t>(embd), static_cast<std::size_t>(kv_dim));
+    }
 
     std::vector<float> qnorm_q(static_cast<std::size_t>(n_heads * hd));
     std::vector<float> gate_q(static_cast<std::size_t>(n_heads * hd));
@@ -760,23 +1169,33 @@ void Qwen4CpuEngine::full_attn_layer(const LayerWeights& lw, SeqState& st, int i
         std::memcpy(gate_q.data() + static_cast<std::size_t>(h) * hd, graw,
                     static_cast<std::size_t>(hd) * sizeof(float));
         rms_norm(qraw, lw.attn_q_norm.data(), qd, static_cast<std::size_t>(hd), cfg_.rms_eps);
-        apply_imrope_head(qd, hd, rope_dim, cfg_.rope_theta, static_cast<double>(pos));
+        rope_pos.apply(qd);
     }
     std::vector<float> knorm(static_cast<std::size_t>(kv_dim));
     for (int h = 0; h < n_kv; ++h) {
         float* kd = knorm.data() + static_cast<std::size_t>(h) * hd;
         rms_norm(kcur.data() + static_cast<std::size_t>(h) * hd, lw.attn_k_norm.data(), kd,
                  static_cast<std::size_t>(hd), cfg_.rms_eps);
-        apply_imrope_head(kd, hd, rope_dim, cfg_.rope_theta, static_cast<double>(pos));
+        rope_pos.apply(kd);
     }
 
+    const float kq_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::vector<float> attn_out(static_cast<std::size_t>(n_heads * hd), 0.0f);
+    std::vector<float> gated(static_cast<std::size_t>(n_heads * hd));
+    bool gpu_qsa = false;
+    if (backend_) {
+        auto* mbe = const_cast<Qwen4LinearBackend*>(backend_);
+        gpu_qsa = mbe->qsa_attention_step(
+            il, pos, qnorm_q.data(), knorm.data(), vcur.data(), gate_q.data(),
+            keep_mask.empty() ? nullptr : keep_mask.data(), static_cast<std::size_t>(total_tok),
+            n_heads, n_kv, hd, gated.data());
+    }
+    if (!gpu_qsa) {
     auto& kc = st.k_cache[static_cast<std::size_t>(il)];
     auto& vc = st.v_cache[static_cast<std::size_t>(il)];
     kc.insert(kc.end(), knorm.begin(), knorm.end());
     vc.insert(vc.end(), vcur.begin(), vcur.end());
 
-    const float kq_scale = 1.0f / std::sqrt(static_cast<float>(hd));
-    std::vector<float> attn_out(static_cast<std::size_t>(n_heads * hd), 0.0f);
     std::vector<float> scores_all;
     for (int h = 0; h < n_heads; ++h) {
         const int kv_h = h / gqa;
@@ -786,9 +1205,7 @@ void Qwen4CpuEngine::full_attn_layer(const LayerWeights& lw, SeqState& st, int i
         for (int64_t t = 0; t < total_tok; ++t) {
             if (!keep_mask.empty() && !keep_mask[static_cast<std::size_t>(t)]) continue;
             const float* kt = &kc[static_cast<std::size_t>(t) * kv_dim + kv_h * hd];
-            double dot = 0.0;
-            for (int d = 0; d < hd; ++d) dot += static_cast<double>(qh[d]) * kt[d];
-            const float s = static_cast<float>(dot) * kq_scale;
+            const float s = dot_f32_avx2(qh, kt, hd) * kq_scale;
             scores_all[static_cast<std::size_t>(t)] = s;
             if (s > max_s) max_s = s;
         }
@@ -806,13 +1223,23 @@ void Qwen4CpuEngine::full_attn_layer(const LayerWeights& lw, SeqState& st, int i
             if (e == -std::numeric_limits<float>::infinity() || e == 0.0f) continue;
             const float p = e * inv_sum;
             const float* vt = &vc[static_cast<std::size_t>(t) * kv_dim + kv_h * hd];
+#if defined(__AVX2__)
+            const __m256 vp = _mm256_set1_ps(p);
+            int d = 0;
+            for (; d + 8 <= hd; d += 8) {
+                _mm256_storeu_ps(oh + d,
+                    _mm256_fmadd_ps(vp, _mm256_loadu_ps(vt + d), _mm256_loadu_ps(oh + d)));
+            }
+            for (; d < hd; ++d) oh[d] += p * vt[d];
+#else
             for (int d = 0; d < hd; ++d) oh[d] += p * vt[d];
+#endif
         }
     }
 
-    std::vector<float> gated(static_cast<std::size_t>(n_heads * hd));
     for (std::size_t i = 0; i < gated.size(); ++i) {
         gated[i] = attn_out[i] * sigmoidf_fast(gate_q[i]);
+    }
     }
 
     out.assign(static_cast<std::size_t>(embd), 0.0f);
@@ -829,28 +1256,63 @@ void Qwen4CpuEngine::moe_ffn_layer(const LayerWeights& lw, int il, const float* 
     const int n_ff_sh = static_cast<int>(cfg_.ffn_shexp_dim);
 
     const std::string lpfx = "blk." + std::to_string(il) + ".";
-    std::vector<float> router(static_cast<std::size_t>(n_exp));
-    linear_named(backend_, lpfx + "ffn_gate_inp.weight", cur, lw.ffn_gate_inp.data(), router.data(),
+    std::vector<float> raw_router(static_cast<std::size_t>(n_exp));
+    linear_named(backend_, lpfx + "ffn_gate_inp.weight", cur, lw.ffn_gate_inp.data(), raw_router.data(),
                  static_cast<std::size_t>(embd), static_cast<std::size_t>(n_exp));
     float max_r = -std::numeric_limits<float>::infinity();
-    for (float r : router) max_r = std::max(max_r, r);
+    for (float r : raw_router) max_r = std::max(max_r, r);
+    std::vector<float> router(static_cast<std::size_t>(n_exp));
+    std::vector<float> raw_p(static_cast<std::size_t>(n_exp)); // unnormalized softmax exp(x-max)
     double sum_e = 0.0;
-    for (float& r : router) {
-        r = std::exp(r - max_r);
-        sum_e += r;
+    for (int e = 0; e < n_exp; ++e) {
+        const float pv = std::exp(raw_router[static_cast<std::size_t>(e)] - max_r);
+        raw_p[static_cast<std::size_t>(e)] = pv;
+        router[static_cast<std::size_t>(e)] = pv;
+        sum_e += pv;
     }
     const float inv_sum = sum_e > 0.0 ? static_cast<float>(1.0 / sum_e) : 0.0f;
     for (float& r : router) r *= inv_sum;
 
+    // LocalMaxxer-style resident-expert routing bias (model.rs route_biased):
+    //   keep top `prot` experts unbiased; re-rank the remaining experts with a bonus
+    //   +lam*(max_p - min_p) on unnormalized softmax p for experts resident in VRAM.
+    // Defaults: lam=0.2, prot=5.
+    float lam = 0.2f;
+    int prot = 5;
+    if (const char* e = std::getenv("BATTLEMAGE_MOE_CBIAS")) lam = std::max(0.0f, std::strtof(e, nullptr));
+    if (const char* e = std::getenv("BATTLEMAGE_MOE_CPROT")) prot = std::max(0, std::atoi(e));
+    const bool use_bias = (lam > 0.0f && backend_ && backend_->has_experts() && n_used > 1);
+
     std::vector<int> order(static_cast<std::size_t>(n_exp));
     std::iota(order.begin(), order.end(), 0);
-    std::partial_sort(order.begin(), order.begin() + n_used, order.end(),
-                      [&](int a, int b) {
-                          const float ra = router[static_cast<std::size_t>(a)];
-                          const float rb = router[static_cast<std::size_t>(b)];
-                          if (ra != rb) return ra > rb;
-                          return a < b;
-                      });
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const float ra = raw_p[static_cast<std::size_t>(a)];
+        const float rb = raw_p[static_cast<std::size_t>(b)];
+        if (ra != rb) return ra > rb;
+        return a < b;
+    });
+    if (use_bias) {
+        float lo = raw_p[0], hi = raw_p[0];
+        for (float v : raw_p) { lo = std::min(lo, v); hi = std::max(hi, v); }
+        const float bias = lam * (hi - lo);
+        const int keep = std::min(prot, n_used);
+        if (bias > 0.0f && keep < n_used) {
+            std::vector<std::uint8_t> resident(static_cast<std::size_t>(n_exp), 0);
+            for (int e = 0; e < n_exp; ++e) {
+                resident[static_cast<std::size_t>(e)] = backend_->is_expert_resident(il, e) ? 1 : 0;
+            }
+            auto score = [&](int e) {
+                const float s = raw_p[static_cast<std::size_t>(e)];
+                return resident[static_cast<std::size_t>(e)] ? (s + bias) : s;
+            };
+            std::sort(order.begin() + keep, order.end(), [&](int a, int b) {
+                const float sa = score(a);
+                const float sb = score(b);
+                if (sa != sb) return sa > sb;
+                return a < b;
+            });
+        }
+    }
 
     std::vector<int> sel(static_cast<std::size_t>(n_used));
     std::vector<float> wts(static_cast<std::size_t>(n_used));
@@ -942,10 +1404,26 @@ void Qwen4CpuEngine::moe_ffn_layer(const LayerWeights& lw, int il, const float* 
         std::vector<float> up(static_cast<std::size_t>(n_ff_sh));
         std::vector<float> act(static_cast<std::size_t>(n_ff_sh));
         std::vector<float> down(static_cast<std::size_t>(embd), 0.0f);
-        linear_named(backend_, lpfx + "ffn_gate_shexp.weight", cur, lw.ffn_gate_shexp.data(), gate.data(),
-                     static_cast<std::size_t>(embd), static_cast<std::size_t>(n_ff_sh));
-        linear_named(backend_, lpfx + "ffn_up_shexp.weight", cur, lw.ffn_up_shexp.data(), up.data(),
-                     static_cast<std::size_t>(embd), static_cast<std::size_t>(n_ff_sh));
+        if (backend_ && backend_->has_weight(lpfx + "ffn_gate_shexp.weight") &&
+            backend_->has_weight(lpfx + "ffn_up_shexp.weight")) {
+            std::vector<Qwen4LinearJob> jobs(2);
+            jobs[0].name = lpfx + "ffn_gate_shexp.weight";
+            jobs[0].x = cur;
+            jobs[0].in_dim = static_cast<std::size_t>(embd);
+            jobs[0].out_dim = static_cast<std::size_t>(n_ff_sh);
+            jobs[0].y = gate.data();
+            jobs[1].name = lpfx + "ffn_up_shexp.weight";
+            jobs[1].x = cur;
+            jobs[1].in_dim = static_cast<std::size_t>(embd);
+            jobs[1].out_dim = static_cast<std::size_t>(n_ff_sh);
+            jobs[1].y = up.data();
+            const_cast<Qwen4LinearBackend*>(backend_)->run_batch(jobs);
+        } else {
+            linear_named(backend_, lpfx + "ffn_gate_shexp.weight", cur, lw.ffn_gate_shexp.data(), gate.data(),
+                         static_cast<std::size_t>(embd), static_cast<std::size_t>(n_ff_sh));
+            linear_named(backend_, lpfx + "ffn_up_shexp.weight", cur, lw.ffn_up_shexp.data(), up.data(),
+                         static_cast<std::size_t>(embd), static_cast<std::size_t>(n_ff_sh));
+        }
         for (int i = 0; i < n_ff_sh; ++i) {
             act[static_cast<std::size_t>(i)] = silu_f(gate[static_cast<std::size_t>(i)]) * up[static_cast<std::size_t>(i)];
         }
@@ -989,6 +1467,7 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
 
     std::vector<float> mixed, inject, block_out;
     double t_hc = 0.0, t_attn = 0.0, t_ffn = 0.0, t_ple = 0.0;
+    double t_gdn = 0.0, t_qsa = 0.0;
     const auto now_ms = []() {
         return std::chrono::duration<double, std::milli>(
             std::chrono::high_resolution_clock::now().time_since_epoch()).count();
@@ -1019,8 +1498,10 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
             const double t0 = now_ms();
             if (lw.is_recurrent) {
                 linear_attn_layer(lw, st, il, mixed.data(), block_out);
+                t_gdn += now_ms() - t0;
             } else {
                 full_attn_layer(lw, st, il, mixed.data(), pos, block_out);
+                t_qsa += now_ms() - t0;
             }
             t_attn += now_ms() - t0;
         }
@@ -1048,14 +1529,16 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
     }
     const double t_lm_start = now_ms();
 
-    std::vector<float> hc_head_norm, hc_head_up, hc_head_down;
-    if (!load_f32(model_, "output_hc_norm.weight", hc_head_norm) ||
-        !load_f32(model_, "output_hc_up.weight", hc_head_up) ||
-        !load_f32(model_, "output_hc_down.weight", hc_head_down)) {
-        std::cerr << "Qwen4CpuEngine: missing output HC mixer weights\n";
-        return false;
+    if (!head_hc_loaded_) {
+        if (!load_f32(model_, "output_hc_norm.weight", head_hc_norm_) ||
+            !load_f32(model_, "output_hc_up.weight", head_hc_up_) ||
+            !load_f32(model_, "output_hc_down.weight", head_hc_down_)) {
+            std::cerr << "Qwen4CpuEngine: missing output HC mixer weights\n";
+            return false;
+        }
+        head_hc_loaded_ = true;
     }
-    hc_mix(res_hc, hc_head_norm, hc_head_down, hc_head_up, "output_hc_",
+    hc_mix(res_hc, head_hc_norm_, head_hc_down_, head_hc_up_, "output_hc_",
            mixed, inject, false, hc, embd, cfg_.rms_eps);
 
     const int vocab = static_cast<int>(cfg_.vocab_size);
@@ -1098,11 +1581,28 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
         const double t_lm = now_ms() - t_lm_start;
         const auto t_end = std::chrono::high_resolution_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        double gpu_batch_ms = 0.0, moe_ms = 0.0;
+        std::size_t gpu_calls = 0, moe_s = 0;
+        if (backend_) {
+            gpu_batch_ms = backend_->take_batch_ms();
+            gpu_calls = backend_->take_batch_calls();
+            moe_ms = backend_->take_moe_ms();
+            moe_s = backend_->take_moe_syncs();
+        }
         std::cout << "  [qwen4 token] pos=" << pos << " tok=" << token
                   << " time=" << ms << " ms"
-                  << " (hc=" << t_hc << " attn=" << t_attn << " ffn=" << t_ffn
-                  << " ple=" << t_ple << " lm=" << t_lm << ")"
+                  << " (hc=" << t_hc << " attn=" << t_attn
+                  << "[gdn=" << t_gdn << ",qsa=" << t_qsa << "] ffn=" << t_ffn
+                  << " ple=" << t_ple << " lm=" << t_lm
+                  << " | gpu_batch=" << gpu_batch_ms << "/" << gpu_calls
+                  << " moe_gpu=" << moe_ms << "/" << moe_s << ")"
                   << " backend=" << (backend_ ? "gpu" : "cpu") << "\n";
+        std::cout << "    [sub] gdn_proj=" << g_gdn_proj_ms << " gdn_state=" << g_gdn_state_ms
+                  << " gdn_out=" << g_gdn_out_ms
+                  << " ple_emb=" << g_ple_emb_ms << " ple_proj=" << g_ple_proj_ms
+                  << " ple_rest=" << g_ple_rest_ms << "\n";
+        g_gdn_proj_ms = g_gdn_conv_ms = g_gdn_state_ms = g_gdn_out_ms = 0.0;
+        g_qsa_proj_ms = g_qsa_attn_ms = g_ple_emb_ms = g_ple_proj_ms = g_ple_rest_ms = 0.0;
     }
     return true;
 }

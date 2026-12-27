@@ -927,6 +927,49 @@ void kernel_paged_attention_q8_f16_out(const float* q,
     }
 }
 
+void kernel_moe_native_f16(const std::uint16_t* x_f16,
+                           const std::uint8_t* slot_base,
+                           const std::uint32_t* exp_desc,
+                           float* y_f32,
+                           std::size_t n_exp, std::size_t embd, std::size_t ffn,
+                           std::uint32_t gate_type, std::uint32_t down_type) {
+    (void)x_f16; (void)slot_base; (void)exp_desc; (void)y_f32;
+    (void)n_exp; (void)embd; (void)ffn; (void)gate_type; (void)down_type;
+}
+
+void kernel_gdn_state_update_f32(float* state, const float* q, const float* k, const float* v,
+                                 const float* gate, const float* beta, float* out_rows,
+                                 std::size_t n_v, std::size_t n_k, std::size_t S,
+                                 bool reset_state) {
+    (void)state; (void)q; (void)k; (void)v; (void)gate; (void)beta; (void)out_rows;
+    (void)n_v; (void)n_k; (void)S; (void)reset_state;
+}
+
+void kernel_gdn_norm_gate_f16(const float* oh, const float* z, const float* norm,
+                              std::uint16_t* out_f16, std::size_t n_v, std::size_t S,
+                              float eps) {
+    (void)oh; (void)z; (void)norm; (void)out_f16; (void)n_v; (void)S; (void)eps;
+}
+
+void kernel_hc_down_post_f32(const float* down_out, std::uint16_t* lo_f16, float* inject,
+                             int hc, int hc_lr, bool has_inject) {
+    (void)down_out; (void)lo_f16; (void)inject; (void)hc; (void)hc_lr; (void)has_inject;
+}
+
+void kernel_hc_mix_final_f32(const float* xn, const float* gate, float* mixed, int hc, int embd) {
+    (void)xn; (void)gate; (void)mixed; (void)hc; (void)embd;
+}
+
+void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max_tok,
+                                   const float* q_norm, const float* k_new, const float* v_new,
+                                   const float* gate_q, const std::uint8_t* keep_mask,
+                                   float* out_gated, std::size_t pos,
+                                   std::size_t n_heads, std::size_t n_kv, std::size_t hd) {
+    (void)kcache; (void)vcache; (void)max_tok; (void)q_norm; (void)k_new; (void)v_new;
+    (void)gate_q; (void)keep_mask; (void)out_gated; (void)pos;
+    (void)n_heads; (void)n_kv; (void)hd;
+}
+
 } // namespace battlemage
 
 #endif // BATTLEMAGE_USE_SYCL

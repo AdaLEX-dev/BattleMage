@@ -16,15 +16,23 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <list>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 namespace battlemage {
 
@@ -37,10 +45,6 @@ struct ResidentW {
     Buffer scales;   // [rows * (cols/32)] uint16 fp16
     std::size_t bytes() const { return packed.size() + scales.size(); }
 };
-
-std::string expert_key(int il, int expert, int kind) {
-    return "blk." + std::to_string(il) + ".exps." + std::to_string(kind) + "." + std::to_string(expert);
-}
 
 std::string expert_tensor_name(int il, int kind) {
     const char* suffix = (kind == 0) ? "ffn_gate_exps.weight"
@@ -90,11 +94,7 @@ bool build_resident_from_tensor(const Model* model, const std::string& name,
     return true;
 }
 
-} // namespace
-
-namespace {
-
-// Lightweight persistent thread pool for expert micro-batching (avoids per-layer thread spawn).
+// Lightweight persistent thread pool for expert micro-batching.
 class ExpertPool {
 public:
     explicit ExpertPool(unsigned n_threads) : n_(std::max(1u, n_threads)) {
@@ -107,12 +107,10 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             stop_ = true;
             ++gen_;
-            next_ = 0;
         }
         cv_.notify_all();
         for (auto& t : workers_) if (t.joinable()) t.join();
     }
-    // Run fn(task_idx) for task_idx in [0, n). Blocks until all complete.
     void parallel_for(std::size_t n, const std::function<void(std::size_t)>& fn) {
         if (n == 0) return;
         if (n_ <= 1 || n == 1) {
@@ -127,7 +125,6 @@ public:
         ++gen_;
         lk.unlock();
         cv_.notify_all();
-        // Main thread participates
         run_tasks();
         lk.lock();
         const std::size_t n_workers = static_cast<std::size_t>(n_ - 1);
@@ -168,377 +165,592 @@ private:
     bool stop_ = false;
 };
 
+bool is_kquant(GGMLType t) {
+    return t == GGMLType::Q4_K || t == GGMLType::Q5_K ||
+           t == GGMLType::Q6_K || t == GGMLType::IQ4_XS;
+}
+
+// Adaptive host RAM slice cache budget based on currently available system RAM.
+std::size_t default_ram_budget() {
+    std::size_t avail_mb = 4096;
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st) && st.ullAvailPhys > (3ull << 30)) {
+        avail_mb = static_cast<std::size_t>((st.ullAvailPhys - (3ull << 30)) >> 20);
+    }
+#else
+    avail_mb = 6144;
+#endif
+    // Cap at 10 GiB, floor at 1 GiB.
+    avail_mb = std::min<std::size_t>(avail_mb, 10240);
+    avail_mb = std::max<std::size_t>(avail_mb, 1024);
+    return avail_mb << 20;
+}
+
+// Read/write LocalMaxxer-compatible expert-usage.bin [u32 n_layer][u32 n_expert][f32 counts...].
+bool read_usage_file(const std::string& path, int nl, int ne, std::vector<float>& out) {
+    if (path.empty()) return false;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::uint32_t hdr[2] = {0, 0};
+    if (!f.read(reinterpret_cast<char*>(hdr), 8)) return false;
+    if (hdr[0] != static_cast<std::uint32_t>(nl) || hdr[1] != static_cast<std::uint32_t>(ne)) return false;
+    const std::size_t n = static_cast<std::size_t>(nl) * static_cast<std::size_t>(ne);
+    std::vector<float> v(n);
+    if (!f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n * sizeof(float)))) return false;
+    for (float x : v) {
+        if (!std::isfinite(x) || x < 0.0f) return false;
+    }
+    out = std::move(v);
+    return true;
+}
+
+void write_usage_file(const std::string& path, int nl, int ne, const std::vector<float>& v) {
+    if (path.empty() || v.size() != static_cast<std::size_t>(nl) * static_cast<std::size_t>(ne)) return;
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return;
+        const std::uint32_t hdr[2] = {static_cast<std::uint32_t>(nl), static_cast<std::uint32_t>(ne)};
+        f.write(reinterpret_cast<const char*>(hdr), 8);
+        f.write(reinterpret_cast<const char*>(v.data()),
+                static_cast<std::streamsize>(v.size() * sizeof(float)));
+        if (!f) return;
+    }
+    std::remove(path.c_str());
+    std::rename(tmp.c_str(), path.c_str());
+}
+
 } // namespace
 
 struct Qwen4GpuBackend::Impl {
-    struct ExpertEntry {
-        ResidentW w;
-        std::list<std::string>::iterator lru_it;
-    };
-
     const Model* model = nullptr;
     bool verbose = true;
+
+    // Non-expert resident weights (BMG-Q4)
     std::unordered_map<std::string, ResidentW> resident;
-    std::unordered_map<std::string, ExpertEntry> experts;
-    std::list<std::string> expert_lru;
-    std::size_t expert_bytes = 0;
-    std::size_t expert_budget = 8ull * 1024ull * 1024ull * 1024ull;
     std::size_t resident_total = 0;
-    std::size_t hits = 0, misses = 0;
-    std::size_t cpu_path_calls = 0;
-    std::unique_ptr<ExpertPool> pool;
-    std::unordered_map<std::uint64_t, int> expert_seen; // (il, expert) -> times seen
 
-    static std::uint64_t exp_seen_key(int il, int ex) {
-        return (static_cast<std::uint64_t>(il) << 16) | static_cast<std::uint64_t>(ex);
-    }
-
-    // Staging buffers (device + host)
-    Buffer x_dev;       // fp16 activations pool
-    Buffer y_dev;       // fp32 outputs pool
-    std::vector<std::uint16_t> x_host;
-    std::vector<float> y_host;
-    std::size_t x_cap_halfs = 0, y_cap_floats = 0;
-
-    void ensure_scratch(std::size_t need_x_halfs, std::size_t need_y_floats) {
-        if (need_x_halfs > x_cap_halfs) {
-            x_cap_halfs = std::max(need_x_halfs, static_cast<std::size_t>(65536));
-            x_host.resize(x_cap_halfs);
-            x_dev = Buffer(x_cap_halfs * sizeof(std::uint16_t));
-        }
-        if (need_y_floats > y_cap_floats) {
-            y_cap_floats = std::max(need_y_floats, static_cast<std::size_t>(262144));
-            y_host.resize(y_cap_floats);
-            y_dev = Buffer(y_cap_floats * sizeof(float));
-        }
-    }
-
-    bool get_or_load_expert(const Model* model, int il, int expert, int kind,
-                            const ResidentW*& out_w) {
-        const std::string key = expert_key(il, expert, kind);
-        auto it = experts.find(key);
-        if (it != experts.end()) {
-            expert_lru.erase(it->second.lru_it);
-            expert_lru.push_back(key);
-            it->second.lru_it = std::prev(expert_lru.end());
-            ++hits;
-            out_w = &it->second.w;
-            return true;
-        }
-        ++misses;
-        const std::string tname = expert_tensor_name(il, kind);
-        const TensorInfo* ti = model->get_tensor_info(tname);
-        if (!ti || ti->dims.size() < 3) return false;
-        const std::size_t n_exp = static_cast<std::size_t>(ti->dims[0]);
-        if (expert < 0 || static_cast<std::size_t>(expert) >= n_exp) return false;
-        const std::size_t rows = static_cast<std::size_t>(ti->dims[1]);
-        const std::size_t cols = static_cast<std::size_t>(ti->dims[2]);
-        if ((cols % BMG_QUANT_GROUP) != 0) return false;
-        const std::size_t groups_per_row = cols / BMG_QUANT_GROUP;
-        const std::size_t est_bytes =
-            rows * groups_per_row * (4 * sizeof(std::uint32_t) + sizeof(std::uint16_t));
-        if (est_bytes > expert_budget) return false;
-
-        // Evict LRU entries to make room
-        while (expert_bytes + est_bytes > expert_budget && !expert_lru.empty()) {
-            const std::string old = expert_lru.front();
-            expert_lru.pop_front();
-            auto oit = experts.find(old);
-            if (oit != experts.end()) {
-                expert_bytes -= oit->second.w.bytes();
-                experts.erase(oit);
-            }
-        }
-
-        const char* timing_env = std::getenv("BATTLEMAGE_QWEN4_TRACE");
-        const bool trace = (timing_env && timing_env[0] == '1');
-        const auto t0 = std::chrono::high_resolution_clock::now();
-
-        // Parallel raw-slice load -> single-pass GGUF->BMG-Q4 transcode (no intermediate F32).
-        const std::uint64_t slice_off = static_cast<std::uint64_t>(expert) * rows;
-        const std::size_t bs = GGUFReader::ggml_type_block_size(ti->type);
-        const std::size_t bb = GGUFReader::ggml_type_block_bytes(ti->type);
-        if ((cols % bs) != 0 || (cols % BMG_QUANT_GROUP) != 0) return false;
-        const std::uint64_t row_raw_bytes = (cols / bs) * bb;
-        std::vector<std::uint8_t> raw;
-        if (!model->load_tensor_raw_range(tname, slice_off * row_raw_bytes,
-                                          static_cast<std::size_t>(rows * row_raw_bytes), raw)) {
-            return false;
-        }
-        const auto t1 = std::chrono::high_resolution_clock::now();
-
-        std::vector<std::uint32_t> packed_all(rows * groups_per_row * 4);
-        std::vector<std::uint16_t> scales_all(rows * groups_per_row);
-
-        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-        const std::size_t n_threads = std::min<std::size_t>(hw, std::max<std::size_t>(1, rows / 64));
-        auto worker = [&](std::size_t r_begin, std::size_t r_end) {
-            const std::size_t n = r_end - r_begin;
-            if (n == 0) return;
-            transcode_gguf_to_bmg_q4(ti->type, raw.data() + r_begin * row_raw_bytes, n, cols,
-                                     packed_all.data() + r_begin * groups_per_row * 4,
-                                     scales_all.data() + r_begin * groups_per_row);
-        };
-        if (n_threads <= 1) {
-            worker(0, rows);
-        } else {
-            std::vector<std::thread> pool;
-            pool.reserve(n_threads);
-            const std::size_t chunk = (rows + n_threads - 1) / n_threads;
-            for (std::size_t t = 0; t < n_threads; ++t) {
-                const std::size_t r0 = t * chunk;
-                const std::size_t r1 = std::min(r0 + chunk, rows);
-                if (r0 < r1) pool.emplace_back(worker, r0, r1);
-            }
-            for (auto& th : pool) th.join();
-        }
-        const auto t2 = std::chrono::high_resolution_clock::now();
-        ExpertEntry e;
-        e.w.rows = rows;
-        e.w.cols = cols;
-        e.w.packed = Buffer(packed_all.size() * sizeof(std::uint32_t));
-        e.w.packed.host_to_device(packed_all.data(), e.w.packed.size());
-        e.w.scales = Buffer(scales_all.size() * sizeof(std::uint16_t));
-        e.w.scales.host_to_device(scales_all.data(), e.w.scales.size());
-        if (trace) {
-            const auto t3 = std::chrono::high_resolution_clock::now();
-            const double rd_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            const double conv_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
-            const double up_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-            std::cout << "  [expert miss] L" << il << " e" << expert << " k" << kind
-                      << " read=" << rd_ms << "ms conv=" << conv_ms << "ms upload=" << up_ms << "ms"
-                      << " (" << n_threads << "t)\n";
-        }
-        expert_lru.push_back(key);
-        e.lru_it = std::prev(expert_lru.end());
-        expert_bytes += e.w.bytes();
-        auto [ins, ok] = experts.emplace(key, std::move(e));
-        (void)ok;
-        out_w = &ins->second.w;
-        return true;
-    }
-
-    // Resolve all missing experts of a request in parallel (one thread per missing slice).
-    void prefetch_experts(const Model* model, const std::vector<std::tuple<int, int, int>>& items) {
-        std::vector<std::tuple<int, int, int>> missing;
-        for (const auto& [il, ex, kind] : items) {
-            const std::string key = expert_key(il, ex, kind);
-            auto it = experts.find(key);
-            if (it != experts.end()) {
-                expert_lru.erase(it->second.lru_it);
-                expert_lru.push_back(key);
-                it->second.lru_it = std::prev(expert_lru.end());
-                ++hits;
-            } else {
-                missing.emplace_back(il, ex, kind);
-            }
-        }
-        if (missing.empty()) return;
-        // Load synchronously (thread pool inside get_or_load_expert); for multiple missing slices,
-        // we can convert in parallel by spawning threads if budget allows. Keep it simple and
-        // sequential per slice but parallel rows (each miss is ~1.5ms now).
-        for (const auto& [il, ex, kind] : missing) {
-            const ResidentW* dummy = nullptr;
-            get_or_load_expert(model, il, ex, kind, dummy);
-        }
-    }
-
-    bool has_all_slices(int il, int ex) const {
-        return experts.find(expert_key(il, ex, 0)) != experts.end() &&
-               experts.find(expert_key(il, ex, 1)) != experts.end() &&
-               experts.find(expert_key(il, ex, 2)) != experts.end();
-    }
-
-    // Compute one expert FFN on CPU directly from raw GGUF bytes via fused quantized GEMV.
-    struct RawExpertSlice {
-        GGMLType type = GGMLType::F32;
-        std::size_t rows = 0, cols = 0;
-        const std::uint8_t* ptr = nullptr; // zero-copy mmap pointer (or buf->data())
-        std::vector<std::uint8_t> buf;     // fallback buffer if not mapped
-        bool loaded = false;
+    // ---- Per-layer raw-quant VRAM expert slot pools ----
+    struct LayerSlots {
+        GGMLType g_type = GGMLType::F32;
+        GGMLType u_type = GGMLType::F32;
+        GGMLType d_type = GGMLType::F32;
+        std::size_t g_rows = 0, g_cols = 0, g_row_bytes = 0, g_bytes = 0, g_off = 0;
+        std::size_t u_rows = 0, u_cols = 0, u_row_bytes = 0, u_bytes = 0, u_off = 0;
+        std::size_t d_rows = 0, d_cols = 0, d_row_bytes = 0, d_bytes = 0, d_off = 0;
+        std::size_t slot_size = 0;
+        std::uint64_t base_off = 0;
+        int n_slots = 0;
+        std::vector<int> owner;       // [n_slots] expert index or -1
+        std::vector<int> expert_slot; // [n_experts] slot or -1
     };
+    std::vector<LayerSlots> layer_slots;
+    std::unique_ptr<Buffer> raw_arena;
+    std::size_t raw_arena_size = 0;
+    std::size_t raw_arena_used = 0;
+    std::size_t raw_resident_experts = 0;
+    std::size_t expert_budget = 8704ull * 1024ull * 1024ull;
+    int n_layers = 0;
+    int n_experts = 0;
 
-    bool load_raw_expert_slice(const Model* model, int il, int ex, int kind, RawExpertSlice& s) {
-        if (s.loaded) return true;
-        const std::string tname = expert_tensor_name(il, kind);
-        const TensorInfo* ti = model->get_tensor_info(tname);
-        if (!ti || ti->dims.size() < 3) return false;
-        const std::size_t rows = static_cast<std::size_t>(ti->dims[1]);
-        const std::size_t cols = static_cast<std::size_t>(ti->dims[2]);
-        const std::size_t bs = GGUFReader::ggml_type_block_size(ti->type);
-        const std::size_t bb = GGUFReader::ggml_type_block_bytes(ti->type);
-        if ((cols % bs) != 0) return false;
-        const std::uint64_t row_bytes = (cols / bs) * bb;
-        const std::uint64_t off = static_cast<std::uint64_t>(ex) * rows * row_bytes;
-        const std::size_t len = static_cast<std::size_t>(rows * row_bytes);
-        s.type = ti->type;
-        s.rows = rows;
-        s.cols = cols;
-        // Hot path: zero-copy memory-mapped pointer
-        if (const std::uint8_t* p = model->tensor_raw_ptr(tname, off, len)) {
-            s.ptr = p;
-            s.loaded = true;
-            return true;
+    // Usage statistics (persisted across sessions, LocalMaxxer compatible)
+    std::vector<float> usage; // [n_layers * n_experts]
+    std::string usage_path;
+
+    std::size_t hits = 0, misses = 0;
+    std::size_t cpu_batches = 0, gpu_batches = 0, promotes = 0, swaps = 0;
+    std::size_t gpu_experts_launched = 0;
+    double gpu_trace_ms = 0.0;
+    double t_gdn_h2d_ms = 0.0, t_gdn_kernel_ms = 0.0;
+    double batch_ms_acc = 0.0, moe_ms_acc = 0.0;
+    std::size_t batch_calls_acc = 0, moe_syncs_acc = 0;
+    double t_promote_ms = 0.0, t_cpu_load_ms = 0.0, t_cpu_comp_ms = 0.0, t_gpu_launch_ms = 0.0,
+           t_gpu_sync_ms = 0.0, t_misc_ms = 0.0;
+    std::size_t cpu_miss_experts = 0, promoted_this_tok = 0;
+    std::size_t layer_hits_last = 0, layer_misses_last = 0;
+    double layer_ms_last = 0.0;
+    std::size_t total_sync_calls = 0;
+
+    // ---- Host RAM raw-slice cache (for CPU misses) ----
+    struct RamEntry {
+        std::shared_ptr<std::uint8_t[]> data;
+        std::size_t size = 0;
+        std::list<std::uint64_t>::iterator lru_it;
+    };
+    std::unordered_map<std::uint64_t, RamEntry> ram_cache;
+    std::list<std::uint64_t> ram_lru;
+    std::size_t ram_bytes = 0;
+    std::size_t ram_budget = 6ull * 1024ull * 1024ull * 1024ull;
+    std::size_t ram_hits = 0, ram_misses = 0;
+
+    // GPU GDN recurrent states: one Buffer per layer (lazily allocated on first GDN layer use).
+    std::vector<std::unique_ptr<Buffer>> gdn_states;
+    Buffer gdn_in_dev;   // staging for qn+kn+v+z+gate+beta+norm
+    Buffer gdn_out_dev;  // staging for state-update output (n_v*S floats)
+    Buffer gdn_norm_f16; // fp16 normed activation for ssm_out
+    Buffer gdn_final_out;// fp32 ssm_out output (embd floats)
+    std::size_t gdn_in_cap = 0, gdn_out_cap = 0, gdn_norm_cap = 0, gdn_final_cap = 0;
+
+    // GPU QSA KV caches (fp32) per layer and staging buffers.
+    struct QsaLayer {
+        std::unique_ptr<Buffer> k, v;
+        std::size_t cap_tok = 0;
+    };
+    std::vector<QsaLayer> qsa_layers;
+    Buffer qsa_in_dev, qsa_mask_dev, qsa_out_dev;
+    std::size_t qsa_in_cap = 0, qsa_mask_cap = 0, qsa_out_cap = 0;
+    std::size_t qsa_max_tok = 0;
+
+    // HC fused-mix staging buffers (reused across layers).
+    Buffer hc_x_f16, hc_x_f32, hc_down_out, hc_lo_f16, hc_inject, hc_gate_out, hc_mixed;
+    std::size_t hc_cap_hc = 0, hc_cap_embd = 0, hc_cap_lr = 0, hc_cap_total = 0;
+    std::vector<std::uint16_t> hc_x16_host;
+    std::vector<float> hc_inject_host, hc_mixed_host;
+
+    std::unique_ptr<ExpertPool> pool;
+
+    // GPU staging
+    Buffer x_dev_f16;
+    Buffer y_dev_f32;
+    Buffer desc_dev;
+    std::vector<std::uint16_t> x_host_f16;
+    std::vector<float> y_host_f32;
+
+    static std::uint64_t ram_key(int il, int ex, int kind) {
+        return (static_cast<std::uint64_t>(il) << 24) |
+               (static_cast<std::uint64_t>(ex) << 2) |
+               static_cast<std::uint64_t>(kind);
+    }
+
+    void ensure_gpu_staging(std::size_t embd, std::size_t max_experts) {
+        if (x_dev_f16.size() < embd * sizeof(std::uint16_t)) {
+            x_dev_f16 = Buffer(embd * sizeof(std::uint16_t));
+            x_host_f16.resize(embd);
         }
-        if (!model->load_tensor_raw_range(tname, off, len, s.buf)) return false;
-        s.ptr = s.buf.data();
-        s.loaded = true;
+        if (y_dev_f32.size() < embd * sizeof(float)) {
+            y_dev_f32 = Buffer(embd * sizeof(float));
+            y_host_f32.resize(embd);
+        }
+        const std::size_t desc_bytes = max_experts * 8 * sizeof(std::uint32_t);
+        if (desc_dev.size() < desc_bytes) {
+            desc_dev = Buffer(desc_bytes);
+        }
+    }
+
+    // Loader for raw slice: tries RAM cache, then mmap copy into RAM cache.
+    // If cache_in_ram is false, returns the mmap pointer directly (for VRAM warm-fill).
+    const std::uint8_t* get_ram_slice(const std::string& tname, int il, int ex, int kind,
+                                      std::uint64_t off, std::size_t len,
+                                      std::shared_ptr<std::uint8_t[]>* hold,
+                                      bool cache_in_ram = true) {
+        if (hold) hold->reset();
+        if (!cache_in_ram) {
+            if (const std::uint8_t* p = model->tensor_raw_ptr(tname, off, len)) return p;
+            return nullptr;
+        }
+        const std::uint64_t key = ram_key(il, ex, kind);
+        auto it = ram_cache.find(key);
+        if (it != ram_cache.end()) {
+            ram_lru.erase(it->second.lru_it);
+            ram_lru.push_back(key);
+            it->second.lru_it = std::prev(ram_lru.end());
+            ++ram_hits;
+            if (hold) *hold = it->second.data;
+            return it->second.data.get();
+        }
+        ++ram_misses;
+        if (len <= ram_budget) {
+            while (ram_bytes + len > ram_budget && !ram_lru.empty()) {
+                const std::uint64_t old = ram_lru.front();
+                ram_lru.pop_front();
+                auto oit = ram_cache.find(old);
+                if (oit != ram_cache.end()) {
+                    ram_bytes -= oit->second.size;
+                    ram_cache.erase(oit);
+                }
+            }
+            auto buf = std::shared_ptr<std::uint8_t[]>(new std::uint8_t[len]);
+            if (const std::uint8_t* p = model->tensor_raw_ptr(tname, off, len)) {
+                std::memcpy(buf.get(), p, len);
+            } else {
+                std::vector<std::uint8_t> tmp;
+                if (!model->load_tensor_raw_range(tname, off, len, tmp)) return nullptr;
+                std::memcpy(buf.get(), tmp.data(), len);
+            }
+            const std::uint8_t* ptr = buf.get();
+            ram_lru.push_back(key);
+            RamEntry e;
+            e.data = buf;
+            e.size = len;
+            e.lru_it = std::prev(ram_lru.end());
+            ram_bytes += len;
+            ram_cache.emplace(key, std::move(e));
+            if (hold) *hold = std::move(buf);
+            return ptr;
+        }
+        return model->tensor_raw_ptr(tname, off, len);
+    }
+
+    // Copy one expert's 3 raw quant slices into slot `slot` of layer `il`.
+    // All 3 copies are enqueued on the in-order SYCL queue (no wait here); the next kernel
+    // launch on that queue is ordered after them. Source must remain mapped/valid (mmap or
+    // caller-managed hold).
+    bool copy_expert_to_slot(int il, int ex, int slot, bool cache_ram) {
+        LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
+        const std::uint64_t slot_base = L.base_off + static_cast<std::uint64_t>(slot) * L.slot_size;
+        auto& q = get_sycl_queue();
+        std::uint8_t* arena = static_cast<std::uint8_t*>(raw_arena->data());
+        struct Part { int kind; const char* tname; std::size_t rows, row_bytes, bytes, off_in_slot; };
+        const std::string ng = expert_tensor_name(il, 0);
+        const std::string nu = expert_tensor_name(il, 1);
+        const std::string nd = expert_tensor_name(il, 2);
+        const Part parts[3] = {
+            {0, ng.c_str(), L.g_rows, L.g_row_bytes, L.g_bytes, L.g_off},
+            {1, nu.c_str(), L.u_rows, L.u_row_bytes, L.u_bytes, L.u_off},
+            {2, nd.c_str(), L.d_rows, L.d_row_bytes, L.d_bytes, L.d_off},
+        };
+        for (const Part& p : parts) {
+            const std::uint64_t src_off =
+                static_cast<std::uint64_t>(ex) * static_cast<std::uint64_t>(p.rows) *
+                static_cast<std::uint64_t>(p.row_bytes);
+            std::shared_ptr<std::uint8_t[]> hold;
+            const std::uint8_t* src = get_ram_slice(p.tname, il, ex, p.kind, src_off, p.bytes, &hold, cache_ram);
+            if (!src) return false;
+            q.memcpy(arena + slot_base + p.off_in_slot, src, p.bytes);
+        }
         return true;
     }
 
-    // CPU fallback for non-cached experts: persistent pool, one fused task per expert (gate+up+SwiGLU+down).
-    bool run_expert_layer_cpu(const Model* model, int il, const std::vector<int>& experts_idx,
-                              const std::vector<float>& weights, const float* x,
-                              float* acc_out, int embd, int n_ff) {
+    bool is_expert_resident(int il, int ex) const {
+        if (il < 0 || il >= n_layers || ex < 0 || ex >= n_experts) return false;
+        const LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
+        return L.expert_slot[static_cast<std::size_t>(ex)] >= 0;
+    }
+
+    // Try to make expert resident: use free slot, or replace lowest-usage resident if clearly hotter.
+    bool try_promote_expert(int il, int ex, float count) {
+        LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
+        if (L.expert_slot[static_cast<std::size_t>(ex)] >= 0) return true;
+        if (L.n_slots <= 0 || !raw_arena) return false;
+        int slot = -1;
+        for (int s = 0; s < L.n_slots; ++s) {
+            if (L.owner[static_cast<std::size_t>(s)] < 0) { slot = s; break; }
+        }
+        if (slot < 0) {
+            int min_s = -1;
+            float min_c = 1e30f;
+            for (int s = 0; s < L.n_slots; ++s) {
+                const int e_old = L.owner[static_cast<std::size_t>(s)];
+                const float c = usage[static_cast<std::size_t>(il) * static_cast<std::size_t>(n_experts) +
+                                      static_cast<std::size_t>(e_old)];
+                if (c < min_c) { min_c = c; min_s = s; }
+            }
+            if (min_s < 0) return false;
+            if (count <= min_c * 1.15f + 0.5f) return false;
+            const int old_e = L.owner[static_cast<std::size_t>(min_s)];
+            L.expert_slot[static_cast<std::size_t>(old_e)] = -1;
+            L.owner[static_cast<std::size_t>(min_s)] = -1;
+            ++swaps;
+            slot = min_s;
+        }
+        if (!copy_expert_to_slot(il, ex, slot, true)) return false;
+        L.owner[static_cast<std::size_t>(slot)] = ex;
+        L.expert_slot[static_cast<std::size_t>(ex)] = slot;
+        ++raw_resident_experts;
+        ++promotes;
+        return true;
+    }
+
+    // CPU fused micro-batch for uncached experts: Q8_K activation quantized once, shared across
+    // all rows/experts; parallel over (expert x row-chunk) and (out-row-chunk x experts).
+    bool run_cpu_microbatch(int il, const std::vector<int>& experts_idx,
+                            const std::vector<float>& weights, const float* x,
+                            float* acc_out, int embd, int n_ff) {
         const std::size_t ne = experts_idx.size();
         if (ne == 0) return true;
-
         if (!pool) pool = std::make_unique<ExpertPool>(std::max(1u, std::thread::hardware_concurrency()));
+        const LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
+        const float* urow = usage.data() + static_cast<std::size_t>(il) * static_cast<std::size_t>(n_experts);
 
-        const bool trace = (std::getenv("BATTLEMAGE_QWEN4_TRACE") && std::getenv("BATTLEMAGE_QWEN4_TRACE")[0] == '1');
-        ++cpu_path_calls;
-        const auto tload0 = std::chrono::high_resolution_clock::now();
-        struct ExpRaw { RawExpertSlice sg, su, sd; };
-        std::vector<ExpRaw> raw(ne);
-        {
-            std::vector<std::atomic<int>> failed(1);
-            failed[0].store(0);
-            pool->parallel_for(ne * 3, [&](std::size_t k) {
-                const std::size_t i = k / 3;
-                const int kind = static_cast<int>(k % 3);
-                RawExpertSlice& dst = (kind == 0) ? raw[i].sg : (kind == 1) ? raw[i].su : raw[i].sd;
-                if (!load_raw_expert_slice(model, il, experts_idx[i], kind, dst)) {
-                    failed[0].store(1);
-                }
-            });
-            if (failed[0].load()) return false;
-        }
-        const auto tload1 = std::chrono::high_resolution_clock::now();
-
-        std::vector<std::vector<float>> down(ne, std::vector<float>(static_cast<std::size_t>(embd)));
-        pool->parallel_for(ne, [&](std::size_t i) {
-            const RawExpertSlice& sg = raw[i].sg;
-            const RawExpertSlice& su = raw[i].su;
-            const RawExpertSlice& sd = raw[i].sd;
-            std::vector<float> gate(static_cast<std::size_t>(n_ff));
-            std::vector<float> up(static_cast<std::size_t>(n_ff));
-            std::vector<float> act(static_cast<std::size_t>(n_ff));
-            gemv_gguf_quant(sg.type, sg.ptr, sg.rows, sg.cols, x, gate.data(), 1);
-            gemv_gguf_quant(su.type, su.ptr, su.rows, su.cols, x, up.data(), 1);
-            for (int d = 0; d < n_ff; ++d) {
-                const float g = gate[static_cast<std::size_t>(d)];
-                act[static_cast<std::size_t>(d)] =
-                    (g / (1.0f + std::exp(-g))) * up[static_cast<std::size_t>(d)];
+        struct ExpPtr {
+            const std::uint8_t* g = nullptr;
+            const std::uint8_t* u = nullptr;
+            const std::uint8_t* d = nullptr;
+            std::shared_ptr<std::uint8_t[]> hg, hu, hd;
+        };
+        std::vector<ExpPtr> raw(ne);
+        const std::uint64_t ex_src_scale_g = static_cast<std::uint64_t>(L.g_rows) * L.g_row_bytes;
+        const std::uint64_t ex_src_scale_u = static_cast<std::uint64_t>(L.u_rows) * L.u_row_bytes;
+        const std::uint64_t ex_src_scale_d = static_cast<std::uint64_t>(L.d_rows) * L.d_row_bytes;
+        const std::size_t lens_src[3] = {L.g_bytes, L.u_bytes, L.d_bytes};
+        const std::uint64_t scale_src[3] = {ex_src_scale_g, ex_src_scale_u, ex_src_scale_d};
+        for (std::size_t i = 0; i < ne; ++i) {
+            const int ex = experts_idx[i];
+            const std::string tnames[3] = {
+                expert_tensor_name(il, 0), expert_tensor_name(il, 1), expert_tensor_name(il, 2)
+            };
+            const std::uint8_t* ptrs[3] = {nullptr, nullptr, nullptr};
+            std::shared_ptr<std::uint8_t[]>* holds[3] = {&raw[i].hg, &raw[i].hu, &raw[i].hd};
+            // Cache every missed slice in RAM so repeated misses / promotions read from RAM
+            // instead of re-faulting the GGUF mmap from NVMe.
+            const bool cache_ram = true;
+            for (int k = 0; k < 3; ++k) {
+                const std::uint64_t off = static_cast<std::uint64_t>(ex) * scale_src[k];
+                ptrs[k] = get_ram_slice(tnames[k], il, ex, k, off, lens_src[k], holds[k], cache_ram);
+                if (!ptrs[k]) return false;
             }
-            gemv_gguf_quant(sd.type, sd.ptr, sd.rows, sd.cols, act.data(), down[i].data(), 1);
+            raw[i].g = ptrs[0];
+            raw[i].u = ptrs[1];
+            raw[i].d = ptrs[2];
+        }
+        (void)urow;
+
+        const bool fast = is_kquant(L.g_type) && is_kquant(L.u_type) && is_kquant(L.d_type) &&
+                          (embd % 256) == 0 && (n_ff % 256) == 0;
+        if (!fast) {
+            // Generic fallback: per-expert gemv_gguf_quant
+            std::vector<std::vector<float>> down(ne, std::vector<float>(static_cast<std::size_t>(embd)));
+            pool->parallel_for(ne, [&](std::size_t i) {
+                std::vector<float> gate(static_cast<std::size_t>(n_ff));
+                std::vector<float> up(static_cast<std::size_t>(n_ff));
+                std::vector<float> act(static_cast<std::size_t>(n_ff));
+                gemv_gguf_quant(L.g_type, raw[i].g, static_cast<std::size_t>(n_ff),
+                                static_cast<std::size_t>(embd), x, gate.data(), 1);
+                gemv_gguf_quant(L.u_type, raw[i].u, static_cast<std::size_t>(n_ff),
+                                static_cast<std::size_t>(embd), x, up.data(), 1);
+                for (int d = 0; d < n_ff; ++d) {
+                    const float g = gate[static_cast<std::size_t>(d)];
+                    act[static_cast<std::size_t>(d)] =
+                        (g / (1.0f + std::exp(-g))) * up[static_cast<std::size_t>(d)];
+                }
+                gemv_gguf_quant(L.d_type, raw[i].d, static_cast<std::size_t>(embd),
+                                static_cast<std::size_t>(n_ff), act.data(), down[i].data(), 1);
+            });
+            for (std::size_t i = 0; i < ne; ++i) {
+                const float w = weights[i];
+                for (int d = 0; d < embd; ++d) {
+                    acc_out[d] += w * down[i][static_cast<std::size_t>(d)];
+                }
+            }
+            return true;
+        }
+
+        Q8KVec qx;
+        quantize_q8k_vec(x, static_cast<std::size_t>(embd), qx);
+        std::vector<float> mid(ne * static_cast<std::size_t>(n_ff));
+
+        constexpr int CH1 = 32;
+        const int per1 = (n_ff + CH1 - 1) / CH1;
+        pool->parallel_for(ne * static_cast<std::size_t>(per1), [&](std::size_t t) {
+            const std::size_t i = t / static_cast<std::size_t>(per1);
+            const int r0 = static_cast<int>(t % static_cast<std::size_t>(per1)) * CH1;
+            const int r1 = std::min(r0 + CH1, n_ff);
+            float* mid_i = mid.data() + i * static_cast<std::size_t>(n_ff);
+            for (int r = r0; r < r1; ++r) {
+                const std::uint8_t* rg = raw[i].g + static_cast<std::size_t>(r) * L.g_row_bytes;
+                const std::uint8_t* ru = raw[i].u + static_cast<std::size_t>(r) * L.u_row_bytes;
+                const float g = dot_gguf_q8k_row(L.g_type, rg, static_cast<std::size_t>(embd), qx);
+                const float u = dot_gguf_q8k_row(L.u_type, ru, static_cast<std::size_t>(embd), qx);
+                mid_i[r] = (g / (1.0f + std::exp(-g))) * u;
+            }
         });
 
-        for (std::size_t i = 0; i < ne; ++i) {
-            const float w = weights[i];
-            for (int d = 0; d < embd; ++d) {
-                acc_out[d] += w * down[i][static_cast<std::size_t>(d)];
+        std::vector<Q8KVec> qm(ne);
+        pool->parallel_for(ne, [&](std::size_t i) {
+            quantize_q8k_vec(mid.data() + i * static_cast<std::size_t>(n_ff),
+                             static_cast<std::size_t>(n_ff), qm[i]);
+        });
+
+        constexpr int CH2 = 64;
+        const int per2 = (embd + CH2 - 1) / CH2;
+        pool->parallel_for(static_cast<std::size_t>(per2), [&](std::size_t t) {
+            const int r0 = static_cast<int>(t) * CH2;
+            const int r1 = std::min(r0 + CH2, embd);
+            for (int r = r0; r < r1; ++r) {
+                float acc = 0.0f;
+                for (std::size_t i = 0; i < ne; ++i) {
+                    const std::uint8_t* rd = raw[i].d + static_cast<std::size_t>(r) * L.d_row_bytes;
+                    acc += weights[i] * dot_gguf_q8k_row(L.d_type, rd, static_cast<std::size_t>(n_ff), qm[i]);
+                }
+                acc_out[r] += acc;
             }
-        }
-        if (trace) {
-            const auto tend = std::chrono::high_resolution_clock::now();
-            const double load_ms = std::chrono::duration<double, std::milli>(tload1 - tload0).count();
-            const double comp_ms = std::chrono::duration<double, std::milli>(tend - tload1).count();
-            std::cout << "  [cpu exp] L" << il << " n=" << ne << " load=" << load_ms
-                      << "ms comp=" << comp_ms << "ms\n";
-        }
+        });
         return true;
     }
 
+    // ---- Non-expert BMG-Q4 batch path ----
     bool run_batch(const Model* model, const std::vector<Qwen4LinearJob>& jobs) {
+        (void)model;
         if (jobs.empty()) return true;
-        // Resolve weights first (may load experts and upload)
+        const auto tb0 = std::chrono::high_resolution_clock::now();
+        bool res = run_batch_impl(model, jobs);
+        const auto tb1 = std::chrono::high_resolution_clock::now();
+        batch_ms_acc += std::chrono::duration<double, std::milli>(tb1 - tb0).count();
+        ++batch_calls_acc;
+        return res;
+    }
+
+    bool run_batch_impl(const Model* model, const std::vector<Qwen4LinearJob>& jobs) {
+        (void)model;
         std::vector<const ResidentW*> ws(jobs.size(), nullptr);
-        std::size_t total_x = 0, total_y = 0;
+        std::size_t x_pad = 0, y_pad = 0;
+        std::vector<std::size_t> x_off(jobs.size()), y_off(jobs.size());
         for (std::size_t i = 0; i < jobs.size(); ++i) {
             const auto& j = jobs[i];
-            const ResidentW* w = nullptr;
-            if (j.layer >= 0 && j.expert >= 0) {
-                if (!get_or_load_expert(model, j.layer, j.expert, j.kind, w)) return false;
-            } else {
-                auto it = resident.find(j.name);
-                if (it == resident.end()) return false;
-                w = &it->second;
-            }
+            auto it = resident.find(j.name);
+            if (it == resident.end()) return false;
+            const ResidentW* w = &it->second;
             if (w->cols != j.in_dim || w->rows != j.out_dim) {
                 std::cerr << "Qwen4GpuBackend: shape mismatch for " << j.name << "\n";
                 return false;
             }
             ws[i] = w;
-            total_x += j.in_dim;
-            total_y += j.out_dim;
-        }
-        // Align each job's offsets in staging pools
-        std::vector<std::size_t> x_off(jobs.size()), y_off(jobs.size());
-        std::size_t x_pad = 0, y_pad = 0;
-        for (std::size_t i = 0; i < jobs.size(); ++i) {
             x_pad = (x_pad + 15u) & ~std::size_t(15);
             y_pad = (y_pad + 15u) & ~std::size_t(15);
             x_off[i] = x_pad;
             y_off[i] = y_pad;
-            x_pad += jobs[i].in_dim;
-            y_pad += jobs[i].out_dim;
+            x_pad += j.in_dim;
+            y_pad += j.out_dim;
         }
-        ensure_scratch(x_pad, y_pad);
-
-        // Convert inputs to f16 on host
-        for (std::size_t i = 0; i < jobs.size(); ++i) {
-            const auto& j = jobs[i];
-            std::uint16_t* dst = x_host.data() + x_off[i];
-            for (std::size_t k = 0; k < j.in_dim; ++k) {
-                dst[k] = f32_to_fp16_bits(j.x[k]);
+        if (x_pad > x_host_f16.size() || y_pad > y_host_f32.size()) {
+            if (x_pad > x_host_f16.size()) {
+                x_host_f16.resize(x_pad);
+                x_dev_f16 = Buffer(x_pad * sizeof(std::uint16_t));
+            }
+            if (y_pad > y_host_f32.size()) {
+                y_host_f32.resize(y_pad);
+                y_dev_f32 = Buffer(y_pad * sizeof(float));
             }
         }
-
-        auto& q = get_sycl_queue();
-        q.memcpy(x_dev.data(), x_host.data(), x_pad * sizeof(std::uint16_t));
         for (std::size_t i = 0; i < jobs.size(); ++i) {
             const auto& j = jobs[i];
-            const auto* xp = static_cast<const std::uint16_t*>(x_dev.data()) + x_off[i];
-            auto* yp = static_cast<float*>(y_dev.data()) + y_off[i];
+            std::uint16_t* dst = x_host_f16.data() + x_off[i];
+            for (std::size_t k = 0; k < j.in_dim; ++k) dst[k] = f32_to_fp16_bits(j.x[k]);
+        }
+        auto& q = get_sycl_queue();
+        q.memcpy(x_dev_f16.data(), x_host_f16.data(), x_pad * sizeof(std::uint16_t));
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            const auto& j = jobs[i];
+            const auto* xp = static_cast<const std::uint16_t*>(x_dev_f16.data()) + x_off[i];
+            auto* yp = static_cast<float*>(y_dev_f32.data()) + y_off[i];
             kernel_linear_q4_f16_f32(
-                xp,
-                static_cast<const std::uint32_t*>(ws[i]->packed.data()),
+                xp, static_cast<const std::uint32_t*>(ws[i]->packed.data()),
                 static_cast<const std::uint16_t*>(ws[i]->scales.data()),
                 nullptr, yp, 1, ws[i]->cols, ws[i]->rows);
         }
-        q.memcpy(y_host.data(), y_dev.data(), y_pad * sizeof(float)).wait();
-
+        q.memcpy(y_host_f32.data(), y_dev_f32.data(), y_pad * sizeof(float)).wait();
         for (std::size_t i = 0; i < jobs.size(); ++i) {
-            std::memcpy(jobs[i].y, y_host.data() + y_off[i], jobs[i].out_dim * sizeof(float));
+            std::memcpy(jobs[i].y, y_host_f32.data() + y_off[i], jobs[i].out_dim * sizeof(float));
         }
         return true;
+    }
+
+    void warm_fill_from_usage() {
+        if (!raw_arena || usage.empty()) return;
+        const auto t0 = std::chrono::high_resolution_clock::now();
+        std::vector<std::pair<float, int>> cand(static_cast<std::size_t>(n_experts));
+        std::size_t filled = 0;
+        for (int il = 0; il < n_layers; ++il) {
+            LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
+            if (L.n_slots <= 0) continue;
+            const float* urow = usage.data() + static_cast<std::size_t>(il) * static_cast<std::size_t>(n_experts);
+            for (int e = 0; e < n_experts; ++e) cand[static_cast<std::size_t>(e)] = {urow[e], e};
+            std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            });
+            int slot = 0;
+            for (const auto& pr : cand) {
+                if (pr.first <= 0.0f || slot >= L.n_slots) break;
+                const int ex = pr.second;
+                if (!copy_expert_to_slot(il, ex, slot, false)) continue;
+                L.owner[static_cast<std::size_t>(slot)] = ex;
+                L.expert_slot[static_cast<std::size_t>(ex)] = slot;
+                ++slot;
+                ++filled;
+            }
+        }
+        raw_resident_experts = filled;
+        get_sycl_queue().wait();
+        const auto t1 = std::chrono::high_resolution_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (verbose) {
+            std::cout << "Qwen4GpuBackend: warm-filled " << filled << " experts from usage ("
+                      << ms << " ms)\n";
+        }
     }
 };
 
 Qwen4GpuBackend::Qwen4GpuBackend() : impl_(std::make_unique<Impl>()) {}
-Qwen4GpuBackend::~Qwen4GpuBackend() = default;
+Qwen4GpuBackend::~Qwen4GpuBackend() {
+    Impl& im = *impl_;
+    if (!im.usage_path.empty() && !im.usage.empty() && im.n_layers > 0 && im.n_experts > 0) {
+        write_usage_file(im.usage_path, im.n_layers, im.n_experts, im.usage);
+    }
+}
 
 bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool verbose) {
     if (!model || !model->is_qwen4()) return false;
-    impl_->model = model;
-    impl_->verbose = verbose;
+    Impl& im = *impl_;
+    im.model = model;
+    im.verbose = verbose;
     if (const char* env = std::getenv("BATTLEMAGE_EXPERT_CACHE_MB")) {
         const long v = std::atol(env);
         if (v > 0) expert_cache_mb = static_cast<std::size_t>(v);
     }
-    impl_->expert_budget = expert_cache_mb * 1024ull * 1024ull;
-    impl_->resident.clear();
-    impl_->experts.clear();
-    impl_->expert_lru.clear();
-    impl_->expert_bytes = 0;
-    impl_->resident_total = 0;
+    im.expert_budget = expert_cache_mb * 1024ull * 1024ull;
+    im.ram_budget = default_ram_budget();
+    if (const char* env = std::getenv("BATTLEMAGE_RAM_CACHE_MB")) {
+        const long v = std::atol(env);
+        if (v > 0) im.ram_budget = static_cast<std::size_t>(v) * 1024ull * 1024ull;
+    }
+    im.resident.clear();
+    im.layer_slots.clear();
+    im.raw_arena.reset();
+    im.raw_arena_size = 0;
+    im.raw_arena_used = 0;
+    im.raw_resident_experts = 0;
+    im.ram_cache.clear();
+    im.ram_lru.clear();
+    im.ram_bytes = 0;
+    im.resident_total = 0;
+    im.hits = im.misses = 0;
+    im.ram_hits = im.ram_misses = 0;
+    im.cpu_batches = im.gpu_batches = im.promotes = im.swaps = 0;
 
     const Qwen4Config& cfg = model->qwen4_config();
+    im.n_layers = static_cast<int>(cfg.n_layers);
+    im.n_experts = static_cast<int>(cfg.n_expert);
+    im.usage.assign(static_cast<std::size_t>(im.n_layers) * static_cast<std::size_t>(im.n_experts), 0.0f);
+
+    // Usage persistence path: next to the GGUF file.
+    std::string base = model->gguf_path();
+    if (!base.empty()) {
+        const std::size_t slash = base.find_last_of("/\\");
+        if (slash != std::string::npos) base = base.substr(0, slash + 1);
+        else base = "";
+        im.usage_path = base + "expert-usage.bin";
+    }
+    if (const char* env = std::getenv("BATTLEMAGE_EXPERT_USAGE")) {
+        if (env[0] == '0') im.usage_path.clear();
+        else if (env[0] != '\0') im.usage_path = env;
+    }
+    {
+        std::vector<float> loaded;
+        if (read_usage_file(im.usage_path, im.n_layers, im.n_experts, loaded)) {
+            im.usage = std::move(loaded);
+            if (verbose) std::cout << "Qwen4GpuBackend: loaded expert usage from " << im.usage_path << "\n";
+        }
+    }
+
+    // Build per-layer expert slot geometry and allocate VRAM arena.
     std::vector<std::string> names;
     names.push_back("output.weight");
     names.push_back("output_hc_down.weight");
     names.push_back("output_hc_up.weight");
-    for (int il = 0; il < static_cast<int>(cfg.n_layers); ++il) {
+    for (int il = 0; il < im.n_layers; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
         names.push_back(p + "hc_attn_down_inject.weight");
         names.push_back(p + "hc_attn_up.weight");
@@ -548,7 +760,8 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
         names.push_back(p + "ffn_gate_shexp.weight");
         names.push_back(p + "ffn_up_shexp.weight");
         names.push_back(p + "ffn_down_shexp.weight");
-        const bool recr = il < static_cast<int>(cfg.is_recurrent.size()) && cfg.is_recurrent[static_cast<std::size_t>(il)] != 0;
+        const bool recr = il < static_cast<int>(cfg.is_recurrent.size()) &&
+                          cfg.is_recurrent[static_cast<std::size_t>(il)] != 0;
         if (recr) {
             names.push_back(p + "attn_qkv_gate.weight");
             names.push_back(p + "ssm_beta_alpha.weight");
@@ -570,163 +783,540 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
             }
         }
     }
-
     for (const auto& n : names) {
         if (!model->has_tensor(n)) continue;
         ResidentW rw;
         if (!build_resident_from_tensor(model, n, rw, verbose)) continue;
-        impl_->resident_total += rw.bytes();
-        impl_->resident.emplace(n, std::move(rw));
+        im.resident_total += rw.bytes();
+        im.resident.emplace(n, std::move(rw));
+    }
+
+    // Compute layer slot geometry.
+    im.layer_slots.resize(static_cast<std::size_t>(im.n_layers));
+    auto align256 = [](std::size_t v) { return (v + 255u) & ~std::size_t(255u); };
+    std::size_t per_layer_budget = im.expert_budget / static_cast<std::size_t>(std::max(1, im.n_layers));
+    std::uint64_t arena_cursor = 0;
+    std::size_t slots_total = 0;
+    for (int il = 0; il < im.n_layers; ++il) {
+        Impl::LayerSlots& L = im.layer_slots[static_cast<std::size_t>(il)];
+        const TensorInfo* tg = model->get_tensor_info(expert_tensor_name(il, 0));
+        const TensorInfo* tu = model->get_tensor_info(expert_tensor_name(il, 1));
+        const TensorInfo* td = model->get_tensor_info(expert_tensor_name(il, 2));
+        L.expert_slot.assign(static_cast<std::size_t>(im.n_experts), -1);
+        if (!tg || !tu || !td || tg->dims.size() < 3 || tu->dims.size() < 3 || td->dims.size() < 3) continue;
+        auto geom = [](const TensorInfo* ti, GGMLType& ty, std::size_t& rows, std::size_t& cols,
+                       std::size_t& row_bytes, std::size_t& bytes) {
+            ty = ti->type;
+            rows = static_cast<std::size_t>(ti->dims[ti->dims.size() - 2]);
+            cols = static_cast<std::size_t>(ti->dims[ti->dims.size() - 1]);
+            const std::size_t bs = GGUFReader::ggml_type_block_size(ty);
+            const std::size_t bb = GGUFReader::ggml_type_block_bytes(ty);
+            if (bs == 0 || (cols % bs) != 0) { rows = 0; return; }
+            row_bytes = (cols / bs) * bb;
+            bytes = rows * row_bytes;
+        };
+        geom(tg, L.g_type, L.g_rows, L.g_cols, L.g_row_bytes, L.g_bytes);
+        geom(tu, L.u_type, L.u_rows, L.u_cols, L.u_row_bytes, L.u_bytes);
+        geom(td, L.d_type, L.d_rows, L.d_cols, L.d_row_bytes, L.d_bytes);
+        if (L.g_bytes == 0 || L.u_bytes == 0 || L.d_bytes == 0) continue;
+        L.g_off = 0;
+        L.u_off = align256(L.g_bytes);
+        L.d_off = L.u_off + align256(L.u_bytes);
+        L.slot_size = L.d_off + L.d_bytes;
+        L.slot_size = align256(L.slot_size);
+        if (per_layer_budget < L.slot_size) continue;
+        L.n_slots = static_cast<int>(per_layer_budget / L.slot_size);
+        L.base_off = arena_cursor;
+        L.owner.assign(static_cast<std::size_t>(L.n_slots), -1);
+        arena_cursor += static_cast<std::uint64_t>(L.n_slots) * L.slot_size;
+        slots_total += static_cast<std::size_t>(L.n_slots);
+    }
+    im.raw_arena_size = static_cast<std::size_t>(arena_cursor);
+    if (im.raw_arena_size > 0 && im.expert_budget > 0) {
+        try {
+            im.raw_arena = std::make_unique<Buffer>(im.raw_arena_size);
+        } catch (const std::exception& e) {
+            std::cerr << "Qwen4GpuBackend: failed to allocate expert arena: " << e.what() << "\n";
+            im.layer_slots.clear();
+            im.raw_arena_size = 0;
+        }
     }
     if (verbose) {
-        std::cout << "Qwen4GpuBackend: resident " << impl_->resident.size() << " tensors, "
-                  << (impl_->resident_total / (1024.0 * 1024.0)) << " MiB VRAM; expert LRU budget "
-                  << (impl_->expert_budget / (1024.0 * 1024.0)) << " MiB\n";
+        std::cout << "Qwen4GpuBackend: resident " << im.resident.size() << " tensors, "
+                  << (im.resident_total / (1024.0 * 1024.0)) << " MiB VRAM; raw expert arena "
+                  << (im.raw_arena_size / (1024.0 * 1024.0)) << " MiB (" << slots_total
+                  << " expert slots); RAM slice cache "
+                  << (im.ram_budget / (1024.0 * 1024.0)) << " MiB\n";
     }
-    return !impl_->resident.empty();
+    im.warm_fill_from_usage();
+    return !im.resident.empty();
 }
 
 bool Qwen4GpuBackend::has_weight(const std::string& name) const {
     return impl_->resident.find(name) != impl_->resident.end();
 }
 
+bool Qwen4GpuBackend::is_expert_resident(int il, int ex) const {
+    return impl_->is_expert_resident(il, ex);
+}
+
+bool Qwen4GpuBackend::gdn_tail_step(int il, std::int64_t pos, const float* qn, const float* kn,
+                                    const float* v, const float* z_raw, const float* gate,
+                                    const float* beta, const float* ssm_norm, int n_v, int n_k,
+                                    int S, int embd, float eps, float* out) {
+    Impl& im = *impl_;
+    if (il < 0 || il >= im.n_layers || n_v <= 0 || S <= 0) return false;
+    const bool trace = (std::getenv("BATTLEMAGE_QWEN4_TIMING") &&
+                        std::getenv("BATTLEMAGE_QWEN4_TIMING")[0] == '1');
+    const std::string out_name = "blk." + std::to_string(il) + ".ssm_out.weight";
+    auto it_w = im.resident.find(out_name);
+    if (it_w == im.resident.end()) return false;
+    const ResidentW& wo = it_w->second;
+    const std::size_t nv_f = static_cast<std::size_t>(n_v) * static_cast<std::size_t>(S);
+    const std::size_t nk_f = static_cast<std::size_t>(n_k) * static_cast<std::size_t>(S);
+    if (im.gdn_states.empty()) im.gdn_states.resize(static_cast<std::size_t>(im.n_layers));
+    auto& st = im.gdn_states[static_cast<std::size_t>(il)];
+    const std::size_t state_floats = nv_f * static_cast<std::size_t>(S);
+    if (!st || st->size() < state_floats * sizeof(float)) {
+        st = std::make_unique<Buffer>(state_floats * sizeof(float));
+    }
+    // Pack all inputs into one host vector -> single H2D copy.
+    const std::size_t off_q = 0;
+    const std::size_t off_k = nk_f;
+    const std::size_t off_v = 2 * nk_f;
+    const std::size_t off_z = off_v + nv_f;
+    const std::size_t off_gate = off_z + nv_f;
+    const std::size_t off_beta = off_gate + static_cast<std::size_t>(n_v);
+    const std::size_t off_norm = off_beta + static_cast<std::size_t>(n_v);
+    const std::size_t in_floats = off_norm + static_cast<std::size_t>(S);
+    static std::vector<float> pack; // reused, single-threaded inference
+    pack.resize(in_floats);
+    std::memcpy(pack.data() + off_q, qn, nk_f * sizeof(float));
+    std::memcpy(pack.data() + off_k, kn, nk_f * sizeof(float));
+    std::memcpy(pack.data() + off_v, v, nv_f * sizeof(float));
+    std::memcpy(pack.data() + off_z, z_raw, nv_f * sizeof(float));
+    std::memcpy(pack.data() + off_gate, gate, static_cast<std::size_t>(n_v) * sizeof(float));
+    std::memcpy(pack.data() + off_beta, beta, static_cast<std::size_t>(n_v) * sizeof(float));
+    std::memcpy(pack.data() + off_norm, ssm_norm, static_cast<std::size_t>(S) * sizeof(float));
+    if (im.gdn_in_cap < in_floats) {
+        im.gdn_in_dev = Buffer(in_floats * sizeof(float));
+        im.gdn_in_cap = in_floats;
+    }
+    if (im.gdn_out_cap < nv_f) {
+        im.gdn_out_dev = Buffer(nv_f * sizeof(float));
+        im.gdn_out_cap = nv_f;
+    }
+    if (im.gdn_norm_cap < nv_f) {
+        im.gdn_norm_f16 = Buffer(nv_f * sizeof(std::uint16_t));
+        im.gdn_norm_cap = nv_f;
+    }
+    if (im.gdn_final_cap < static_cast<std::size_t>(embd)) {
+        im.gdn_final_out = Buffer(static_cast<std::size_t>(embd) * sizeof(float));
+        im.gdn_final_cap = static_cast<std::size_t>(embd);
+    }
+    auto& q = get_sycl_queue();
+    float* in = static_cast<float*>(im.gdn_in_dev.data());
+    const auto tt0 = std::chrono::high_resolution_clock::now();
+    q.memcpy(in, pack.data(), in_floats * sizeof(float)).wait();
+    const auto tt1 = std::chrono::high_resolution_clock::now();
+    kernel_gdn_state_update_f32(
+        static_cast<float*>(st->data()), in + off_q, in + off_k, in + off_v,
+        in + off_gate, in + off_beta, static_cast<float*>(im.gdn_out_dev.data()),
+        static_cast<std::size_t>(n_v), static_cast<std::size_t>(n_k),
+        static_cast<std::size_t>(S), pos == 0);
+    kernel_gdn_norm_gate_f16(
+        static_cast<const float*>(im.gdn_out_dev.data()), in + off_z, in + off_norm,
+        static_cast<std::uint16_t*>(im.gdn_norm_f16.data()),
+        static_cast<std::size_t>(n_v), static_cast<std::size_t>(S), eps);
+    kernel_linear_q4_f16_f32(
+        static_cast<const std::uint16_t*>(im.gdn_norm_f16.data()),
+        static_cast<const std::uint32_t*>(wo.packed.data()),
+        static_cast<const std::uint16_t*>(wo.scales.data()),
+        nullptr, static_cast<float*>(im.gdn_final_out.data()),
+        1, wo.cols, wo.rows);
+    q.memcpy(out, im.gdn_final_out.data(), static_cast<std::size_t>(embd) * sizeof(float)).wait();
+    const auto tt2 = std::chrono::high_resolution_clock::now();
+    if (trace) {
+        im.t_gdn_h2d_ms += std::chrono::duration<double, std::milli>(tt1 - tt0).count();
+        im.t_gdn_kernel_ms += std::chrono::duration<double, std::milli>(tt2 - tt1).count();
+    }
+    return true;
+}
+
+bool Qwen4GpuBackend::qsa_attention_step(int il, std::int64_t pos, const float* q_norm,
+                                         const float* k_new, const float* v_new,
+                                         const float* gate_q, const std::uint8_t* keep_mask,
+                                         std::size_t total_tok, int n_heads, int n_kv, int hd,
+                                         float* out_gated) {
+    Impl& im = *impl_;
+    if (il < 0 || il >= im.n_layers || n_heads <= 0 || n_kv <= 0 || hd <= 0) return false;
+    if (pos < 0 || static_cast<std::size_t>(pos) >= total_tok) return false;
+    const std::size_t kv_dim = static_cast<std::size_t>(n_kv) * static_cast<std::size_t>(hd);
+    if (im.qsa_layers.empty()) im.qsa_layers.resize(static_cast<std::size_t>(im.n_layers));
+    Impl::QsaLayer& L = im.qsa_layers[static_cast<std::size_t>(il)];
+    if (L.cap_tok < total_tok) {
+        // Grow to max(total_tok rounded up, current cap*2) so repeated tokens don't realloc.
+        const std::size_t new_cap = std::max<std::size_t>(total_tok + 64, L.cap_tok * 2);
+        L.k = std::make_unique<Buffer>(new_cap * kv_dim * sizeof(float));
+        L.v = std::make_unique<Buffer>(new_cap * kv_dim * sizeof(float));
+        L.cap_tok = new_cap;
+    }
+    // Note: Buffer owns device memory; the kernel appends row `pos` itself (no zeroing needed).
+    const std::size_t hd_f = static_cast<std::size_t>(n_heads) * static_cast<std::size_t>(hd);
+    const std::size_t in_floats = 3 * hd_f + 2 * kv_dim;
+    if (im.qsa_in_cap < in_floats) {
+        im.qsa_in_dev = Buffer(in_floats * sizeof(float));
+        im.qsa_in_cap = in_floats;
+    }
+    if (im.qsa_mask_cap < total_tok) {
+        im.qsa_mask_dev = Buffer(total_tok);
+        im.qsa_mask_cap = total_tok;
+    }
+    if (im.qsa_out_cap < hd_f) {
+        im.qsa_out_dev = Buffer(hd_f * sizeof(float));
+        im.qsa_out_cap = hd_f;
+    }
+    if (im.qsa_max_tok < total_tok) im.qsa_max_tok = total_tok;
+    float* in = static_cast<float*>(im.qsa_in_dev.data());
+    const std::size_t off_q = 0;
+    const std::size_t off_k = hd_f;
+    const std::size_t off_v = hd_f + kv_dim;
+    const std::size_t off_gate = hd_f + 2 * kv_dim;
+    auto& q = get_sycl_queue();
+    q.memcpy(in + off_q, q_norm, hd_f * sizeof(float));
+    q.memcpy(in + off_k, k_new, kv_dim * sizeof(float));
+    q.memcpy(in + off_v, v_new, kv_dim * sizeof(float));
+    q.memcpy(in + off_gate, gate_q, hd_f * sizeof(float));
+    std::uint8_t* mask_dev = nullptr;
+    if (keep_mask) {
+        q.memcpy(im.qsa_mask_dev.data(), keep_mask, total_tok).wait();
+        mask_dev = static_cast<std::uint8_t*>(im.qsa_mask_dev.data());
+    }
+    float* out_dev = static_cast<float*>(im.qsa_out_dev.data());
+    kernel_qsa_attention_step_f32(
+        static_cast<float*>(L.k->data()), static_cast<float*>(L.v->data()), L.cap_tok,
+        in + off_q, in + off_k, in + off_v, in + off_gate, mask_dev, out_dev,
+        static_cast<std::size_t>(pos), static_cast<std::size_t>(n_heads),
+        static_cast<std::size_t>(n_kv), static_cast<std::size_t>(hd));
+    q.memcpy(out_gated, out_dev, hd_f * sizeof(float)).wait();
+    return true;
+}
+
+bool Qwen4GpuBackend::hc_mix_step(const std::string& prefix, const float* res_hc,
+                                  const float* w_norm, const float* w_down, const float* w_up,
+                                  bool has_inject, int hc, int embd, int hc_lr, float eps,
+                                  float* mixed, float* inject) {
+    (void)w_down; (void)w_up;
+    Impl& im = *impl_;
+    const std::string down_name = has_inject ? (prefix + "down_inject.weight")
+                                             : (prefix + "down.weight");
+    const std::string up_name = prefix + "up.weight";
+    auto it_d = im.resident.find(down_name);
+    auto it_u = im.resident.find(up_name);
+    if (it_d == im.resident.end() || it_u == im.resident.end()) return false;
+    const ResidentW& wd = it_d->second;
+    const ResidentW& wu = it_u->second;
+    const std::size_t hc_dim = static_cast<std::size_t>(hc) * static_cast<std::size_t>(embd);
+    const std::size_t n_total = static_cast<std::size_t>(hc_lr) + (has_inject ? static_cast<std::size_t>(hc) : 0);
+    if (wd.rows != n_total || wd.cols != hc_dim || wu.rows != hc_dim || wu.cols != static_cast<std::size_t>(hc_lr))
+        return false;
+
+    // 1. Host: compute xn = per-stream rmsnorm(res) * w_norm (f32), also convert to f16.
+    if (im.hc_cap_hc < static_cast<std::size_t>(hc) || im.hc_cap_embd < static_cast<std::size_t>(embd) ||
+        im.hc_cap_lr < static_cast<std::size_t>(hc_lr) || im.hc_cap_total < n_total) {
+        im.hc_x_f16 = Buffer(hc_dim * sizeof(std::uint16_t));
+        im.hc_x_f32 = Buffer(hc_dim * sizeof(float));
+        im.hc_down_out = Buffer(n_total * sizeof(float));
+        im.hc_lo_f16 = Buffer(static_cast<std::size_t>(hc_lr) * sizeof(std::uint16_t));
+        im.hc_inject = Buffer(static_cast<std::size_t>(hc) * sizeof(float));
+        im.hc_gate_out = Buffer(hc_dim * sizeof(float));
+        im.hc_mixed = Buffer(static_cast<std::size_t>(embd) * sizeof(float));
+        im.hc_x16_host.resize(hc_dim);
+        im.hc_inject_host.resize(static_cast<std::size_t>(hc));
+        im.hc_mixed_host.resize(static_cast<std::size_t>(embd));
+        im.hc_cap_hc = static_cast<std::size_t>(hc);
+        im.hc_cap_embd = static_cast<std::size_t>(embd);
+        im.hc_cap_lr = static_cast<std::size_t>(hc_lr);
+        im.hc_cap_total = n_total;
+    }
+    std::vector<float> xn(hc_dim);
+    for (int s = 0; s < hc; ++s) {
+        const float* xs = res_hc + static_cast<std::size_t>(s) * embd;
+        float* ys = xn.data() + static_cast<std::size_t>(s) * embd;
+        const float* ws = w_norm + static_cast<std::size_t>(s) * embd;
+        double ss = 0.0;
+        for (int i = 0; i < embd; ++i) ss += static_cast<double>(xs[i]) * xs[i];
+        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(embd)) + eps);
+        for (int i = 0; i < embd; ++i) ys[i] = xs[i] * inv * ws[i];
+    }
+    for (std::size_t i = 0; i < hc_dim; ++i) im.hc_x16_host[i] = f32_to_fp16_bits(xn[i]);
+
+    auto& q = get_sycl_queue();
+    q.memcpy(im.hc_x_f16.data(), im.hc_x16_host.data(), hc_dim * sizeof(std::uint16_t));
+    q.memcpy(im.hc_x_f32.data(), xn.data(), hc_dim * sizeof(float));
+    // 2. down projection (xn @ w_down^T) -> [n_total] f32
+    kernel_linear_q4_f16_f32(
+        static_cast<const std::uint16_t*>(im.hc_x_f16.data()),
+        static_cast<const std::uint32_t*>(wd.packed.data()),
+        static_cast<const std::uint16_t*>(wd.scales.data()),
+        nullptr, static_cast<float*>(im.hc_down_out.data()),
+        1, wd.cols, wd.rows);
+    // 3. post: /hc -> inject + silu(lo) fp16
+    kernel_hc_down_post_f32(static_cast<const float*>(im.hc_down_out.data()),
+                            static_cast<std::uint16_t*>(im.hc_lo_f16.data()),
+                            static_cast<float*>(im.hc_inject.data()),
+                            hc, hc_lr, has_inject);
+    // 4. up projection (lo @ w_up^T) -> gate [hc_dim] f32
+    kernel_linear_q4_f16_f32(
+        static_cast<const std::uint16_t*>(im.hc_lo_f16.data()),
+        static_cast<const std::uint32_t*>(wu.packed.data()),
+        static_cast<const std::uint16_t*>(wu.scales.data()),
+        nullptr, static_cast<float*>(im.hc_gate_out.data()),
+        1, wu.cols, wu.rows);
+    // 5. final mix: mixed[i] = (sum_s xn[s,i] * sigmoid(gate[s,i])) / hc
+    kernel_hc_mix_final_f32(static_cast<const float*>(im.hc_x_f32.data()),
+                            static_cast<const float*>(im.hc_gate_out.data()),
+                            static_cast<float*>(im.hc_mixed.data()), hc, embd);
+    // 6. Readback both outputs with one wait.
+    if (has_inject) {
+        q.memcpy(im.hc_inject_host.data(), im.hc_inject.data(),
+                 static_cast<std::size_t>(hc) * sizeof(float));
+    }
+    q.memcpy(im.hc_mixed_host.data(), im.hc_mixed.data(),
+             static_cast<std::size_t>(embd) * sizeof(float)).wait();
+    std::memcpy(mixed, im.hc_mixed_host.data(), static_cast<std::size_t>(embd) * sizeof(float));
+    if (has_inject) {
+        std::memcpy(inject, im.hc_inject_host.data(), static_cast<std::size_t>(hc) * sizeof(float));
+    } else {
+        std::fill(inject, inject + hc, 0.0f);
+    }
+    return true;
+}
+
+bool Qwen4GpuBackend::ple_forward_step(int il, const std::int64_t* rows, int n_heads, int head_dim,
+                                       int hc_dim, int embd, float* emb, float* key,
+                                       float* value) {
+    Impl& im = *impl_;
+    if (!im.model || il < 0 || il >= im.n_layers) return false;
+    // Read the n_heads rows from the huge PLE table directly via mmap (raw IQ4_NL rows).
+    const std::string tname = "per_layer_token_embd.weight";
+    const TensorInfo* ti = im.model->get_tensor_info(tname);
+    if (!ti || ti->dims.size() < 2) return false;
+    const std::size_t cols = static_cast<std::size_t>(ti->dims[ti->dims.size() - 1]);
+    const std::size_t bs = GGUFReader::ggml_type_block_size(ti->type);
+    const std::size_t bb = GGUFReader::ggml_type_block_bytes(ti->type);
+    const std::size_t row_bytes = (cols / bs) * bb;
+    std::vector<std::uint8_t> raw(static_cast<std::size_t>(n_heads) * row_bytes);
+    for (int h = 0; h < n_heads; ++h) {
+        const std::int64_t r = rows[h];
+        if (r < 0) { std::memset(raw.data() + h * row_bytes, 0, row_bytes); continue; }
+        const std::uint8_t* p = im.model->tensor_raw_ptr(
+            tname, static_cast<std::uint64_t>(r) * row_bytes, row_bytes);
+        if (p) std::memcpy(raw.data() + h * row_bytes, p, row_bytes);
+        else return false;
+    }
+    // Dequantize each row with the generic dequantizer.
+    TensorInfo sl = *ti;
+    sl.dims = {static_cast<std::int64_t>(n_heads), static_cast<std::int64_t>(cols)};
+    Tensor dt;
+    if (!dequantize_tensor(sl, raw.data(), dt)) return false;
+    std::memcpy(emb, dt.data(), static_cast<std::size_t>(n_heads) * cols * sizeof(float));
+
+    // Then batch ple_key + ple_value through the regular GPU batch path.
+    const std::string lpfx = "blk." + std::to_string(il) + ".";
+    auto itk = im.resident.find(lpfx + "ple_key.weight");
+    auto itv = im.resident.find(lpfx + "ple_value.weight");
+    if (itk == im.resident.end() || itv == im.resident.end()) return false;
+    std::vector<Qwen4LinearJob> jobs(2);
+    jobs[0].name = lpfx + "ple_key.weight";
+    jobs[0].x = emb;
+    jobs[0].in_dim = static_cast<std::size_t>(n_heads) * static_cast<std::size_t>(head_dim);
+    jobs[0].out_dim = static_cast<std::size_t>(hc_dim);
+    jobs[0].y = key;
+    jobs[1].name = lpfx + "ple_value.weight";
+    jobs[1].x = emb;
+    jobs[1].in_dim = static_cast<std::size_t>(n_heads) * static_cast<std::size_t>(head_dim);
+    jobs[1].out_dim = static_cast<std::size_t>(embd);
+    jobs[1].y = value;
+    return run_batch(jobs);
+}
+
+double Qwen4GpuBackend::take_batch_ms() {
+    const double v = impl_->batch_ms_acc;
+    impl_->batch_ms_acc = 0.0;
+    return v;
+}
+std::size_t Qwen4GpuBackend::take_batch_calls() {
+    const std::size_t v = impl_->batch_calls_acc;
+    impl_->batch_calls_acc = 0;
+    return v;
+}
+double Qwen4GpuBackend::take_moe_ms() {
+    const double v = impl_->moe_ms_acc;
+    impl_->moe_ms_acc = 0.0;
+    return v;
+}
+std::size_t Qwen4GpuBackend::take_moe_syncs() {
+    const std::size_t v = impl_->moe_syncs_acc;
+    impl_->moe_syncs_acc = 0;
+    return v;
+}
+
 bool Qwen4GpuBackend::run_batch(const std::vector<Qwen4LinearJob>& jobs) {
     return impl_->run_batch(impl_->model, jobs);
 }
 
-void Qwen4GpuBackend::prefetch_experts(const std::vector<std::tuple<int,int,int>>& items) {
-    impl_->prefetch_experts(impl_->model, items);
+void Qwen4GpuBackend::prefetch_experts(const std::vector<std::tuple<int,int,int>>&) {
+    // no-op
 }
 
 bool Qwen4GpuBackend::expert_ffn_layer(int il, const std::vector<int>& experts,
                                        const std::vector<float>& weights, const float* x,
                                        float* acc_out, int embd, int n_ff) {
-    auto* impl = impl_.get();
+    Impl& im = *impl_;
     const std::size_t n = experts.size();
-    std::fill(acc_out, acc_out + embd, 0.0f);
+    if (il < 0 || il >= im.n_layers) return false;
+    Impl::LayerSlots& L = im.layer_slots[static_cast<std::size_t>(il)];
 
-    std::vector<int> gpu_idx, cpu_idx;
-    std::vector<const ResidentW*> wg(n, nullptr), wu(n, nullptr), wd(n, nullptr);
+    // Update usage counts for all routed experts.
+    float* urow = im.usage.data() + static_cast<std::size_t>(il) * static_cast<std::size_t>(im.n_experts);
     for (std::size_t i = 0; i < n; ++i) {
         const int ex = experts[i];
-        bool all_cached = true;
-        int kinds_hit = 0;
-        for (int k = 0; k < 3; ++k) {
-            auto it = impl->experts.find(expert_key(il, ex, k));
-            if (it != impl->experts.end()) {
-                ++kinds_hit;
-            } else {
-                all_cached = false;
+        if (ex >= 0 && ex < im.n_experts) urow[ex] += 1.0f;
+    }
+
+    struct GpuExp { int ex; float w; std::uint64_t g, u, d; };
+    std::vector<GpuExp> gpu_list;
+    std::vector<int> cpu_idx;
+    std::vector<float> cpu_w;
+
+    const bool trace = (std::getenv("BATTLEMAGE_QWEN4_TIMING") &&
+                        std::getenv("BATTLEMAGE_QWEN4_TIMING")[0] == '1');
+    const auto t_layer0 = std::chrono::high_resolution_clock::now();
+
+    const bool gpu_kernel_compatible =
+        (L.g_type == L.u_type) &&
+        (L.g_type == GGMLType::Q4_K || L.g_type == GGMLType::Q5_K ||
+         L.g_type == GGMLType::Q6_K || L.g_type == GGMLType::IQ4_XS) &&
+        (L.d_type == GGMLType::Q4_K || L.d_type == GGMLType::Q5_K ||
+         L.d_type == GGMLType::Q6_K || L.d_type == GGMLType::IQ4_XS);
+
+    std::uint8_t* arena = im.raw_arena ? static_cast<std::uint8_t*>(im.raw_arena->data()) : nullptr;
+
+    for (std::size_t i = 0; i < n; ++i) {
+        const int ex = experts[i];
+        const float w = weights[i];
+        int slot = L.expert_slot[static_cast<std::size_t>(ex)];
+        if (slot < 0 && gpu_kernel_compatible && im.raw_arena) {
+            // Promote once seen twice (or if usage is already high).
+            const float c = urow[ex];
+            if (c >= 2.0f) {
+                if (im.try_promote_expert(il, ex, c)) {
+                    slot = L.expert_slot[static_cast<std::size_t>(ex)];
+                }
             }
         }
-        if (all_cached) {
-            gpu_idx.push_back(static_cast<int>(i));
-            wg[i] = &impl->experts.at(expert_key(il, ex, 0)).w;
-            wu[i] = &impl->experts.at(expert_key(il, ex, 1)).w;
-            wd[i] = &impl->experts.at(expert_key(il, ex, 2)).w;
-            for (int k = 0; k < 3; ++k) {
-                auto& e = impl->experts.at(expert_key(il, ex, k));
-                impl->expert_lru.erase(e.lru_it);
-                impl->expert_lru.push_back(expert_key(il, ex, k));
-                e.lru_it = std::prev(impl->expert_lru.end());
-            }
-            impl->hits += 3;
+        if (slot >= 0 && gpu_kernel_compatible && arena) {
+            const std::uint64_t sbase = L.base_off + static_cast<std::uint64_t>(slot) * L.slot_size;
+            GpuExp ge;
+            ge.ex = ex;
+            ge.w = w;
+            ge.g = sbase + L.g_off;
+            ge.u = sbase + L.u_off;
+            ge.d = sbase + L.d_off;
+            gpu_list.push_back(ge);
+            im.hits += 3;
         } else {
-            cpu_idx.push_back(static_cast<int>(i));
-            // Promote to VRAM only after being seen a 2nd time (hot experts), to avoid
-            // paying transcode+upload on one-off experts that would be faster on AVX2 CPU.
-            const int seen = ++impl->expert_seen[Impl::exp_seen_key(il, ex)];
-            const std::size_t per_expert_bytes = 3 * 600 * 1024; // ~1.77 MB budget per expert
-            if (seen >= 2 && impl->expert_bytes + per_expert_bytes < impl->expert_budget) {
-                bool loaded_ok = true;
-                for (int k = 0; k < 3; ++k) {
-                    if (impl->experts.find(expert_key(il, ex, k)) == impl->experts.end()) {
-                        const ResidentW* dummy = nullptr;
-                        if (!impl->get_or_load_expert(impl->model, il, ex, k, dummy)) {
-                            loaded_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if (loaded_ok && impl->has_all_slices(il, ex)) {
-                    gpu_idx.push_back(static_cast<int>(i));
-                    wg[i] = &impl->experts.at(expert_key(il, ex, 0)).w;
-                    wu[i] = &impl->experts.at(expert_key(il, ex, 1)).w;
-                    wd[i] = &impl->experts.at(expert_key(il, ex, 2)).w;
-                    cpu_idx.pop_back();
-                } else {
-                    impl->misses += 3;
-                }
-            } else {
-                impl->misses += 3;
-            }
+            cpu_idx.push_back(ex);
+            cpu_w.push_back(w);
+            im.misses += 3;
         }
     }
 
-    // CPU fused path for uncached experts (raw GGUF -> quantized GEMV, parallel)
-    if (!cpu_idx.empty()) {
-        std::vector<int> c_ex;
-        std::vector<float> c_w;
-        for (int i : cpu_idx) {
-            c_ex.push_back(experts[static_cast<std::size_t>(i)]);
-            c_w.push_back(weights[static_cast<std::size_t>(i)]);
+    std::fill(acc_out, acc_out + embd, 0.0f);
+    const bool need_cpu = !cpu_idx.empty();
+    bool gpu_ok = false;
+    const auto tg0 = std::chrono::high_resolution_clock::now();
+    if (!gpu_list.empty()) {
+        im.ensure_gpu_staging(static_cast<std::size_t>(embd), 8);
+        std::vector<std::uint32_t> desc_vec(gpu_list.size() * 8);
+        for (std::size_t i = 0; i < gpu_list.size(); ++i) {
+            const auto& ge = gpu_list[i];
+            desc_vec[i * 8 + 0] = static_cast<std::uint32_t>(ge.g & 0xFFFFFFFFu);
+            desc_vec[i * 8 + 1] = static_cast<std::uint32_t>(ge.g >> 32);
+            desc_vec[i * 8 + 2] = static_cast<std::uint32_t>(ge.u & 0xFFFFFFFFu);
+            desc_vec[i * 8 + 3] = static_cast<std::uint32_t>(ge.u >> 32);
+            desc_vec[i * 8 + 4] = static_cast<std::uint32_t>(ge.d & 0xFFFFFFFFu);
+            desc_vec[i * 8 + 5] = static_cast<std::uint32_t>(ge.d >> 32);
+            desc_vec[i * 8 + 6] = static_cast<std::uint32_t>(ge.ex);
+            float w = ge.w;
+            std::memcpy(&desc_vec[i * 8 + 7], &w, 4);
         }
-        if (!impl->run_expert_layer_cpu(impl->model, il, c_ex, c_w, x, acc_out, embd, n_ff)) {
-            std::cerr << "Qwen4GpuBackend: cpu expert path failed at L" << il << "\n";
-            return false;
-        }
+        for (int k = 0; k < embd; ++k) im.x_host_f16[static_cast<std::size_t>(k)] = f32_to_fp16_bits(x[k]);
+        auto& q = get_sycl_queue();
+        q.memcpy(im.x_dev_f16.data(), im.x_host_f16.data(), static_cast<std::size_t>(embd) * sizeof(std::uint16_t));
+        q.memcpy(im.desc_dev.data(), desc_vec.data(), desc_vec.size() * sizeof(std::uint32_t));
+        kernel_moe_native_f16(
+            static_cast<const std::uint16_t*>(im.x_dev_f16.data()),
+            arena,
+            static_cast<const std::uint32_t*>(im.desc_dev.data()),
+            static_cast<float*>(im.y_dev_f32.data()),
+            gpu_list.size(), static_cast<std::size_t>(embd), static_cast<std::size_t>(n_ff),
+            static_cast<std::uint32_t>(L.g_type), static_cast<std::uint32_t>(L.d_type));
+        gpu_ok = true;
+        ++im.gpu_batches;
+        im.gpu_experts_launched += gpu_list.size();
+    }
+    if (trace) {
+        const auto tg1 = std::chrono::high_resolution_clock::now();
+        im.t_gpu_launch_ms += std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+    }
+    if (il == 0 && im.verbose && trace) {
+        std::cout << "  [MoE] hits=" << im.hits << " misses=" << im.misses
+                  << " resident=" << im.raw_resident_experts << " promotes=" << im.promotes
+                  << " swaps=" << im.swaps << " ram_hit=" << im.ram_hits
+                  << " ram_miss=" << im.ram_misses
+                  << " gpu_launch_ms=" << im.t_gpu_launch_ms
+                  << " gpu_sync_ms=" << im.gpu_trace_ms
+                  << " n_sync=" << im.total_sync_calls
+                  << " gdn_h2d_ms=" << im.t_gdn_h2d_ms
+                  << " gdn_kern_ms=" << im.t_gdn_kernel_ms << "\n";
+        im.gpu_trace_ms = 0.0;
+        im.t_gpu_launch_ms = 0.0;
+        im.total_sync_calls = 0;
+        im.t_gdn_h2d_ms = 0.0;
+        im.t_gdn_kernel_ms = 0.0;
     }
 
-    // GPU batched path for cached experts
-    if (!gpu_idx.empty()) {
-        const std::size_t gn = gpu_idx.size();
-        const std::size_t nff = static_cast<std::size_t>(n_ff);
-        std::vector<std::vector<float>> gates(gn, std::vector<float>(nff));
-        std::vector<std::vector<float>> ups(gn, std::vector<float>(nff));
-        std::vector<std::vector<float>> acts(gn, std::vector<float>(nff));
-        std::vector<std::vector<float>> downs(gn, std::vector<float>(static_cast<std::size_t>(embd)));
+    if (need_cpu) {
+        ++im.cpu_batches;
+        if (!im.run_cpu_microbatch(il, cpu_idx, cpu_w, x, acc_out, embd, n_ff)) return false;
+    }
 
-        std::vector<Qwen4LinearJob> gu_jobs;
-        gu_jobs.reserve(gn * 2);
-        for (std::size_t j = 0; j < gn; ++j) {
-            const std::size_t i = static_cast<std::size_t>(gpu_idx[j]);
-            Qwen4LinearJob jg;
-            jg.layer = il; jg.expert = experts[i]; jg.kind = 0; jg.x = x;
-            jg.in_dim = static_cast<std::size_t>(embd); jg.out_dim = nff; jg.y = gates[j].data();
-            Qwen4LinearJob ju = jg; ju.kind = 1; ju.y = ups[j].data();
-            gu_jobs.push_back(std::move(jg));
-            gu_jobs.push_back(std::move(ju));
+    if (gpu_ok) {
+        const auto ts0 = std::chrono::high_resolution_clock::now();
+        im.y_dev_f32.device_to_host(im.y_host_f32.data(), static_cast<std::size_t>(embd) * sizeof(float));
+        for (int d = 0; d < embd; ++d) acc_out[d] += im.y_host_f32[static_cast<std::size_t>(d)];
+        const auto ts1 = std::chrono::high_resolution_clock::now();
+        if (trace) {
+            const double dms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+            im.gpu_trace_ms += dms;
+            im.moe_ms_acc += dms;
+            ++im.total_sync_calls;
+            ++im.moe_syncs_acc;
         }
-        if (!impl->run_batch(impl->model, gu_jobs)) return false;
-        for (std::size_t j = 0; j < gn; ++j) {
-            for (std::size_t d = 0; d < nff; ++d) {
-                const float g = gates[j][d];
-                acts[j][d] = (g / (1.0f + std::exp(-g))) * ups[j][d];
-            }
-        }
-        std::vector<Qwen4LinearJob> d_jobs;
-        d_jobs.reserve(gn);
-        for (std::size_t j = 0; j < gn; ++j) {
-            const std::size_t i = static_cast<std::size_t>(gpu_idx[j]);
-            Qwen4LinearJob jd;
-            jd.layer = il; jd.expert = experts[i]; jd.kind = 2; jd.x = acts[j].data();
-            jd.in_dim = nff; jd.out_dim = static_cast<std::size_t>(embd); jd.y = downs[j].data();
-            d_jobs.push_back(std::move(jd));
-        }
-        if (!impl->run_batch(impl->model, d_jobs)) return false;
-        for (std::size_t j = 0; j < gn; ++j) {
-            const std::size_t i = static_cast<std::size_t>(gpu_idx[j]);
-            const float w = weights[i];
-            for (int d = 0; d < embd; ++d) {
-                acc_out[d] += w * downs[j][static_cast<std::size_t>(d)];
-            }
-        }
+    }
+    if (trace) {
+        const auto t_layer1 = std::chrono::high_resolution_clock::now();
+        im.layer_hits_last = gpu_list.size();
+        im.layer_misses_last = cpu_idx.size();
+        im.layer_ms_last = std::chrono::duration<double, std::milli>(t_layer1 - t_layer0).count();
     }
     return true;
 }
 
 std::size_t Qwen4GpuBackend::resident_bytes() const { return impl_->resident_total; }
-std::size_t Qwen4GpuBackend::expert_cache_bytes() const { return impl_->expert_bytes; }
+std::size_t Qwen4GpuBackend::expert_cache_bytes() const { return impl_->raw_arena_used; }
 std::size_t Qwen4GpuBackend::expert_misses() const { return impl_->misses; }
 std::size_t Qwen4GpuBackend::expert_hits() const { return impl_->hits; }
 

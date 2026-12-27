@@ -91,6 +91,18 @@ void transcode_gguf_to_bmg_q4(GGMLType type, const std::uint8_t* raw, std::size_
 void gemv_gguf_quant(GGMLType type, const std::uint8_t* raw, std::size_t rows, std::size_t cols,
                      const float* x, float* y, int n_threads = 1);
 
+// Pre-quantized Q8_K activation vector (K-quant blocks of 256: int8 values + float scale +
+// per-32-element int8 sums) for reusing one quantized activation across many K-quant rows.
+struct Q8KVec {
+    std::vector<std::int8_t> q;
+    std::vector<float> d;
+    std::vector<std::int32_t> bsum;
+};
+// Quantize x[cols] (cols % 256 == 0) into Q8_K blocks.
+void quantize_q8k_vec(const float* x, std::size_t cols, Q8KVec& out);
+// Single row dot product against a pre-quantized Q8_K activation (Q4_K/Q5_K/Q6_K/IQ4_XS).
+float dot_gguf_q8k_row(GGMLType type, const std::uint8_t* row_raw, std::size_t cols, const Q8KVec& qx);
+
 void dequantize_matrix_bmg_q4(const QuantizedQ4& q, float* out);
 
 // BMG-Q3: Group-32 symmetric INT3 in SOA layout (3 uint32_t words = 12 bytes per group)

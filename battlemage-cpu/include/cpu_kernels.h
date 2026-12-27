@@ -149,6 +149,7 @@ public:
     bool is_qwen4() const { return qwen4_.valid; }
     const Qwen4Config& qwen4_config() const { return qwen4_; }
     const std::string& architecture() const { return arch_; }
+    const std::string& gguf_path() const { return gguf_path_; }
 
     // Range read: raw quantized bytes / dequantized F32 rows for any tensor (incl. huge paged PLE table)
     bool load_tensor_raw_range(const std::string& name, std::uint64_t byte_offset,
@@ -174,6 +175,7 @@ private:
     bool rope_neox_ = false;
     std::vector<float> rope_freqs_;
     std::string arch_ = "llama";
+    std::string gguf_path_;
     Qwen4Config qwen4_;
 };
 

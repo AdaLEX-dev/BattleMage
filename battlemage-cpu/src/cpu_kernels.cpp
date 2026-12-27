@@ -182,6 +182,7 @@ Model::Model() = default;
 Model::~Model() = default;
 
 bool Model::load_from_gguf(const std::string& path) {
+    gguf_path_ = path;
     reader_ = std::make_unique<GGUFReader>();
     if (!reader_->load(path)) {
         std::cerr << "Model: failed to load GGUF " << path << "\n";
@@ -493,6 +494,18 @@ bool Model::load_tensor_f32_rows(const std::string& name, std::uint64_t row_star
     }
     if ((cols % bs) != 0) return false;
     const std::uint64_t row_bytes = (cols / bs) * bb;
+    TensorInfo slice = ti;
+    slice.dims = {static_cast<std::int64_t>(row_count), static_cast<std::int64_t>(cols)};
+    Tensor tmp;
+    // Prefer the zero-copy memory-mapped pointer: avoids open/seek/read per call.
+    if (const std::uint8_t* p = reader_->tensor_raw_ptr(
+            static_cast<std::size_t>(idx), row_start * row_bytes,
+            static_cast<std::size_t>(row_count * row_bytes))) {
+        if (!dequantize_tensor(slice, p, tmp)) return false;
+        out.resize(static_cast<std::size_t>(row_count * cols));
+        std::memcpy(out.data(), tmp.data(), out.size() * sizeof(float));
+        return true;
+    }
     std::vector<std::uint8_t> raw;
     if (!reader_->load_tensor_raw_range(static_cast<std::size_t>(idx),
                                         row_start * row_bytes,
@@ -500,9 +513,6 @@ bool Model::load_tensor_f32_rows(const std::string& name, std::uint64_t row_star
                                         raw)) {
         return false;
     }
-    TensorInfo slice = ti;
-    slice.dims = {static_cast<std::int64_t>(row_count), static_cast<std::int64_t>(cols)};
-    Tensor tmp;
     if (!dequantize_tensor(slice, raw.data(), tmp)) return false;
     out.resize(static_cast<std::size_t>(row_count * cols));
     std::memcpy(out.data(), tmp.data(), out.size() * sizeof(float));
