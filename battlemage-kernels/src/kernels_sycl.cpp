@@ -4963,6 +4963,35 @@ void kernel_hc_mix_final_f32(const float* xn, const float* gate, float* mixed, i
     });
 }
 
+void kernel_hc_xn_f32_f16(const float* res_hc, const float* w_norm,
+                          float* xn_f32, std::uint16_t* xn_f16,
+                          int hc, int embd, float eps) {
+    auto& q = get_sycl_queue();
+    auto* xn16 = reinterpret_cast<sycl::half*>(xn_f16);
+    // One work-group per stream, 256 threads.
+    constexpr std::size_t WG = 256;
+    q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<std::size_t>(hc) * WG),
+                                     sycl::range<1>(WG)),
+                   [=](sycl::nd_item<1> item) {
+        const int s = static_cast<int>(item.get_group(0));
+        const std::size_t tid = item.get_local_id(0);
+        const float* xs = res_hc + static_cast<std::size_t>(s) * embd;
+        const float* ws = w_norm + static_cast<std::size_t>(s) * embd;
+        float* yf = xn_f32 + static_cast<std::size_t>(s) * embd;
+        float ss = 0.0f;
+        for (int i = static_cast<int>(tid); i < embd; i += static_cast<int>(WG)) {
+            ss += xs[i] * xs[i];
+        }
+        ss = sycl::reduce_over_group(item.get_group(), ss, sycl::plus<float>());
+        const float inv = 1.0f / sycl::sqrt(ss / static_cast<float>(embd) + eps);
+        for (int i = static_cast<int>(tid); i < embd; i += static_cast<int>(WG)) {
+            const float v = xs[i] * inv * ws[i];
+            yf[i] = v;
+            xn16[static_cast<std::size_t>(s) * embd + i] = static_cast<sycl::half>(v);
+        }
+    });
+}
+
 void kernel_gdn_prep_f32(const float* qkvz, const float* ba, const float* conv_w,
                          float* hist, const float* dt, const float* a,
                          float* qn, float* kn, float* v_conv, float* beta, float* gate,

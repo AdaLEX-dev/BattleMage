@@ -307,6 +307,13 @@ void kernel_hc_mix_f32(const float* res_hc, const float* w_norm, const float* w_
                        const float* w_up, float* mixed, float* inject,
                        int hc, int embd, int hc_lr, bool has_inject, float eps);
 
+// Hyper-connections helper kernels (device-side pieces of the fused HC mix):
+// xn_f16[hc*embd] = fp16(res_hc[s,i] * w_norm[s,i] / sqrt(mean(res_hc[s]^2) + eps));
+// xn_f32[hc*embd] = f32 of the same value (for the final mix).
+void kernel_hc_xn_f32_f16(const float* res_hc, const float* w_norm,
+                          float* xn_f32, std::uint16_t* xn_f16,
+                          int hc, int embd, float eps);
+
 // Gated DeltaNet full prep step on device (conv1d + silu + beta/gate + L2 norms + hist update):
 //   qkvz: [qkvz_rows] (qkv_dim + z_dim), ba: [2*n_v] (beta then alpha),
 //   conv_w: [conv_channels, d_conv], hist: [d_conv-1, conv_channels] updated in place,

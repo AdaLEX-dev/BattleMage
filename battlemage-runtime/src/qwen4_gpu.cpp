@@ -317,11 +317,15 @@ struct Qwen4GpuBackend::Impl {
     std::size_t qsa_in_cap = 0, qsa_mask_cap = 0, qsa_out_cap = 0;
     std::size_t qsa_max_tok = 0;
 
-    // HC fused-mix staging buffers (reused across layers).
-    Buffer hc_x_f16, hc_x_f32, hc_down_out, hc_lo_f16, hc_inject, hc_gate_out, hc_mixed;
+    // HC merged-mix staging buffers (reused across layers).
+    Buffer hc_res_dev, hc_x_f16, hc_x_f32, hc_down_out, hc_lo_f16, hc_inject, hc_gate_out, hc_mixed;
     std::size_t hc_cap_hc = 0, hc_cap_embd = 0, hc_cap_lr = 0, hc_cap_total = 0;
-    std::vector<std::uint16_t> hc_x16_host;
     std::vector<float> hc_inject_host, hc_mixed_host;
+    // Cached device copies of host-side w_norm vectors per prefix (hc_attn_/hc_ffn_/output_hc_).
+    std::unordered_map<std::string, std::unique_ptr<Buffer>> hc_norm_dev;
+    // Cached resolved pointers for HC up/down ResidentW per prefix (avoid map lookups each call).
+    struct HcWeights { const ResidentW* down = nullptr; const ResidentW* up = nullptr; };
+    std::unordered_map<std::string, HcWeights> hc_cache;
 
     std::unique_ptr<ExpertPool> pool;
 
@@ -964,6 +968,8 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
         if (v > 0) im.ram_budget = static_cast<std::size_t>(v) * 1024ull * 1024ull;
     }
     im.resident.clear();
+    im.hc_cache.clear();
+    im.hc_norm_dev.clear();
     im.layer_slots.clear();
     im.raw_arena.reset();
     im.raw_arena_size = 0;
@@ -1448,24 +1454,38 @@ bool Qwen4GpuBackend::hc_mix_step(const std::string& prefix, const float* res_hc
                                   const float* w_norm, const float* w_down, const float* w_up,
                                   bool has_inject, int hc, int embd, int hc_lr, float eps,
                                   float* mixed, float* inject) {
-    (void)w_down; (void)w_up;
     Impl& im = *impl_;
-    const std::string down_name = has_inject ? (prefix + "down_inject.weight")
-                                             : (prefix + "down.weight");
-    const std::string up_name = prefix + "up.weight";
-    auto it_d = im.resident.find(down_name);
-    auto it_u = im.resident.find(up_name);
-    if (it_d == im.resident.end() || it_u == im.resident.end()) return false;
-    const ResidentW& wd = it_d->second;
-    const ResidentW& wu = it_u->second;
+    // Resolve weights once per prefix.
+    auto hc_it = im.hc_cache.find(prefix);
+    const ResidentW* wd_p = nullptr;
+    const ResidentW* wu_p = nullptr;
+    if (hc_it == im.hc_cache.end()) {
+        const std::string down_name = has_inject ? (prefix + "down_inject.weight")
+                                                 : (prefix + "down.weight");
+        const std::string up_name = prefix + "up.weight";
+        auto it_d = im.resident.find(down_name);
+        auto it_u = im.resident.find(up_name);
+        if (it_d == im.resident.end() || it_u == im.resident.end()) return false;
+        Impl::HcWeights hw;
+        hw.down = &it_d->second;
+        hw.up = &it_u->second;
+        im.hc_cache.emplace(prefix, hw);
+        wd_p = hw.down;
+        wu_p = hw.up;
+    } else {
+        wd_p = hc_it->second.down;
+        wu_p = hc_it->second.up;
+    }
+    const ResidentW& wd = *wd_p;
+    const ResidentW& wu = *wu_p;
     const std::size_t hc_dim = static_cast<std::size_t>(hc) * static_cast<std::size_t>(embd);
     const std::size_t n_total = static_cast<std::size_t>(hc_lr) + (has_inject ? static_cast<std::size_t>(hc) : 0);
     if (wd.rows != n_total || wd.cols != hc_dim || wu.rows != hc_dim || wu.cols != static_cast<std::size_t>(hc_lr))
         return false;
 
-    // 1. Host: compute xn = per-stream rmsnorm(res) * w_norm (f32), also convert to f16.
     if (im.hc_cap_hc < static_cast<std::size_t>(hc) || im.hc_cap_embd < static_cast<std::size_t>(embd) ||
         im.hc_cap_lr < static_cast<std::size_t>(hc_lr) || im.hc_cap_total < n_total) {
+        im.hc_res_dev = Buffer(hc_dim * sizeof(float));
         im.hc_x_f16 = Buffer(hc_dim * sizeof(std::uint16_t));
         im.hc_x_f32 = Buffer(hc_dim * sizeof(float));
         im.hc_down_out = Buffer(n_total * sizeof(float));
@@ -1473,7 +1493,6 @@ bool Qwen4GpuBackend::hc_mix_step(const std::string& prefix, const float* res_hc
         im.hc_inject = Buffer(static_cast<std::size_t>(hc) * sizeof(float));
         im.hc_gate_out = Buffer(hc_dim * sizeof(float));
         im.hc_mixed = Buffer(static_cast<std::size_t>(embd) * sizeof(float));
-        im.hc_x16_host.resize(hc_dim);
         im.hc_inject_host.resize(static_cast<std::size_t>(hc));
         im.hc_mixed_host.resize(static_cast<std::size_t>(embd));
         im.hc_cap_hc = static_cast<std::size_t>(hc);
@@ -1481,21 +1500,25 @@ bool Qwen4GpuBackend::hc_mix_step(const std::string& prefix, const float* res_hc
         im.hc_cap_lr = static_cast<std::size_t>(hc_lr);
         im.hc_cap_total = n_total;
     }
-    std::vector<float> xn(hc_dim);
-    for (int s = 0; s < hc; ++s) {
-        const float* xs = res_hc + static_cast<std::size_t>(s) * embd;
-        float* ys = xn.data() + static_cast<std::size_t>(s) * embd;
-        const float* ws = w_norm + static_cast<std::size_t>(s) * embd;
-        double ss = 0.0;
-        for (int i = 0; i < embd; ++i) ss += static_cast<double>(xs[i]) * xs[i];
-        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(embd)) + eps);
-        for (int i = 0; i < embd; ++i) ys[i] = xs[i] * inv * ws[i];
+    // Upload w_norm once per prefix (host pointer changes per layer; key includes layer index
+    // which is embedded in prefix for layers, so each prefix maps to a stable host vector).
+    auto nit = im.hc_norm_dev.find(prefix);
+    if (nit == im.hc_norm_dev.end() ||
+        nit->second->size() < hc_dim * sizeof(float)) {
+        auto buf = std::make_unique<Buffer>(hc_dim * sizeof(float));
+        buf->host_to_device(w_norm, hc_dim * sizeof(float));
+        im.hc_norm_dev[prefix] = std::move(buf);
+        nit = im.hc_norm_dev.find(prefix);
     }
-    for (std::size_t i = 0; i < hc_dim; ++i) im.hc_x16_host[i] = f32_to_fp16_bits(xn[i]);
+    const float* w_norm_dev = static_cast<const float*>(nit->second->data());
 
     auto& q = get_sycl_queue();
-    q.memcpy(im.hc_x_f16.data(), im.hc_x16_host.data(), hc_dim * sizeof(std::uint16_t));
-    q.memcpy(im.hc_x_f32.data(), xn.data(), hc_dim * sizeof(float));
+    q.memcpy(im.hc_res_dev.data(), res_hc, hc_dim * sizeof(float));
+    // 1. xn = per-stream rmsnorm(res) * w_norm -> f32 + f16, entirely on device.
+    kernel_hc_xn_f32_f16(static_cast<const float*>(im.hc_res_dev.data()), w_norm_dev,
+                         static_cast<float*>(im.hc_x_f32.data()),
+                         static_cast<std::uint16_t*>(im.hc_x_f16.data()),
+                         hc, embd, eps);
     // 2. down projection (xn @ w_down^T) -> [n_total] f32
     kernel_linear_q4_f16_f32(
         static_cast<const std::uint16_t*>(im.hc_x_f16.data()),

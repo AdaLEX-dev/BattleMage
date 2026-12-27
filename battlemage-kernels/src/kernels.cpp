@@ -960,6 +960,12 @@ void kernel_hc_mix_final_f32(const float* xn, const float* gate, float* mixed, i
     (void)xn; (void)gate; (void)mixed; (void)hc; (void)embd;
 }
 
+void kernel_hc_xn_f32_f16(const float* res_hc, const float* w_norm,
+                          float* xn_f32, std::uint16_t* xn_f16,
+                          int hc, int embd, float eps) {
+    (void)res_hc; (void)w_norm; (void)xn_f32; (void)xn_f16; (void)hc; (void)embd; (void)eps;
+}
+
 void kernel_gdn_prep_f32(const float* qkvz, const float* ba, const float* conv_w,
                          float* hist, const float* dt, const float* a,
                          float* qn, float* kn, float* v_conv, float* beta, float* gate,
