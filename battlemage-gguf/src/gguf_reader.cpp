@@ -483,6 +483,8 @@ bool GGUFReader::load_files(const std::vector<std::string>& paths) {
     file_path_ = paths.empty() ? std::string() : paths[0];
     meta_ = GGUFMeta{};
     shards_.clear();
+    mappings_.clear();
+    mappings_ready_.store(false, std::memory_order_release);
     file_size_ = 0;
     alignment_ = 32;
 
@@ -668,13 +670,18 @@ const std::uint8_t* GGUFReader::tensor_raw_ptr(std::size_t tensor_idx, std::uint
     const auto& ti = meta_.tensors[tensor_idx];
     if (byte_offset > ti.size_bytes || len > ti.size_bytes - byte_offset) return nullptr;
     if (ti.shard >= shards_.size()) return nullptr;
-    // Lazily memory-map all shards on first use
-    if (mappings_.size() != shards_.size()) {
-        mappings_.clear();
-        mappings_.resize(shards_.size());
-        for (std::size_t i = 0; i < shards_.size(); ++i) {
-            mappings_[i] = std::make_unique<MappedShard>();
-            mappings_[i]->open(shards_[i].path, shards_[i].file_size);
+    // Lazily memory-map all shards on first use (thread-safe; called from parallel
+    // embedding gather / T4 transcode pool / promoter threads).
+    if (!mappings_ready_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(mappings_mu_);
+        if (!mappings_ready_.load(std::memory_order_relaxed)) {
+            mappings_.clear();
+            mappings_.resize(shards_.size());
+            for (std::size_t i = 0; i < shards_.size(); ++i) {
+                mappings_[i] = std::make_unique<MappedShard>();
+                mappings_[i]->open(shards_[i].path, shards_[i].file_size);
+            }
+            mappings_ready_.store(true, std::memory_order_release);
         }
     }
     const auto& m = mappings_[ti.shard];

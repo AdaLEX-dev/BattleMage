@@ -150,6 +150,7 @@ public:
     const Qwen4Config& qwen4_config() const { return qwen4_; }
     const std::string& architecture() const { return arch_; }
     const std::string& gguf_path() const { return gguf_path_; }
+    std::uint64_t gguf_total_size() const;
 
     // Range read: raw quantized bytes / dequantized F32 rows for any tensor (incl. huge paged PLE table)
     bool load_tensor_raw_range(const std::string& name, std::uint64_t byte_offset,

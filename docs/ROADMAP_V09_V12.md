@@ -1,4 +1,6 @@
-# Battlemage Master Roadmap: `v0.9.0 → v1.2.0` (Qwen4-35B-A3B Focus)
+# Battlemage Historical Engineering Roadmap: `v0.9.0 → v1.2.0` (Qwen4-35B-A3B Focus)
+
+> **Doc index:** [`docs/README.md`](README.md) · Current master roadmap (Phases 1–9): [`roadmap.md`](roadmap.md) · Detailed Qwen4 checklist: [`qwen4-roadmap.md`](qwen4-roadmap.md)
 
 > **Status:** `v0.9.8` (Layer-Major XMX Prefill) is verified on Arc B580 (`experimental`), beating ArcAngel's `1,056.0 tok/s` public prefill target with **`1,158–1,184 tok/s`** (`3.21–3.28 s` TTFT, exact `COBALT-HERON-4827` needle retrieval, `6.1 GiB` peak host RAM) on 3,798-token warm 4K prompts, and `216.5 tok/s` (`17.54 s`, `11.7 GiB` peak RAM) fully cold with `BATTLEMAGE_BMG_CACHE=0`. Includes XMX GDN WY (`1,794 → 425–432 ms`), direct-global XMX QSA FlashAttention (`529 → 211–227 ms`), paired-tile grouped XMX MoE, Layer-Major dedup (`dup=0`), adaptive up-to-5,120 MiB pinned spillover + direct DMA + async overlapped disk I/O, and token/PLE dedup. Warm 16-tok decode held at `124.41 tok/s` median of medians (peak `129.23`). Stretch 1,500–2,000+ tok/s and Phase C (`v1.0.0`) remain next.
 

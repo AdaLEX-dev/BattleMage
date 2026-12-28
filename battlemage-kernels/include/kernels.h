@@ -575,6 +575,24 @@ void kernel_qsa_attention_batch_f32(float* kcache, float* vcache, std::size_t ma
                                     std::uint16_t* out_gated_f16,
                                     int M, std::size_t pos0,
                                     int n_heads, int n_kv, int hd);
+// Phase C (v1.0.0): Quantized QSA KV-Q8 batch append + attention.
+// k_code/v_code: [max_tok, kv_dim] int8; k_scale/v_scale: [max_tok, n_kv * (hd/G)] fp16.
+void kernel_qsa_attention_batch_q8(std::int8_t* k_code, std::int8_t* v_code,
+                                   std::uint16_t* k_scale, std::uint16_t* v_scale,
+                                   std::size_t max_tok,
+                                   const float* q_norm, const float* k_new, const float* v_new,
+                                   const float* gate_q, const std::uint8_t* keep_mask,
+                                   std::uint16_t* out_gated_f16,
+                                   int M, std::size_t pos0,
+                                   int n_heads, int n_kv, int hd);
+void kernel_qsa_attention_step_q8(std::int8_t* k_code, std::int8_t* v_code,
+                                  std::uint16_t* k_scale, std::uint16_t* v_scale,
+                                  std::size_t max_tok,
+                                  const float* q_norm, const float* k_new, const float* v_new,
+                                  const float* gate_q, const std::uint8_t* keep_mask,
+                                  float* out_gated, std::size_t pos,
+                                  std::size_t n_heads, std::size_t n_kv, std::size_t hd,
+                                  std::uint16_t* out_gated_f16, const std::int64_t* pos_dev);
 
 void kernel_ple_post_batch_f32(const float* key, const float* value,
                                const float* hist_in, float* hist_out,

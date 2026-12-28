@@ -1329,6 +1329,324 @@ void test_qwen4_chunked_prefill_parity() {
     set_env("BATTLEMAGE_V095_ARGMAX", "1");
     set_env("BATTLEMAGE_V095_PLE_OVERLAP", "1");
 }
+
+void test_qwen4_kv_q8_and_topk() {
+    std::cout << "[Test 9] QSA KV-Q8 & parallel high-context top-k parity...\n";
+    auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            dot += double(a[i]) * double(b[i]);
+            na += double(a[i]) * double(a[i]);
+            nb += double(b[i]) * double(b[i]);
+        }
+        if (na == 0.0 && nb == 0.0) return 1.0;
+        if (na == 0.0 || nb == 0.0) return 0.0;
+        return dot / std::sqrt(na * nb);
+    };
+    auto check_finite = [](const std::vector<float>& v) {
+        for (float x : v) BM_CHECK(std::isfinite(x));
+    };
+    auto f16_to_f32_vec = [](const std::vector<std::uint16_t>& h) {
+        std::vector<float> out(h.size());
+        for (std::size_t i = 0; i < h.size(); ++i) out[i] = fp16_bits_to_f32(h[i]);
+        return out;
+    };
+
+    std::mt19937 rng(42123);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    // 1) Batch KV-Q8 vs FP32 across hd=32 (partial group <64), hd=64, hd=256, M=17, pos0=13,
+    //    with/without keep_mask, plus extreme scales (0, 1e-7, 50.0).
+    auto run_batch_case = [&](int n_heads, int n_kv, int hd, bool use_mask, bool extremes) {
+        const int M = 17;
+        const std::size_t pos0 = 13;
+        const std::size_t max_tok = pos0 + M + 8;
+        const std::size_t q_dim = static_cast<std::size_t>(n_heads) * hd;
+        const std::size_t kv_dim = static_cast<std::size_t>(n_kv) * hd;
+        const std::size_t ng = (static_cast<std::size_t>(hd) + 63u) / 64u;
+        const std::size_t scale_per_tok = static_cast<std::size_t>(n_kv) * ng;
+
+        std::vector<float> k_init(pos0 * kv_dim, 0.0f), v_init(pos0 * kv_dim, 0.0f);
+        std::vector<float> q_in(M * q_dim), k_new(M * kv_dim), v_new(M * kv_dim), gate(M * q_dim);
+        for (auto& x : k_init) x = nd(rng) * 0.8f;
+        for (auto& x : v_init) x = nd(rng) * 0.8f;
+        for (auto& x : q_in) x = nd(rng) * 0.7f;
+        for (auto& x : k_new) x = nd(rng) * 0.8f;
+        for (auto& x : v_new) x = nd(rng) * 0.8f;
+        for (auto& x : gate) x = nd(rng) * 0.5f;
+        if (extremes) {
+            // Test zero row, tiny 1e-7 row, and large 50.0 row.
+            for (std::size_t d = 0; d < static_cast<std::size_t>(hd); ++d) {
+                k_init[0 * kv_dim + d] = 0.0f;
+                v_init[0 * kv_dim + d] = 0.0f;
+                k_init[1 * kv_dim + d] = 1e-7f * (d & 1 ? -1.0f : 1.0f);
+                v_init[1 * kv_dim + d] = 1e-7f;
+                k_new[0 * kv_dim + d] = 50.0f * (d & 1 ? -1.0f : 1.0f);
+                v_new[0 * kv_dim + d] = 50.0f * (d % 3 == 0 ? 1.0f : -0.5f);
+            }
+        }
+        std::vector<std::uint8_t> mask(M * max_tok, 1);
+        if (use_mask) {
+            for (int t = 0; t < M; ++t) {
+                for (std::size_t j = 0; j < pos0 + static_cast<std::size_t>(t); ++j) {
+                    mask[static_cast<std::size_t>(t) * max_tok + j] = ((t + j) % 3 == 0) ? 1 : 0;
+                }
+            }
+        }
+
+        // Seed prefix via batch call for pos0
+        Buffer k_f32(max_tok * kv_dim * sizeof(float)), v_f32(max_tok * kv_dim * sizeof(float));
+        Buffer kc(max_tok * kv_dim), vc(max_tok * kv_dim);
+        Buffer ks(max_tok * scale_per_tok * sizeof(std::uint16_t));
+        Buffer vs(max_tok * scale_per_tok * sizeof(std::uint16_t));
+        Buffer q_pre_d(pos0 * q_dim * sizeof(float)), g_pre_d(pos0 * q_dim * sizeof(float));
+        Buffer k_pre_d(pos0 * kv_dim * sizeof(float)), v_pre_d(pos0 * kv_dim * sizeof(float));
+        Buffer o_pre_d(pos0 * q_dim * sizeof(std::uint16_t));
+        std::vector<float> q_pre(pos0 * q_dim, 0.1f), g_pre(pos0 * q_dim, 0.0f);
+        q_pre_d.host_to_device(q_pre.data(), q_pre.size() * sizeof(float));
+        g_pre_d.host_to_device(g_pre.data(), g_pre.size() * sizeof(float));
+        k_pre_d.host_to_device(k_init.data(), k_init.size() * sizeof(float));
+        v_pre_d.host_to_device(v_init.data(), v_init.size() * sizeof(float));
+        kernel_qsa_attention_batch_f32(static_cast<float*>(k_f32.data()), static_cast<float*>(v_f32.data()),
+                                       max_tok, static_cast<const float*>(q_pre_d.data()),
+                                       static_cast<const float*>(k_pre_d.data()), static_cast<const float*>(v_pre_d.data()),
+                                       static_cast<const float*>(g_pre_d.data()), nullptr,
+                                       static_cast<std::uint16_t*>(o_pre_d.data()),
+                                       static_cast<int>(pos0), 0, n_heads, n_kv, hd);
+        kernel_qsa_attention_batch_q8(static_cast<std::int8_t*>(kc.data()), static_cast<std::int8_t*>(vc.data()),
+                                      static_cast<std::uint16_t*>(ks.data()), static_cast<std::uint16_t*>(vs.data()),
+                                      max_tok, static_cast<const float*>(q_pre_d.data()),
+                                      static_cast<const float*>(k_pre_d.data()), static_cast<const float*>(v_pre_d.data()),
+                                      static_cast<const float*>(g_pre_d.data()), nullptr,
+                                      static_cast<std::uint16_t*>(o_pre_d.data()),
+                                      static_cast<int>(pos0), 0, n_heads, n_kv, hd);
+
+        Buffer q_d(q_in.size() * sizeof(float)), k_d(k_new.size() * sizeof(float)), v_d(v_new.size() * sizeof(float));
+        Buffer g_d(gate.size() * sizeof(float)), m_d(mask.size());
+        Buffer o_ref_d(M * q_dim * sizeof(std::uint16_t)), o_q8_d(M * q_dim * sizeof(std::uint16_t));
+        q_d.host_to_device(q_in.data(), q_in.size() * sizeof(float));
+        k_d.host_to_device(k_new.data(), k_new.size() * sizeof(float));
+        v_d.host_to_device(v_new.data(), v_new.size() * sizeof(float));
+        g_d.host_to_device(gate.data(), gate.size() * sizeof(float));
+        if (use_mask) m_d.host_to_device(mask.data(), mask.size());
+
+        kernel_qsa_attention_batch_f32(static_cast<float*>(k_f32.data()), static_cast<float*>(v_f32.data()),
+                                       max_tok, static_cast<const float*>(q_d.data()),
+                                       static_cast<const float*>(k_d.data()), static_cast<const float*>(v_d.data()),
+                                       static_cast<const float*>(g_d.data()),
+                                       use_mask ? static_cast<const std::uint8_t*>(m_d.data()) : nullptr,
+                                       static_cast<std::uint16_t*>(o_ref_d.data()),
+                                       M, pos0, n_heads, n_kv, hd);
+        kernel_qsa_attention_batch_q8(static_cast<std::int8_t*>(kc.data()), static_cast<std::int8_t*>(vc.data()),
+                                      static_cast<std::uint16_t*>(ks.data()), static_cast<std::uint16_t*>(vs.data()),
+                                      max_tok, static_cast<const float*>(q_d.data()),
+                                      static_cast<const float*>(k_d.data()), static_cast<const float*>(v_d.data()),
+                                      static_cast<const float*>(g_d.data()),
+                                      use_mask ? static_cast<const std::uint8_t*>(m_d.data()) : nullptr,
+                                      static_cast<std::uint16_t*>(o_q8_d.data()),
+                                      M, pos0, n_heads, n_kv, hd);
+        get_sycl_queue().wait();
+
+        std::vector<std::uint16_t> o_ref_h(M * q_dim), o_q8_h(M * q_dim);
+        o_ref_d.device_to_host(o_ref_h.data(), o_ref_h.size() * sizeof(std::uint16_t));
+        o_q8_d.device_to_host(o_q8_h.data(), o_q8_h.size() * sizeof(std::uint16_t));
+        auto o_ref = f16_to_f32_vec(o_ref_h);
+        auto o_q8 = f16_to_f32_vec(o_q8_h);
+        check_finite(o_ref);
+        check_finite(o_q8);
+        const double cs = cos_sim(o_ref, o_q8);
+        double max_abs = 0.0;
+        for (std::size_t i = 0; i < o_ref.size(); ++i) {
+            max_abs = std::max(max_abs, static_cast<double>(std::fabs(o_ref[i] - o_q8[i])));
+        }
+        std::cout << "  [KV-Q8 batch hd=" << hd << " mask=" << use_mask << " ext=" << extremes
+                  << "] cos=" << cs << " max_abs=" << max_abs << "\n";
+        BM_CHECK(cs > 0.999);
+    };
+    run_batch_case(4, 2, 32, false, true);
+    run_batch_case(4, 2, 32, true, false);
+    run_batch_case(4, 2, 64, true, true);
+    run_batch_case(16, 2, 256, true, true);
+
+    // 2) Step KV-Q8 vs FP32 at pos=0..63 and high context pos=1500 (>1024) with sparse mask + pos_dev.
+    {
+        const int n_heads = 4, n_kv = 2, hd = 128;
+        const std::size_t max_tok = 1536;
+        const std::size_t q_dim = static_cast<std::size_t>(n_heads) * hd;
+        const std::size_t kv_dim = static_cast<std::size_t>(n_kv) * hd;
+        const std::size_t ng = (static_cast<std::size_t>(hd) + 63u) / 64u;
+        const std::size_t scale_per_tok = static_cast<std::size_t>(n_kv) * ng;
+        Buffer k_f32(max_tok * kv_dim * sizeof(float)), v_f32(max_tok * kv_dim * sizeof(float));
+        Buffer kc(max_tok * kv_dim), vc(max_tok * kv_dim);
+        Buffer ks(max_tok * scale_per_tok * sizeof(std::uint16_t));
+        Buffer vs(max_tok * scale_per_tok * sizeof(std::uint16_t));
+        Buffer q_d(q_dim * sizeof(float)), k_d(kv_dim * sizeof(float)), v_d(kv_dim * sizeof(float));
+        Buffer g_d(q_dim * sizeof(float)), m_d(max_tok);
+        Buffer o_ref_d(q_dim * sizeof(float)), o_q8_d(q_dim * sizeof(float));
+        Buffer pos_d(sizeof(std::int64_t));
+
+        // Fill 1500 tokens via batch so setup is instant.
+        const std::size_t fill_n = 1500;
+        std::vector<float> q_fill(fill_n * q_dim, 0.1f), g_fill(fill_n * q_dim, 0.0f);
+        std::vector<float> k_fill(fill_n * kv_dim), v_fill(fill_n * kv_dim);
+        for (auto& x : k_fill) x = nd(rng) * 0.5f;
+        for (auto& x : v_fill) x = nd(rng) * 0.5f;
+        {
+            Buffer qf(q_fill.size() * sizeof(float)), gf(g_fill.size() * sizeof(float));
+            Buffer kf(k_fill.size() * sizeof(float)), vf(v_fill.size() * sizeof(float));
+            Buffer of(fill_n * q_dim * sizeof(std::uint16_t));
+            qf.host_to_device(q_fill.data(), q_fill.size() * sizeof(float));
+            gf.host_to_device(g_fill.data(), g_fill.size() * sizeof(float));
+            kf.host_to_device(k_fill.data(), k_fill.size() * sizeof(float));
+            vf.host_to_device(v_fill.data(), v_fill.size() * sizeof(float));
+            kernel_qsa_attention_batch_f32(static_cast<float*>(k_f32.data()), static_cast<float*>(v_f32.data()),
+                                           max_tok, static_cast<const float*>(qf.data()),
+                                           static_cast<const float*>(kf.data()), static_cast<const float*>(vf.data()),
+                                           static_cast<const float*>(gf.data()), nullptr,
+                                           static_cast<std::uint16_t*>(of.data()),
+                                           static_cast<int>(fill_n), 0, n_heads, n_kv, hd);
+            kernel_qsa_attention_batch_q8(static_cast<std::int8_t*>(kc.data()), static_cast<std::int8_t*>(vc.data()),
+                                          static_cast<std::uint16_t*>(ks.data()), static_cast<std::uint16_t*>(vs.data()),
+                                          max_tok, static_cast<const float*>(qf.data()),
+                                          static_cast<const float*>(kf.data()), static_cast<const float*>(vf.data()),
+                                          static_cast<const float*>(gf.data()), nullptr,
+                                          static_cast<std::uint16_t*>(of.data()),
+                                          static_cast<int>(fill_n), 0, n_heads, n_kv, hd);
+            get_sycl_queue().wait();
+        }
+        std::vector<float> q_s(q_dim), k_s(kv_dim), v_s(kv_dim), g_s(q_dim);
+        std::vector<std::uint8_t> mask(max_tok, 0);
+        for (std::size_t t = 0; t <= 1500; ++t) {
+            if (t < 16 || t > 1480 || (t % 73 == 0)) mask[t] = 1;
+        }
+        for (auto& x : q_s) x = nd(rng);
+        for (auto& x : k_s) x = nd(rng);
+        for (auto& x : v_s) x = nd(rng);
+        for (auto& x : g_s) x = nd(rng);
+        q_d.host_to_device(q_s.data(), q_s.size() * sizeof(float));
+        k_d.host_to_device(k_s.data(), k_s.size() * sizeof(float));
+        v_d.host_to_device(v_s.data(), v_s.size() * sizeof(float));
+        g_d.host_to_device(g_s.data(), g_s.size() * sizeof(float));
+        m_d.host_to_device(mask.data(), mask.size());
+
+        for (bool use_pdev : {false, true}) {
+            std::int64_t pv = 1500;
+            pos_d.host_to_device(&pv, sizeof(pv));
+            const std::int64_t* pd = use_pdev ? static_cast<const std::int64_t*>(pos_d.data()) : nullptr;
+            kernel_qsa_attention_step_f32(static_cast<float*>(k_f32.data()), static_cast<float*>(v_f32.data()),
+                                          max_tok, static_cast<const float*>(q_d.data()),
+                                          static_cast<const float*>(k_d.data()), static_cast<const float*>(v_d.data()),
+                                          static_cast<const float*>(g_d.data()),
+                                          static_cast<const std::uint8_t*>(m_d.data()),
+                                          static_cast<float*>(o_ref_d.data()),
+                                          use_pdev ? 0 : 1500, n_heads, n_kv, hd, nullptr, pd);
+            kernel_qsa_attention_step_q8(static_cast<std::int8_t*>(kc.data()), static_cast<std::int8_t*>(vc.data()),
+                                         static_cast<std::uint16_t*>(ks.data()), static_cast<std::uint16_t*>(vs.data()),
+                                         max_tok, static_cast<const float*>(q_d.data()),
+                                         static_cast<const float*>(k_d.data()), static_cast<const float*>(v_d.data()),
+                                         static_cast<const float*>(g_d.data()),
+                                         static_cast<const std::uint8_t*>(m_d.data()),
+                                         static_cast<float*>(o_q8_d.data()),
+                                         use_pdev ? 0 : 1500, n_heads, n_kv, hd, nullptr, pd);
+            get_sycl_queue().wait();
+            std::vector<float> o_ref(q_dim), o_q8(q_dim);
+            o_ref_d.device_to_host(o_ref.data(), q_dim * sizeof(float));
+            o_q8_d.device_to_host(o_q8.data(), q_dim * sizeof(float));
+            check_finite(o_ref);
+            check_finite(o_q8);
+            const double cs = cos_sim(o_ref, o_q8);
+            std::cout << "  [KV-Q8 step pos=1500 pdev=" << use_pdev << "] cos=" << cs << "\n";
+            BM_CHECK(cs > 0.999);
+        }
+    }
+
+    // 3) Parallel top-k (bitonic <=1024 and 4-pass radix >1024 + exact ties!) bit-exact CPU match.
+    auto run_topk_case = [&](std::size_t n_pool, int top_k, bool force_ties) {
+        const int idx_h = 4, idx_dim = 16, kpool = 4;
+        const std::size_t tt = n_pool * kpool + 2;
+        const std::size_t pp = tt - 1;
+        const std::size_t max_tok = tt + 8;
+        std::vector<float> iq(idx_h * idx_dim), ip(n_pool * idx_dim);
+        for (auto& x : iq) x = nd(rng);
+        for (auto& x : ip) x = nd(rng);
+        if (force_ties) {
+            // Make blocks 10..n_pool-10 share a few identical vectors to force exact ties.
+            for (std::size_t b = 10; b + 10 < n_pool; ++b) {
+                const std::size_t src_b = b % 5;
+                std::copy(ip.begin() + static_cast<std::ptrdiff_t>(src_b * idx_dim),
+                          ip.begin() + static_cast<std::ptrdiff_t>((src_b + 1) * idx_dim),
+                          ip.begin() + static_cast<std::ptrdiff_t>(b * idx_dim));
+            }
+        }
+        // CPU reference matching exact float scoring + lowest-index tie-break.
+        const float inv_sd = 1.0f / std::sqrt(static_cast<float>(idx_dim));
+        const std::size_t n_cells = n_pool * kpool;
+        const std::size_t n_top = std::min<std::size_t>(n_pool, static_cast<std::size_t>(top_k) / kpool);
+        std::vector<float> sc(n_pool, 0.0f);
+        for (std::size_t b = 0; b < n_pool; ++b) {
+            float score = 0.0f;
+            for (int h = 0; h < idx_h; ++h) {
+                float dot = 0.0f;
+                for (int d = 0; d < idx_dim; ++d) dot += iq[h * idx_dim + d] * ip[b * idx_dim + d];
+                if (dot > 0.0f) score += dot;
+            }
+            sc[b] = score * inv_sd;
+        }
+        std::vector<std::uint8_t> ref_mask(tt, 0);
+        for (std::size_t c = n_cells; c < tt; ++c) ref_mask[c] = 1;
+        ref_mask[pp] = 1;
+        if (top_k < static_cast<int>(n_cells) && n_top > 0) {
+            std::vector<std::size_t> order(n_pool);
+            for (std::size_t b = 0; b < n_pool; ++b) order[b] = b;
+            std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                return sc[a] > sc[b];
+            });
+            for (std::size_t k = 0; k < n_top; ++k) {
+                const std::size_t best = order[k];
+                for (int m = 0; m < kpool; ++m) ref_mask[best * kpool + m] = 1;
+            }
+        } else {
+            std::fill(ref_mask.begin(), ref_mask.end(), 1);
+        }
+
+        Buffer iq_d(iq.size() * sizeof(float)), ip_d(ip.size() * sizeof(float));
+        Buffer sc_d((n_pool + 64) * sizeof(float)), mask_d(max_tok);
+        iq_d.host_to_device(iq.data(), iq.size() * sizeof(float));
+        ip_d.host_to_device(ip.data(), ip.size() * sizeof(float));
+
+        // Step kernel
+        kernel_qsa_index_topk_mask_f32(static_cast<const float*>(iq_d.data()),
+                                       static_cast<const float*>(ip_d.data()),
+                                       static_cast<std::uint8_t*>(mask_d.data()),
+                                       static_cast<float*>(sc_d.data()),
+                                       pp, max_tok, idx_h, idx_dim, kpool, top_k, nullptr);
+        get_sycl_queue().wait();
+        std::vector<std::uint8_t> got(tt);
+        mask_d.device_to_host(got.data(), tt);
+        std::size_t diff_step = 0;
+        for (std::size_t i = 0; i < tt; ++i) if (got[i] != ref_mask[i]) ++diff_step;
+
+        // Batch kernel (M=1 at pos0=pp)
+        get_sycl_queue().memset(mask_d.data(), 0, max_tok).wait();
+        kernel_qsa_index_topk_mask_batch_f32(static_cast<const float*>(iq_d.data()),
+                                             static_cast<const float*>(ip_d.data()),
+                                             static_cast<std::uint8_t*>(mask_d.data()),
+                                             static_cast<float*>(sc_d.data()),
+                                             1, pp, max_tok, n_pool, idx_h, idx_dim, kpool, top_k);
+        get_sycl_queue().wait();
+        mask_d.device_to_host(got.data(), tt);
+        std::size_t diff_batch = 0;
+        for (std::size_t i = 0; i < tt; ++i) if (got[i] != ref_mask[i]) ++diff_batch;
+
+        std::cout << "  [topk n_pool=" << n_pool << " top_k=" << top_k << " ties=" << force_ties
+                  << "] diff_step=" << diff_step << " diff_batch=" << diff_batch << "\n";
+        BM_CHECK(diff_step == 0);
+        BM_CHECK(diff_batch == 0);
+    };
+    run_topk_case(64, 128, false);
+    run_topk_case(949, 2048, false);
+    run_topk_case(3000, 2048, true);
+}
 #endif
 
 } // namespace
@@ -1345,6 +1663,7 @@ int main() {
         test_qwen4_bmg_cache();
         test_qwen4_graph_vs_eager_parity();
         test_qwen4_chunked_prefill_parity();
+        test_qwen4_kv_q8_and_topk();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;

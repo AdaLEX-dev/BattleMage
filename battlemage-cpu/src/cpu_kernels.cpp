@@ -460,6 +460,10 @@ const std::uint8_t* Model::tensor_raw_ptr(const std::string& name, std::uint64_t
     return reader_->tensor_raw_ptr(static_cast<std::size_t>(idx), byte_offset, len);
 }
 
+std::uint64_t Model::gguf_total_size() const {
+    return reader_ ? static_cast<std::uint64_t>(reader_->file_size()) : 0ull;
+}
+
 bool Model::load_tensor_f32_rows(const std::string& name, std::uint64_t row_start,
                                  std::uint64_t row_count, std::vector<float>& out) const {
     if (!reader_) return false;

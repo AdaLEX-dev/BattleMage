@@ -1,0 +1,32 @@
+# BattleTendency Baking Recipe (`NemoChonk-Nano-95B-A7B`)
+
+> **Status:** Planned for Phase 4. **Do not start implementation** until Phase 3 transcripts exist. Model: Mistral 5 Nano / `NemoChonk-Nano-95B-A7B-Preview` custom `.bmg` build.
+
+---
+
+## 1. Chosen Path: Path B (Dense Trunk + Calibrated Low-Bit Experts)
+
+- **Base architecture:** `NemoChonk-Nano-95B-A7B` (44 blocks, `d_model=3,072`, 3 residual streams, 32 × 3-step GDP mixers, 8 sparse MQA layers, 28 shortcut latent MoEs `3,072 ↔ 768` with 512 routed top-10 + 1 shared, 4 dense MLPs, 262,144 vocab, compressed MTP drafter).
+- **Target size on disk:** ~**35 GB**.
+
+### 1.1 Exact Patched Dense Trunk (`CreeJee Arm H4`)
+
+- Combine **`Heretic-Uncensored`** + orthogonal **`Concise v2`** into the exact patched dense trunk: all **312 exact patched dense trunk matrices** from `CreeJee Arm H4`.
+- **Critical freeze rule:** Keep `w_decay` and `w_beta` **frozen on all 32 `w_gdp_in` tensors**.
+- Use the **full trunk weights** (not just the rank-64 LoRA).
+- Reference for pure **72-writer abliteration**: `OpenUncensored` `abliteration_edit.safetensors`.
+
+### 1.2 Routed-Expert Calibration & Mixed-Precision
+
+- Calibrate routed-expert importance using **Phase 3 transcripts** (coding, Rust/SYCL, JSON tool calling, RE).
+- Keep **hot code experts in Q4**; quantize **cold experts to `GSQ-RCO` / low-bit**.
+- **Vision encoder:** Skip Pixtral vision encoder (text/code deployment only).
+- **MTP drafter:** Prefer **compressed 1.08–1.80 GB** MTP drafter over the 3.53 GB `Q8_0` variant.
+- **Mandatory verification gates:**
+  1. Re-verify activation drift on 2-bit experts against FP16/reference baseline.
+  2. Verify MTP draft acceptance rate and lossless exactness.
+  3. Verify `--effort low|high|max` behavior.
+
+### 1.3 Optional Path A Cross-Check
+
+- Only if useful: run a parser/sanity check on **`Enpora` Seraph `Hybrid 179` (34.9 GiB)** to validate the `.bmg` conversion/parser before committing Path B.

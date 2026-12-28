@@ -1,5 +1,7 @@
 # Battlemage Memory Map & Binary Formats
 
+> **Doc index:** [`docs/README.md`](README.md) · Master roadmap: [`roadmap.md`](roadmap.md) · Qwen4 checklist: [`qwen4-roadmap.md`](qwen4-roadmap.md)
+
 > **Status:** Verified `v0.9.8` Arc B580 measurements with contiguous FP16 GDN state pool (30.0 MiB), dual-bank ping-pong state/snapshot pools, double-buffered `.bmgq4` warm-fill, 5,280-slot expert VRAM arena + 8-slot scratch ring, adaptive 16 GB-safe pinned host spillover pool (up to 5,120 MiB / 3,034 slots), and Layer-Major full-prompt prefill (`QSA` KV grows 1.5× + 512 aligned; 512-token internal activation tiles while holding the full-prompt residual `[N, 4, 2048]` = 118.7 MiB at 3,798 tokens; peak host RAM 5.7–6.1 GiB warm and 11.7 GiB fully cold 4K prefill).
 
 ---

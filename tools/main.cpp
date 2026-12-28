@@ -70,6 +70,7 @@ void write_env_flags_json(std::ostream& os) {
         "BATTLEMAGE_EXPERT_USAGE",
         "BATTLEMAGE_GDN_WY_SCALAR",
         "BATTLEMAGE_QSA_XMX",
+        "BATTLEMAGE_QSA_KV_Q8",
         "BATTLEMAGE_V095_ARGMAX",
         "BATTLEMAGE_GDN_FP32_STATE",
         "BATTLEMAGE_MOE_CBIAS",

@@ -1,10 +1,12 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <fstream>
 #include <battlemage/tensor.h>
 
@@ -152,6 +154,8 @@ private:
     GGUFMeta meta_;
     std::vector<GGUFShardInfo> shards_;
     mutable std::vector<std::unique_ptr<MappedShard>> mappings_;
+    mutable std::mutex mappings_mu_;
+    mutable std::atomic<bool> mappings_ready_{false};
     std::size_t file_size_ = 0;
     std::uint64_t alignment_ = 32;
     std::streampos tensor_data_start_ = 0;
