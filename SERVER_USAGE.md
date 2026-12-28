@@ -9,13 +9,13 @@ Global cross-project rules live in `F:/Programming/AGENTS.md`; session prompt li
 
 ## 1. Server Overview
 
-- **Public address:** https://foccidant.pages.dev (`hq-server 3.9.10`, Cloudflare Pages `foccidant-v2` edge gate → HTTP/2 quick tunnel → always-on laptop `NB-22-01-00042` running a passwordless `hq` session across unattended reboots).
+- **Public address:** https://foccidant.pages.dev (`hq-server 3.9.11`, Cloudflare Pages `foccidant-v2` edge gate → HTTP/2 quick tunnel → always-on laptop `NB-22-01-00042` running a passwordless `hq` session across unattended reboots).
 - **Battlemage repo UI:** https://foccidant.pages.dev/handoff/Battlemage (`D:\git\Battlemage.git`, default branch `experimental`).
 - **Clone URL (Member+ or admin auth required; visitors get `401`):** `https://foccidant.pages.dev/git/Battlemage.git`
 - **All repos:** https://foccidant.pages.dev/handoff
 - **Live laptop monitor:** https://foccidant.pages.dev/sites/laptop-status/
-- **Kiosk status page:** `http://127.0.0.1:8787/status` (local kiosk) — remote `/status` is admin-only (hq-server 3.9.10).
-- **Public frontdoor, single login & tiers (3.9.10):** landing `/` has one `Log in` link, smooth-scroll buttons and a gated `Proceed to the Fortress →` button; `/tiers` lists pricing (Member $9/mo, Fortress Patron $29/mo, Inner Circle $199/mo invite) with cart and `POST /api/orders`; `/login` is the ONE login page (API key `focc_...` auto-detects tier; credentials admin/root only); `/proceed` gates protected pages (`visitor` → `/login?next=/proceed`, Member → `/handoff`, Patron/Admin/Root → `/home`).
+- **Kiosk status page:** `http://127.0.0.1:8787/status` (local kiosk) — remote `/status` is admin-only (hq-server 3.9.11).
+- **Public frontdoor, single login & tiers (3.9.11):** landing `/` has one `Log in` link, smooth-scroll buttons and a gated `Proceed to the Fortress →` button; `/tiers` lists pricing (Member $9/mo, Fortress Patron $29/mo, Inner Circle $199/mo invite) with cart and `POST /api/orders`; `/login` is the ONE login page (API key `focc_...` auto-detects tier; credentials admin/root only); `/proceed` gates protected pages (`visitor` → `/login?next=/proceed`, Member → `/handoff`, Patron/Admin/Root → `/home`).
 
 ---
 
@@ -82,7 +82,7 @@ python3 F:/ProgrammingToolsLocal/hq.py login --force
 ## 5. Monitoring, APIs & Repo Metadata
 
 - **Live telemetry JSON (public, zero secrets):**
-  - `GET https://foccidant.pages.dev/api/live-status` — battery/AC, CPU/RAM, disks, Wi-Fi RSSI, HTTP/2 tunnel, boot history, mesh peers, WarHorse status.
+  - `GET https://foccidant.pages.dev/api/live-status` — battery/AC, CPU/RAM, disks, Wi-Fi RSSI, HTTP/2 tunnel, boot history, mesh peers, boot history.
   - `GET https://foccidant.pages.dev/healthz` — `{ok, version, host, uptime_h, boot_seq, boot_id, os_boot_time, console_user, tunnel_url}`.
 - **Python `urllib` gotcha:** Cloudflare blocks the default `Python-urllib` user-agent with HTTP `403`. Always pass a custom `User-Agent` header (e.g., `{"User-Agent": "battlemage-hq/1.0"}`).
 - **Repo UI & description:** `/handoff/Battlemage` renders full Markdown READMEs, branch switching, dirs-first file sizes, and a line-numbered code viewer. Admins can edit the repository description inline (`POST /handoff/Battlemage/desc`).
