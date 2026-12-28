@@ -173,6 +173,9 @@ struct SYCLContext {
     std::unique_ptr<sycl::queue> queue;
     void* scratch_ptr = nullptr;
     std::size_t scratch_bytes = 0;
+    std::size_t scratch_offset = 0;
+    bool scratch_bump = false;
+    std::size_t scratch_bump_off = 0;
 
     SYCLContext() {
         auto gpus = collect_preferred_gpus();
@@ -247,23 +250,75 @@ void* get_sycl_scratch(std::size_t bytes) {
     if (!ctx.available || !ctx.queue) {
         throw std::runtime_error("get_sycl_scratch: no usable SYCL GPU");
     }
+    if (ctx.scratch_bump) {
+        const std::size_t off = (ctx.scratch_bump_off + 255u) & ~std::size_t(255u);
+        const std::size_t end = off + bytes;
+        if (end > ctx.scratch_bytes) {
+            throw std::runtime_error("get_sycl_scratch: graph scratch reserve exceeded");
+        }
+        ctx.scratch_bump_off = end;
+        return static_cast<void*>(static_cast<std::uint8_t*>(ctx.scratch_ptr) + off);
+    }
     if (bytes == 0) {
         return ctx.scratch_ptr;
     }
-    if (bytes > ctx.scratch_bytes) {
+    const std::size_t total = ctx.scratch_offset + bytes;
+    if (total > ctx.scratch_bytes) {
         ctx.queue->wait_and_throw();
         if (ctx.scratch_ptr) {
             sycl::free(ctx.scratch_ptr, *ctx.queue);
             ctx.scratch_ptr = nullptr;
             ctx.scratch_bytes = 0;
         }
-        ctx.scratch_ptr = sycl::malloc_device(bytes, *ctx.queue);
+        ctx.scratch_ptr = sycl::malloc_device(total, *ctx.queue);
         if (!ctx.scratch_ptr) {
             throw std::runtime_error("get_sycl_scratch: sycl::malloc_device failed");
         }
-        ctx.scratch_bytes = bytes;
+        ctx.scratch_bytes = total;
     }
-    return ctx.scratch_ptr;
+    return static_cast<void*>(static_cast<std::uint8_t*>(ctx.scratch_ptr) + ctx.scratch_offset);
+}
+
+std::size_t set_sycl_scratch_offset(std::size_t offset_bytes) {
+    auto& ctx = get_context();
+    const std::size_t prev = ctx.scratch_offset;
+    ctx.scratch_offset = offset_bytes;
+    return prev;
+}
+
+void ensure_sycl_scratch_capacity(std::size_t bytes) {
+    auto& ctx = get_context();
+    if (!ctx.available || !ctx.queue || bytes <= ctx.scratch_bytes) return;
+    ctx.queue->wait_and_throw();
+    if (ctx.scratch_ptr) {
+        sycl::free(ctx.scratch_ptr, *ctx.queue);
+        ctx.scratch_ptr = nullptr;
+        ctx.scratch_bytes = 0;
+    }
+    ctx.scratch_ptr = sycl::malloc_device(bytes, *ctx.queue);
+    if (!ctx.scratch_ptr) {
+        throw std::runtime_error("ensure_sycl_scratch_capacity: sycl::malloc_device failed");
+    }
+    ctx.scratch_bytes = bytes;
+}
+
+std::size_t sycl_scratch_capacity() {
+    auto& ctx = get_context();
+    return ctx.scratch_bytes;
+}
+
+void sycl_scratch_begin_bump(std::size_t reserve_bytes) {
+    auto& ctx = get_context();
+    if (!ctx.available || !ctx.queue) return;
+    ensure_sycl_scratch_capacity(reserve_bytes);
+    ctx.scratch_bump_off = 0;
+    ctx.scratch_bump = true;
+}
+
+std::size_t sycl_scratch_end_bump() {
+    auto& ctx = get_context();
+    ctx.scratch_bump = false;
+    return ctx.scratch_bump_off;
 }
 
 std::vector<std::unique_ptr<Device>> enumerate_sycl_devices() {

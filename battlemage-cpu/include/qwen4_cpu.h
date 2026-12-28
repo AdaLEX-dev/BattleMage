@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -120,6 +121,87 @@ public:
     virtual bool moe_layer_step(int /*il*/, const float* /*cur*/, int /*embd*/, int /*n_ff*/,
                                 int /*n_ff_sh*/, float /*lam*/, int /*prot*/,
                                 float* /*out*/) { return false; }
+
+    // v0.9.5 zero-sync QSA layer: HC mix -> Q/K/V/idx projections -> GPU prep/norm/mRoPE/top-k
+    // -> GPU QSA attention -> attn_out linear -> HC combine. Leaves `hc_res_dev` updated with
+    // ZERO host syncs. Returns false to fall back to the per-step path.
+    virtual bool qsa_full_dev_step(int /*il*/, std::int64_t /*pos*/,
+                                   const float* /*hc_norm*/,
+                                   const float* /*idx_k_norm*/, const float* /*idx_q_norm*/,
+                                   const float* /*attn_q_norm*/, const float* /*attn_k_norm*/,
+                                   int /*hc*/, int /*embd*/, int /*hc_lr*/,
+                                   int /*n_heads*/, int /*n_kv*/, int /*hd*/,
+                                   int /*idx_h*/, int /*idx_dim*/, int /*kpool*/, int /*top_k*/,
+                                   int /*rope_dim*/, float /*rope_theta*/, float /*eps*/) {
+        return false;
+    }
+
+    // v0.9.5 GPU PLE full step: runs ple_key/ple_value linears and PLE post-processing
+    // (norm/dot/conv/residual add) entirely on device, keeping `res_hc` on GPU (zero sync).
+    virtual bool ple_full_dev_step(int /*il*/, const float* /*emb*/,
+                                   const float* /*norm_key*/, const float* /*norm_query*/,
+                                   const float* /*norm_conv*/, const float* /*conv_w*/,
+                                   int /*hc*/, int /*embd*/, int /*n_heads*/, int /*head_dim*/,
+                                   float /*eps*/, int /*ngram*/, int /*kern*/,
+                                   bool /*first_token*/) {
+        return false;
+    }
+
+    // v0.9.5 GPU greedy argmax LM head: runs output HC mix + LM head + GPU argmax and
+    // transfers only 1 int32 (4 bytes) to host.
+    virtual bool output_hc_lm_argmax_dev_step(const float* /*hc_norm*/, int /*hc*/, int /*embd*/,
+                                              int /*hc_lr*/, float /*eps*/, int /*vocab*/,
+                                              std::int32_t* /*out_token*/) {
+        return false;
+    }
+
+    // v0.9.5 zero-sync position & rollback hooks.
+    virtual void set_token_pos(std::int64_t /*pos*/) {}
+    virtual void reset_backend_state() {}
+    virtual bool snapshot_recurrent_state() { return false; }
+    virtual bool restore_recurrent_state() { return false; }
+    virtual bool take_and_clear_moe_miss_flag() { return false; }
+    virtual void set_force_safe_moe(bool /*force*/) {}
+    // v0.9.5 GPU PLE embedding gather (parallel mmap/dequant without running linears).
+    virtual bool ple_gather_emb(const std::int64_t* /*rows*/, int /*n_heads*/, int /*head_dim*/,
+                                float* /*emb_out*/) { return false; }
+    virtual bool ple_gpu_enabled() const { return false; }
+
+    // v0.9.5 whole-token SYCL command_graph capture/replay hooks.
+    // Flow:
+    //   1) After at least one eager full-GPU token warms all buffers (mark_graph_buffers_warmed()),
+    //      graph_can_capture() returns true.
+    //   2) graph_begin_capture(...) starts recording; normal layer loop records kernels;
+    //      graph_end_capture() finalizes the executable graph.
+    //   3) graph_launch_and_wait(...) executes the graph for the current token inputs and
+    //      reports whether any MoE expert was missing (requiring safe rollback + fallback).
+    //   4) For subsequent tokens: graph_prepare_token(...) + graph_set_ple_input(...) +
+    //      graph_launch_and_wait(...).
+    virtual bool graph_enabled() const { return false; }
+    virtual bool graph_is_recording() const { return false; }
+    virtual bool graph_can_replay(bool /*argmax_mode*/, std::int64_t /*pos*/, float /*lam*/,
+                                  int /*prot*/, int /*hc*/, int /*embd*/, int /*hc_lr*/,
+                                  int /*vocab*/) const { return false; }
+    virtual bool graph_can_capture(std::int64_t /*pos*/, int /*vocab*/) const { return false; }
+    virtual bool graph_begin_capture(bool /*argmax_mode*/, float /*lam*/, int /*prot*/,
+                                     int /*hc*/, int /*embd*/, int /*hc_lr*/, int /*vocab*/,
+                                     std::int64_t /*pos*/) { return false; }
+    virtual bool graph_end_capture() { return false; }
+    virtual void graph_abort_capture() {}
+    virtual bool graph_prepare_token(const float* /*emb*/, int /*hc*/, int /*embd*/,
+                                     std::int64_t /*pos*/) { return false; }
+    virtual bool graph_set_ple_input(int /*il*/, const float* /*emb*/, std::size_t /*n_floats*/) {
+        return false;
+    }
+    virtual bool graph_launch_and_wait(bool /*argmax_mode*/, bool& had_miss) {
+        had_miss = false;
+        return false;
+    }
+    virtual void graph_commit_usage() {}
+    virtual void graph_invalidate() {}
+    virtual void mark_graph_buffers_warmed() {}
+    virtual const float* graph_last_logits(std::size_t* /*n*/) const { return nullptr; }
+    virtual std::int32_t graph_last_argmax() const { return -1; }
 };
 
 // Complete CPU reference implementation for Qwen4 (qwen4exp) inference:
@@ -148,6 +230,16 @@ public:
                  int seq_id = 0,
                  std::vector<float>* all_logits = nullptr,
                  bool verbose = false);
+
+    // Single-token forward that returns greedy argmax token directly when GPU argmax is
+    // available (avoids 1 MB logits D2H). Falls back to full logits + CPU argmax otherwise.
+    bool forward_token_argmax(int seq_id, std::int32_t token,
+                              std::span<float> logits, std::int32_t& out_token);
+
+    // Single-token forward core; when `argmax_out` is non-null and `skip_logits` is true,
+    // attempts GPU argmax LM head to avoid downloading all vocab logits.
+    bool forward_token_impl(int seq_id, std::int32_t token, std::vector<float>& logits,
+                            bool verbose, std::int32_t* argmax_out);
 
     const Qwen4Config& config() const { return cfg_; }
     void set_linear_backend(Qwen4LinearBackend* backend);
@@ -196,6 +288,8 @@ private:
                        std::vector<float>& out) const;
     void ple_layer(const LayerWeights& lw, SeqState& st, int il,
                    std::int32_t token, std::vector<float>& res_hc) const;
+    void compute_ple_rows(const SeqState& st, std::int32_t token,
+                          std::vector<std::int64_t>& rows) const;
 
     SeqState& ensure_seq(int seq_id);
 
@@ -206,6 +300,12 @@ private:
     mutable std::vector<float> head_hc_norm_, head_hc_up_, head_hc_down_;
     mutable bool head_hc_loaded_ = false;
     std::map<int, SeqState> seqs_;
+    // Cached runtime env knobs (parsed once in init()).
+    float moe_lam_ = 0.2f;
+    int moe_prot_ = 5;
+    bool timing_enabled_ = false;
+    bool use_gpu_argmax_ = true;
+    int graph_cooldown_ = 0; // adaptive hysteresis: eager tokens left after a graph miss
 };
 
 } // namespace battlemage

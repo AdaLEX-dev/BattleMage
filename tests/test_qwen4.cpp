@@ -714,6 +714,169 @@ void test_qwen4_bmg_cache() {
     set_env("BATTLEMAGE_EXPERT_USAGE", "0");
     std::filesystem::remove_all(cache_dir, ec);
 }
+
+void test_qwen4_graph_vs_eager_parity() {
+    std::cout << "=== Test 7: Qwen4 SYCL command_graph vs Eager & GPU Argmax Parity ===\n";
+    if (!has_sycl_gpu()) {
+        std::cout << "No SYCL GPU available; skipping.\n";
+        return;
+    }
+    const auto set_env = [](const char* k, const char* v) {
+#ifdef _WIN32
+        _putenv_s(k, v);
+#else
+        setenv(k, v, 1);
+#endif
+    };
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto path = dir / "battlemage_tiny_qwen4_graph.gguf";
+    TinyDims D;
+    D.embd = 64; D.n_heads = 2; D.n_kv = 1; D.head_dim = 32;
+    D.n_expert = 4; D.n_used = 2; D.n_ff = 32; D.n_ff_sh = 32;
+    D.d_conv = 4; D.hv = 32; D.n_k = 2; D.n_v = 4;
+    D.idx_h = 2; D.idx_dim = 32; D.idx_top_k = 4; D.kpool = 4;
+    D.hc = 2; D.hc_lr = 32; D.rope_dim = 16;
+    D.ple_kernel = 4; D.ple_ngram = 3; D.ple_heads_per_ngram = 2; D.ple_head_dim = 16; D.ple_eos = 2;
+
+    std::vector<KV> kvs;
+    std::vector<TEntry> ts;
+    build_tiny_qwen4(D, kvs, ts);
+    write_gguf(path, kvs, ts);
+
+    const std::vector<std::int32_t> toks = {1, 5, 12, 7, 3, 9, 4, 11, 2, 6};
+
+    set_env("BATTLEMAGE_EXPERT_USAGE", "0");
+    set_env("BATTLEMAGE_MOE_CBIAS", "0");
+    set_env("BATTLEMAGE_BMG_CACHE", "0");
+    set_env("BATTLEMAGE_V095_GRAPH", "0");
+
+    std::vector<float> eager_logits;
+    {
+        Runtime rt_e;
+        rt_e.set_use_gpu(true);
+        BM_CHECK(rt_e.load_model(path.string()));
+        std::vector<float> warm;
+        BM_CHECK(rt_e.forward_tokens(toks, warm));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BM_CHECK(rt_e.forward_tokens(toks, warm));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BM_CHECK(rt_e.forward_tokens(toks, eager_logits));
+    }
+
+    set_env("BATTLEMAGE_V095_GRAPH", "1");
+    set_env("BATTLEMAGE_V095_ARGMAX", "1");
+
+    std::vector<float> graph_logits1, graph_logits2;
+    {
+        Runtime rt_g;
+        rt_g.set_use_gpu(true);
+        BM_CHECK(rt_g.load_model(path.string()));
+        std::vector<float> warm;
+        BM_CHECK(rt_g.forward_tokens(toks, warm));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BM_CHECK(rt_g.forward_tokens(toks, warm));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BM_CHECK(rt_g.forward_tokens(toks, graph_logits1));
+        BM_CHECK(rt_g.forward_tokens(toks, graph_logits2)); // replay across reset_sequence(0)
+    }
+
+    BM_CHECK(eager_logits.size() == graph_logits1.size());
+    float max_diff = 0.0f;
+    float reset_diff = 0.0f;
+    for (std::size_t i = 0; i < eager_logits.size(); ++i) {
+        BM_CHECK(std::isfinite(graph_logits1[i]));
+        BM_CHECK(std::isfinite(graph_logits2[i]));
+        max_diff = std::max(max_diff, std::fabs(graph_logits1[i] - eager_logits[i]));
+        reset_diff = std::max(reset_diff, std::fabs(graph_logits2[i] - graph_logits1[i]));
+    }
+
+    // Verify 2-stage GPU argmax inside command_graph matches argmax(logits) on every step.
+    {
+        set_env("BATTLEMAGE_V095_GRAPH", "1");
+        set_env("BATTLEMAGE_V095_ARGMAX", "1");
+        Runtime rt_a;
+        rt_a.set_use_gpu(true);
+        BM_CHECK(rt_a.load_model(path.string()));
+        std::vector<float> warm;
+        BM_CHECK(rt_a.forward_tokens(toks, warm));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BM_CHECK(rt_a.forward_tokens(toks, warm));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+        const int sid_a = rt_a.create_sequence();
+        std::vector<std::int32_t> argmax_seq;
+        const std::vector<std::int32_t> prefix = {1, 5, 12, 7};
+        // Feed prefix via forward_batch_paged_argmax? Use single-token steps from pos 0 to stay on sid_a.
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+            BatchStepInput bi;
+            bi.seq_ids = {sid_a};
+            bi.token_chunks = {{prefix[i]}};
+            std::vector<std::int32_t> next_ids;
+            BM_CHECK(rt_a.forward_batch_paged_argmax(bi, next_ids));
+            BM_CHECK(next_ids.size() == 1);
+            if (i + 1 == prefix.size()) argmax_seq.push_back(next_ids[0]);
+        }
+        std::int32_t cur_tok = argmax_seq.back();
+        for (int s = 0; s < 5; ++s) {
+            BatchStepInput bi;
+            bi.seq_ids = {sid_a};
+            bi.token_chunks = {{cur_tok}};
+            std::vector<std::int32_t> next_ids;
+            BM_CHECK(rt_a.forward_batch_paged_argmax(bi, next_ids));
+            BM_CHECK(next_ids.size() == 1);
+            cur_tok = next_ids[0];
+            argmax_seq.push_back(cur_tok);
+        }
+
+        // Compare against eager full-logits argmax step-by-step.
+        set_env("BATTLEMAGE_V095_GRAPH", "0");
+        set_env("BATTLEMAGE_V095_ARGMAX", "0");
+        Runtime rt_ref;
+        rt_ref.set_use_gpu(true);
+        BM_CHECK(rt_ref.load_model(path.string()));
+        BM_CHECK(rt_ref.forward_tokens(toks, warm));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BM_CHECK(rt_ref.forward_tokens(toks, warm));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        const int sid_r = rt_ref.create_sequence();
+        std::vector<std::int32_t> ref_seq;
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+            BatchStepInput bi;
+            bi.seq_ids = {sid_r};
+            bi.token_chunks = {{prefix[i]}};
+            std::vector<std::vector<float>> out_l;
+            BM_CHECK(rt_ref.forward_batch_paged(bi, out_l));
+            BM_CHECK(out_l.size() == 1 && out_l[0].size() == static_cast<std::size_t>(D.vocab));
+            if (i + 1 == prefix.size()) {
+                ref_seq.push_back(static_cast<std::int32_t>(
+                    std::distance(out_l[0].begin(), std::max_element(out_l[0].begin(), out_l[0].end()))));
+            }
+        }
+        std::int32_t ref_tok = ref_seq.back();
+        for (int s = 0; s < 5; ++s) {
+            BatchStepInput bi;
+            bi.seq_ids = {sid_r};
+            bi.token_chunks = {{ref_tok}};
+            std::vector<std::vector<float>> out_l;
+            BM_CHECK(rt_ref.forward_batch_paged(bi, out_l));
+            BM_CHECK(out_l.size() == 1 && out_l[0].size() == static_cast<std::size_t>(D.vocab));
+            ref_tok = static_cast<std::int32_t>(
+                std::distance(out_l[0].begin(), std::max_element(out_l[0].begin(), out_l[0].end())));
+            ref_seq.push_back(ref_tok);
+        }
+        BM_CHECK(argmax_seq == ref_seq);
+    }
+
+    std::cout << "Qwen4 graph vs eager: max_diff=" << max_diff
+              << " reset_diff=" << reset_diff << "\n";
+    BM_CHECK(max_diff < 1e-4f);
+    BM_CHECK(reset_diff < 1e-5f);
+
+    set_env("BATTLEMAGE_V095_GRAPH", "1");
+    set_env("BATTLEMAGE_V095_ARGMAX", "1");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
 #endif
 
 } // namespace
@@ -728,6 +891,7 @@ int main() {
 #ifdef BATTLEMAGE_USE_SYCL
         test_qwen4_gpu_parity();
         test_qwen4_bmg_cache();
+        test_qwen4_graph_vs_eager_parity();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;

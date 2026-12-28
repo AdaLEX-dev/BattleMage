@@ -1,6 +1,6 @@
 # Battlemage Architecture Reference
 
-> **Status:** `v0.9.0` is verified and committed on `experimental`. Includes zero-waste CPU layer load, parallel `.bmgq4` disk caches (`BMGR0001`/`BMGE0001`), VRAM 8-slot scratch ring inside `raw_arena`, 16 GB-safe pinned host spillover pool, and 4-tier MoE expert streaming. See [`HANDOFF.MD`](../HANDOFF.MD) for verified benchmarks and next steps.
+> **Status:** `v0.9.5` is verified on Arc B580 (`experimental`). Adds zero-sync `SYCL command_graph` replay with adaptive miss hysteresis, GPU-side MoE routing + `dyn_hc` (`ROWS_PER_SG=2`, FP16 `act`), lean 3-kernel HC mix (`HC3=1`), contiguous FP16 GDN state pool, fused QSA prep/mask, 2-stage multi-WG GPU argmax, `PrefetchVirtualMemory` zero-wakeup PLE gather, and double-buffered warm-fill. See [`HANDOFF.MD`](../HANDOFF.MD) for verified benchmarks.
 
 Battlemage is a from-scratch C++20 LLM inference engine targeting **Intel Arc Battlemage (`bmg-g21`, Xe2-HPG)** discrete GPUs via oneAPI Level Zero / SYCL and ESIMD XMX kernels.
 
@@ -63,10 +63,14 @@ All public kernel entry points live in [`battlemage-kernels/include/kernels.h`](
 | `kernel_hc_mix_final_f32` / `_f16` | Final weighted mix across `hc` streams (optional FP32 output pointer + FP16 output). |
 | `kernel_hc_combine_f32` | In-place residual combine `res_hc[s,i] += block_out[i] * inject[s]`. |
 | `kernel_gdn_prep_f32` | Causal depthwise `conv1d` + SiLU + `conv_hist` shift (`reset_hist` at `pos==0`) + beta/gate + L2 Q/K norms. |
-| `kernel_gdn_state_update_f32` | Single-pass in-place recurrent delta-rule update on FP32 state `[n_v, S, S]` (`reset_state` at `pos==0`). |
+| `kernel_hc_wd_post_q4_f16` / `kernel_hc_wu_mix_q4_f16` | Lean 3-kernel HC mix (`HC3=1`, default; `ROWS_PER_SG=2` zero-SLM register reuse for `hc_lr=256`). |
+| `kernel_gdn_state_update_f32` / `_f16_state` | Single-pass in-place recurrent delta-rule update (contiguous FP16 state pool default in `v0.9.5`, opt-out `BATTLEMAGE_GDN_FP32_STATE=1`). |
 | `kernel_gdn_norm_gate_f16` | Per-head RMSNorm + `sigmoid(z)` gate → FP16 activation for `ssm_out`. |
+| `kernel_qsa_prep_norm_f32` / `kernel_qsa_index_topk_mask_f32` | Single-WG fused QSA prep/norm & parallel packed `u64` top-k mask (`cap_tok <= 1024`). |
 | `kernel_qsa_attention_step_f32` | Device-resident QSA KV append + masked causal GQA attention + `sigmoid(gate_q)` → optional FP16 output. |
-| `kernel_moe_bmg_q4_f16` | Descriptor-driven `BMG-Q4` routed expert FFN executor over `raw_arena` byte offsets (shared by VRAM resident slots & scratch ring). |
+| `kernel_moe_router_topk_desc` | GPU-side MoE router top-8 with single packed `u64` max reduction and sticky host miss flag. |
+| `kernel_moe_bmg_q4_f16` / `_dyn_hc` | Descriptor-driven `BMG-Q4` routed expert executor (`_dyn_hc` uses `ROWS_PER_SG=2` Phase 1 & 2, FP16 `act` scratch, fused shared expert + HC combine). |
+| `kernel_argmax_f32_single` | 2-stage parallel multi-WG GPU argmax (`min(64, ceil_div(vocab, 256))` WGs; opt-out `BATTLEMAGE_V095_ARGMAX=0`). |
 | `kernel_moe_shexp_swiglu_f16` | Shared expert SwiGLU activation → FP16. |
 | `kernel_moe_combine_share_f32` / `kernel_moe_combine_f32` | Combines routed MoE output with sigmoid-gated shared expert (null-safe for CPU-only misses). |
 | `kernel_add_inplace_f32` | In-place vector add (`moe_out_dev += moe_cpu_dev` for hybrid GPU+CPU miss overlap). |

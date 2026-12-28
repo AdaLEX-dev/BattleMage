@@ -1,6 +1,6 @@
 # Battlemage Master Roadmap: `v0.9.0 → v1.2.0` (Qwen4-35B-A3B Focus)
 
-> **Status:** `v0.9.0` is verified and pushed on `experimental`. Phases 2–6 (`v0.9.5 → v1.2.0`) are next.
+> **Status:** `v0.9.5` (Phase 2 — Zero-Sync + Command-Graph Decode Pipeline) is verified on Arc B580 (`experimental`). Phase 3 (`v1.0.0`) is next.
 
 ---
 
@@ -24,7 +24,8 @@
 | **Battlemage `v0.8.0`** *(Arc B580, verified)* | **58.0 tok/s avg / 85.5–95.0 tok/s peak** | 17.4–26.1 tok/s | 5,280 VRAM slots, 475 resident, `hc=0 ms`, `gpu_batch=1/tok`, ~53 syncs/tok |
 | **LocalMaxxer** *(user target benchmark)* | ~41 tok/s *(surpassed!)* | — | Usage-weighted residency bias inspired `BATTLEMAGE_MOE_CBIAS` |
 | **Battlemage `v0.9.0`** *(verified, Arc B580)* | **96.2 tok/s peak / 54.2 warm 40t / 47.0 long 96t** | **10.8–33.0 tok/s** | Startup `~42 s → ~7.3–10.8 s` (cache); TTFT `12 s → 188–209 ms`; `-5 GB RAM`; 4-tier spillover + `.bmgq4` caches; 8/8 CPU & 10/10 SYCL tests |
-| **Battlemage `v0.9.5`** *(planned)* | target **135–165 tok/s** | — | Zero-sync decode + `command_graph` + `ROWS_PER_SG=2` MoE |
+| **Battlemage `v0.9.5`** *(verified, Arc B580)* | **113.1–113.3 tok/s warm 16t / 88.4 tok/s 40t / 67.9 tok/s chat** | **35.3 tok/s (96t, 297 misses)** | Zero-sync `SYCL command_graph`, lean HC3 (+8.8 tok/s), GPU router + `dyn_hc` `ROWS_PER_SG=2`, FP16 GDN, 2-stage GPU argmax, cached `PrefetchVirtualMemory` PLE, double-buffered warm-fill (4.50–4.77 s); 8/8 CPU & 10/10 SYCL tests |
+| **Battlemage `v1.0.0`** *(planned)* | target **150–185 tok/s** | — | `BMG-Q3` SOA expert arena (~6,700+ VRAM slots) + entropy-aware `LocalMaxxer++` |
 | **Battlemage `v1.0.5`** *(planned)* | target **200–300+ tok/s** | — | Native `blk.40` MTP + suffix n-gram + W4A8 verify |
 
 *(Reference engines studied read-only in `references/`: `Strata` [`docs/QWEN4_35B.md`, `qwen4_bmg.hpp`], `Basalt` [`expert_dispatch.hpp`], `llama.cpp` SYCL, `ik_llama.cpp`.)*
@@ -40,13 +41,16 @@
 - [x] **Real Arc B580 `Qwen4-35B-A3B-UD-Q4_K_M` benchmarks**: TTFT `11.5–15 s → 188–209 ms`; resident cache `618 ms` (10× faster); `6,170/10,240` experts cached (`10.4 GiB`); 4-tier spill hits active; 96-tok apples-to-apples `15.0 s → 545 ms` TTFT and `17.4 → 47.0 tok/s` decode; warm peak `96.2 tok/s`.
 - [x] Commit & push `v0.9.0` to HQ `experimental`.
 
-### Phase 2 — `v0.9.5`: Zero-Sync Decode Pipeline *(Target: 135–165 tok/s warm)*
-- [ ] **GPU-side MoE router + device pointer table** (eliminates **~40 host syncs/token** — the single largest remaining latency bottleneck).
-- [ ] **GPU QSA indexer, RMSNorm, and mRoPE** (eliminates remaining **~10 host syncs/token**).
-- [ ] **Hidden Layer-0 PLE prefetch** overlapped with previous token LM head / GPU work.
-- [ ] **GPU argmax** for greedy decode (transfers 4 bytes instead of 248K floats = ~1 MB/tok).
-- [ ] **`SYCL command_graph` replay** for all-resident token steps.
-- [ ] **`ROWS_PER_SG=2` MoE kernel** + fused shared-expert execution + **FP16/BF16 GDN state** (halves GDN state bandwidth from 60 MB to 30 MB/tok across 30 layers).
+### Phase 2 — `v0.9.5`: Zero-Sync + Command-Graph Decode Pipeline *(COMPLETE & VERIFIED)*
+- [x] **GPU-side MoE router + device pointer table** (`kernel_moe_router_topk_desc` with single packed `u64` max reduction + sticky miss flag; unified `kernel_moe_bmg_q4_f16_dyn_hc` with `ROWS_PER_SG=2` Phase 1 & 2 and FP16 `act` scratch).
+- [x] **Fused GPU QSA prep/norm & top-k mask** (`kernel_qsa_prep_norm_f32` single-WG fusion + `kernel_qsa_index_topk_mask_f32` parallel packed `u64` top-k for `cap_tok <= 1024`).
+- [x] **Lean 3-kernel HC mix (`HC3=1`)** (`kernel_hc_wd_post_q4_f16` + `kernel_hc_wu_mix_q4_f16` `ROWS_PER_SG=2` zero-SLM register reuse; +8.8 tok/s vs 5-kernel HC with graph).
+- [x] **2-stage parallel multi-WG GPU argmax** (default on, opt-out `BATTLEMAGE_V095_ARGMAX=0`).
+- [x] **Zero-wakeup cached PLE gather** (dynamic Win32 `PrefetchVirtualMemory` + inline `dequantize_gguf_iq4_nl`; `ple` dropped from `0.63 → 0.29–0.49 ms`).
+- [x] **`SYCL command_graph` replay + adaptive miss hysteresis** (`graph_slots[2]`, `graph_cooldown_=3` running fast eager GPU-router + `dyn_hc` on misses instead of `force_safe_moe`).
+- [x] **Contiguous FP16 GDN state/hist pool** (`kernel_gdn_state_update_f16_state`; opt-out `BATTLEMAGE_GDN_FP32_STATE=1`).
+- [x] **Double-buffered pinned `warm_fill_from_usage()`** overlapping NVMe reads with async H2D `q.memcpy` (`~6.9 s → 4.50–4.77 s` for 6,437 experts).
+- [x] **Verified on Arc B580**: **113.1–113.3 tok/s** warm 16-tok (0 misses, **+49.5%** vs `v0.9.0`'s 75.6–75.8 tok/s), **88.4 tok/s** 40-tok (8 misses), **67.9 tok/s** chat 48-tok, **35.3 tok/s** coherent 96-tok (297 misses); CPU **8/8** (`-Werror`, 0 warnings), SYCL AOT **10/10** (Test 7 graph vs eager + GPU argmax parity).
 
 ### Phase 3 — `v1.0.0`: Precision-by-Temperature Hierarchy *(Target: 150–185 tok/s)*
 - [ ] Coalesced SOA **`BMG-Q3`** expert arena (~`1.31 MiB`/expert → **~6,700+ VRAM slots** in 8.9 GiB, up from 5,280!).

@@ -14,30 +14,36 @@
 
 ---
 
-## NEXT AGENT QUICK-START — v0.9.0 COMPLETE, PROCEED TO v0.9.5 (PHASE 2)
+## NEXT AGENT QUICK-START — v0.9.5 COMPLETE (PHASE 2), PROCEED TO v1.0.0 (PHASE 3)
 
-> **READ THIS FIRST.** `v0.9.0` is verified, committed, and pushed on `experimental`. Both CPU (`8/8`, `-Werror`) and SYCL AOT (`10/10`) test suites pass 100% (`test_qwen4_gpu_parity`: `cos_sim=0.92424`, `reset_diff=0`; `test_qwen4_bmg_cache`: `max_diff=0` exact).
+> **READ THIS FIRST.** `v0.9.5` (Phase 2 — Zero-Sync + `SYCL command_graph` Decode Pipeline) is verified, committed, and pushed on `experimental` (sole remote: Fortress Occidant HQ `hq`). Both CPU (`8/8`, `-Wall -Wextra -Werror`, zero warnings) and SYCL AOT (`10/10`, including Test 7 graph vs eager + GPU argmax parity) pass 100%.
 
-### 1. Verified `v0.9.0` Arc B580 Benchmarks (`Qwen4-35B-A3B-UD-Q4_K_M`, AOT `bmg-g21`)
-- **Zero-waste CPU load + TTFT**: `11.5–15.0 s -> 188–209 ms` (~60–75x faster); frees ~5 GB host RAM.
-- **Disk cache fast boot**: cached `475` resident tensors (`1,241.86 MiB`) load in `560–620 ms` (vs `6,086 ms` first build); `qwen4-experts.bmgq4` caches `6,170/10,240` experts (`10.4 GiB`) with `BMGE0001` index; warm startup `~7.3–10.8 s`.
-- **4-tier expert streaming**: `raw_arena = 8,923.5 MiB` (`5,280` slots + `8` scratch); pinned host spillover pool `2,559.94 MiB` (`1,517` slots); observed `spill_hits=288–1,025` offloading cold misses from CPU AVX2.
-- **Throughput**:
-  - Warm `"The capital of France"` 40 tok: **54.2 tok/s** (partially warm) / **96.2 tok/s** (`9.95–10.97 ms/tok`, 0 misses) when fully VRAM-resident.
-  - 96-tok apples-to-apples GPU memory hierarchy: TTFT `15,032 ms -> 545.5 ms` (hot `421.6 ms`), decode `17.4 -> 47.0 tok/s` (hot `39.9 tok/s`), coherent prose past token 65.
-  - ChatML streaming (`--chat "What is the capital of France?"`, 48 tok): `22.4 tok/s`, clean `"The capital of France is **Paris**."`.
-- **Correctness fix**: Fixed latent `v0.8.0` `ensure_hc_buffers()` bug where `begin_token_res_hc()` did not update `hc_cap_*`, causing `gdn_hc_dev_step` to reallocate and wipe `hc_res_dev` on layer 0 of fresh `Runtime` instances.
-- **Tests**: CPU `build/` **8/8** (`1.73 s`, `-Wall -Wextra -Werror`, zero warnings); SYCL AOT `build-sycl-aot/` **10/10** (`5.32 s`, including `test_qwen4_gpu_parity` and `test_qwen4_bmg_cache`).
+### 1. Verified `v0.9.5` Arc B580 Benchmarks (`Qwen4-35B-A3B-UD-Q4_K_M`, AOT `bmg-g21`)
+- **Warm 16-tok decode (0 misses, `GRAPH=1`, `HC3=1`)**: **113.1–113.3 tok/s** (`15 tok in 132.4–132.6 ms`, `vram_hits=6080`, `cpu_misses=0`; third run showed 105.4 tok/s jitter). **+49.5%** vs `v0.9.0` (75.6–75.8 tok/s back-to-back) and **2.76x** LocalMaxxer (~41 tok/s).
+- **Lean 3-kernel HC mix (`HC3=1`) vs 5-kernel (`HC3=0`)**: **113.3 tok/s** vs **104.5 tok/s** (+8.8 tok/s / +8.4% with `command_graph`).
+- **40-tok with adaptive hysteresis** (`graph_cooldown_=3` fast eager GPU-router + `dyn_hc`): **88.4 tok/s** (`39 tok in 440.9 ms`, `vram_hits=13704`, `spill_hits=48`, `cpu_misses=8`; coherent output, up from 36.4–60.0 tok/s with old `force_safe_moe` rollback).
+- **ChatML 48-tok** (`--chat "What is the capital of France?"`): **67.9 tok/s** (`47 tok in 691.8 ms`, `cpu_misses=44`; coherent output).
+- **96-tok long coherence** (cold prompt): **35.3 tok/s** (`95 tok in 2691.0 ms`, `vram_hits=33238`, `spill_hits=705`, `cpu_misses=297`; coherent prose).
+- **Layer timing breakdown (`GRAPH=0`, `HC3=1`, `BATTLEMAGE_QWEN4_TIMING=1`, `pos=3..18`)**: `ffn=4.15–4.68 ms` (Phase 1 `ROWS_PER_SG=2` restored, FP16 `act`), `attn=2.73–3.76 ms` (`gdn=1.79–2.43 ms`, `qsa=0.94–1.39 ms`), `lm=0.70 ms` (~408 GB/s, 89.5% of Arc B580 GDDR6 peak), `ple=0.29–0.49 ms` (dynamic `PrefetchVirtualMemory` + inline gather, down from 0.63 ms).
+- **Double-buffered startup warm-fill**: **4.50–4.77 s** for `6,437/10,240` cached experts (`5,280` VRAM + `1,157` pinned spill; down from ~6.9 s in `v0.9.0`).
+- **What shipped in `v0.9.5`**:
+  - Zero-sync `SYCL command_graph` capture/replay (`graph_slots[2]` for logits & argmax) with adaptive `graph_cooldown_=3` miss hysteresis (opt-out `BATTLEMAGE_V095_GRAPH=0`).
+  - GPU-side MoE router (`kernel_moe_router_topk_desc`, single packed `u64` max reduction, sticky miss flag) + unified `kernel_moe_bmg_q4_f16_dyn_hc` (`ROWS_PER_SG=2` Phase 1 & 2, FP16 `act` scratch).
+  - Lean 3-kernel HC mix (`kernel_hc_wd_post_q4_f16` + `kernel_hc_wu_mix_q4_f16` with `ROWS_PER_SG=2` zero-SLM register reuse; opt-out `BATTLEMAGE_V095_HC3=0`).
+  - Contiguous FP16 GDN state/hist pool (`kernel_gdn_state_update_f16_state`; opt-out `BATTLEMAGE_GDN_FP32_STATE=1`).
+  - Fused QSA prep/norm & parallel packed `u64` top-k mask (`cap_tok <= 1024`).
+  - 2-stage parallel multi-WG GPU argmax (default on, opt-out `BATTLEMAGE_V095_ARGMAX=0`).
+  - `out_features >= 256` `ROWS_PER_SG=2` in `kernel_linear_q4_f16_f32`.
+  - Cached zero-wakeup PLE gather (`PrefetchVirtualMemory` + single-thread inline `dequantize_gguf_iq4_nl`).
+  - Double-buffered pinned `warm_fill_from_usage()` overlapping NVMe reads with async H2D `q.memcpy`.
+  - **Tests**: CPU `build/` **8/8** (`1.87 s`, `-Wall -Wextra -Werror`, 0 warnings); SYCL AOT `build-sycl-aot/` **10/10** (`6.98 s`, Test 7 verifies full-logits `max_diff < 1e-4f`, `reset_diff < 1e-5f`, and exact GPU argmax parity).
 
-### 2. Next Step: Phase 2 — `v0.9.5` Zero-Sync Decode Pipeline (Target 135–165 tok/s warm)
-1. **GPU-side MoE router + device pointer table** (eliminates `~40` host syncs/token — `moe_hc_dev_step` currently waits on `ev_router.wait()` every layer).
-2. **GPU QSA indexer, RMSNorm, and mRoPE** (eliminates `~10` host syncs/token in `qsa_hc_proj_dev_step` -> CPU top-k -> `qsa_attn_out_combine_dev_step`).
-3. **GPU argmax** for greedy decode (transfers 8 B instead of 248,320 floats ≈ 1 MB/tok).
-4. **Hidden Layer-0 PLE prefetch** overlapped with LM head / GPU work.
-5. **`SYCL command_graph` replay** for all-resident token steps.
-6. **`ROWS_PER_SG=2` MoE kernel + fused shared expert + FP16/BF16 GDN state** (halves 60 MiB GDN state bandwidth).
-7. **Startup warm-fill pipelining**: overlap sequential disk reads and pinned H2D uploads in `warm_fill_from_usage()` (`~6.7 s` -> `< 1.5 s` target).
-8. Run CPU `8/8` & SYCL AOT `10/10` tests, benchmark on Arc B580, update `docs/`, commit & push to Fortress Occidant HQ `experimental`, verify Pages site HTTP 200.
+### 2. Next Step: Phase 3 — `v1.0.0` Precision-by-Temperature Hierarchy (Target 150–185 tok/s)
+1. Coalesced SOA **`BMG-Q3`** expert arena (~`1.31 MiB`/expert → **~6,700+ VRAM slots** in 8.9 GiB, up from 5,280).
+2. 3-tier hierarchy: hottest experts in **`BMG-Q4`** VRAM, warm tail in **`BMG-Q3`** VRAM, cold spillover in **pinned `BMG-Q3`** RAM + `.bmgq3` disk.
+3. Entropy-aware **`LocalMaxxer++`** routing bias (relaxes residency bias when router entropy is low / confident).
+4. Optional follow-on micro-opts: investigate `gdn` 1.79–2.43 ms variance in eager timing and reduce `ple_full_dev_step` memcpy/launch overhead.
+5. Then Phase 4 (`v1.0.5`): native `blk.40` MTP speculative decoding (200–300+ tok/s lossless).
 
 ### 3. Hard Rules & Gotchas for Next Agent
 - **NEVER use GitHub (`origin`)** — forbidden by user. **Fortress Occidant HQ (`hq`)** is the sole remote. Never embed creds in `.git/config`, and **never print `hq.py git-url` output**.

@@ -302,6 +302,15 @@ bool Qwen4CpuEngine::init(const Model* model) {
     layers_.clear();
     layers_.resize(static_cast<std::size_t>(cfg_.n_layers));
     seqs_.clear();
+    moe_lam_ = 0.2f;
+    moe_prot_ = 5;
+    if (const char* e = std::getenv("BATTLEMAGE_MOE_CBIAS")) moe_lam_ = std::max(0.0f, std::strtof(e, nullptr));
+    if (const char* e = std::getenv("BATTLEMAGE_MOE_CPROT")) moe_prot_ = std::max(0, std::atoi(e));
+    const char* tr_env = std::getenv("BATTLEMAGE_QWEN4_TIMING");
+    timing_enabled_ = (tr_env && tr_env[0] == '1');
+    const char* ag_env = std::getenv("BATTLEMAGE_V095_ARGMAX");
+    use_gpu_argmax_ = !(ag_env && ag_env[0] == '0');
+    graph_cooldown_ = 0;
     return true;
 }
 
@@ -333,6 +342,41 @@ Qwen4CpuEngine::SeqState& Qwen4CpuEngine::ensure_seq(int seq_id) {
 
 void Qwen4CpuEngine::reset_sequence(int seq_id) {
     seqs_.erase(seq_id);
+    graph_cooldown_ = 0;
+    if (backend_) backend_->reset_backend_state();
+}
+
+void Qwen4CpuEngine::compute_ple_rows(const SeqState& st, std::int32_t token,
+                                      std::vector<std::int64_t>& rows) const {
+    const int n_heads_ple = static_cast<int>(cfg_.ple_n_heads);
+    const int ngram = static_cast<int>(cfg_.ple_ngram_size);
+    const int eos = static_cast<int>(cfg_.ple_eos_token_id);
+    const int per_gram = static_cast<int>(cfg_.ple_heads_per_ngram);
+    std::vector<std::int64_t> ctx(static_cast<std::size_t>(ngram), 0);
+    ctx[0] = token;
+    const int n_prev = static_cast<int>(st.prev_tokens.size());
+    bool cut = false;
+    for (int s = 1; s < ngram; ++s) {
+        const int pidx = n_prev - s;
+        const std::int32_t t = (pidx >= 0) ? st.prev_tokens[static_cast<std::size_t>(pidx)] : -1;
+        if (t < 0 || t == eos) cut = true;
+        ctx[static_cast<std::size_t>(s)] = cut ? eos : t;
+    }
+    rows.assign(static_cast<std::size_t>(n_heads_ple), 0);
+    for (int n = 2; n <= ngram; ++n) {
+        std::uint64_t mixed = static_cast<std::uint64_t>(ctx[0]) * cfg_.ple_layer_multipliers[0];
+        for (int j = 1; j < n; ++j) {
+            mixed ^= static_cast<std::uint64_t>(ctx[static_cast<std::size_t>(j)]) *
+                     cfg_.ple_layer_multipliers[static_cast<std::size_t>(j)];
+        }
+        const int base = (n - 2) * per_gram;
+        for (int g = 0; g < per_gram; ++g) {
+            const int h_i = base + g;
+            rows[static_cast<std::size_t>(h_i)] = static_cast<std::int64_t>(
+                mixed % cfg_.ple_head_vocab_sizes[static_cast<std::size_t>(h_i)] +
+                cfg_.ple_head_offsets[static_cast<std::size_t>(h_i)]);
+        }
+    }
 }
 
 void Qwen4CpuEngine::set_linear_backend(Qwen4LinearBackend* backend) {
@@ -619,6 +663,33 @@ bool Qwen4CpuEngine::forward(const std::vector<std::int32_t>& tokens,
         last_logits = std::move(logits);
     }
     return true;
+}
+
+bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
+                                   std::vector<float>& logits, bool verbose) {
+    return forward_token_impl(seq_id, token, logits, verbose, nullptr);
+}
+
+bool Qwen4CpuEngine::forward_token_argmax(int seq_id, std::int32_t token,
+                                          std::span<float> logits_out, std::int32_t& out_token) {
+    std::vector<float> logits;
+    bool ok = false;
+    if (backend_) {
+        ok = forward_token_impl(seq_id, token, logits, false, &out_token);
+        if (ok) return true;
+    }
+    ok = forward_token_impl(seq_id, token, logits, false, nullptr);
+    if (!ok) return false;
+    if (!logits.empty()) {
+        auto it = std::max_element(logits.begin(), logits.end());
+        out_token = static_cast<std::int32_t>(std::distance(logits.begin(), it));
+        if (!logits_out.empty()) {
+            const std::size_t n = std::min(logits_out.size(), logits.size());
+            std::memcpy(logits_out.data(), logits.data(), n * sizeof(float));
+        }
+        return true;
+    }
+    return false;
 }
 
 void Qwen4CpuEngine::ple_layer(const LayerWeights& lw, SeqState& st, int il,
@@ -1467,16 +1538,24 @@ void Qwen4CpuEngine::moe_ffn_layer(const LayerWeights& lw, int il, const float* 
     }
 }
 
-bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
-                                   std::vector<float>& logits, bool verbose) {
-    const char* tr_env = std::getenv("BATTLEMAGE_QWEN4_TIMING");
-    const bool timing = (tr_env && tr_env[0] == '1');
-    const auto t_start = std::chrono::high_resolution_clock::now();
+bool Qwen4CpuEngine::forward_token_impl(int seq_id, std::int32_t token,
+                                        std::vector<float>& logits, bool verbose,
+                                        std::int32_t* argmax_out) {
+    const bool timing = timing_enabled_;
+    const auto t_start = timing ? std::chrono::high_resolution_clock::now()
+                                : std::chrono::high_resolution_clock::time_point{};
     SeqState& st = ensure_seq(seq_id);
     const int embd = static_cast<int>(cfg_.embd_dim);
     const int hc = static_cast<int>(cfg_.hc_count);
     const int hc_dim = hc * embd;
+    const int hc_lr = static_cast<int>(cfg_.hc_low_rank);
+    const int n_ff = static_cast<int>(cfg_.ffn_exp_dim);
+    const int n_ff_sh = static_cast<int>(cfg_.ffn_shexp_dim);
+    const int vocab = static_cast<int>(cfg_.vocab_size);
     const std::int64_t pos = st.num_tokens;
+    const float moe_lam = moe_lam_;
+    const int moe_prot = moe_prot_;
+    const bool want_argmax = (argmax_out != nullptr && use_gpu_argmax_);
 
     std::vector<float> emb;
     if (!model_->load_tensor_f32_rows("token_embd.weight", static_cast<std::uint64_t>(token), 1, emb)) {
@@ -1488,8 +1567,103 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
         return false;
     }
 
+    auto advance_seq_state = [&]() {
+        st.num_tokens++;
+        const int n_prev_keep = std::max<int>(static_cast<int>(cfg_.ple_ngram_size) - 1, 0);
+        st.prev_tokens.push_back(token);
+        if (static_cast<int>(st.prev_tokens.size()) > n_prev_keep) {
+            st.prev_tokens.erase(st.prev_tokens.begin(),
+                                 st.prev_tokens.begin() + static_cast<std::ptrdiff_t>(st.prev_tokens.size() - n_prev_keep));
+        }
+    };
+
+    auto finish_graph_output = [&]() {
+        backend_->graph_commit_usage();
+        if (want_argmax) {
+            *argmax_out = backend_->graph_last_argmax();
+            logits.clear();
+        } else {
+            std::size_t n_log = 0;
+            const float* lp = backend_->graph_last_logits(&n_log);
+            if (lp && n_log >= static_cast<std::size_t>(vocab)) {
+                logits.assign(lp, lp + static_cast<std::size_t>(vocab));
+            }
+            if (argmax_out && !logits.empty()) {
+                auto it = std::max_element(logits.begin(), logits.end());
+                *argmax_out = static_cast<std::int32_t>(std::distance(logits.begin(), it));
+            }
+        }
+        advance_seq_state();
+        if (timing) {
+            const auto t_end = std::chrono::high_resolution_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+            std::cout << "  [qwen4 graph] pos=" << pos << " tok=" << token
+                      << " time=" << ms << " ms argmax=" << (want_argmax ? 1 : 0) << "\n";
+        }
+    };
+
+    bool force_safe = false;
+    bool recording_this_token = false;
     std::vector<float> res_hc(static_cast<std::size_t>(hc_dim));
     bool res_on_dev = false;
+    if (backend_ && backend_->graph_enabled() && !verbose && graph_cooldown_ == 0) {
+        const bool can_replay = backend_->graph_can_replay(
+            want_argmax, pos, moe_lam, moe_prot, hc, embd, hc_lr, vocab);
+        const bool can_capture = !can_replay && backend_->graph_can_capture(pos, vocab) && head_hc_loaded_;
+        bool layers_ready = true;
+        if (can_capture) {
+            for (int il = 0; il < static_cast<int>(cfg_.n_layers); ++il) {
+                if (!layers_[static_cast<std::size_t>(il)]) { layers_ready = false; break; }
+            }
+        }
+        if (can_replay || (can_capture && layers_ready)) {
+            bool ple_ok = true;
+            if (backend_->ple_gpu_enabled() && !cfg_.ple_layers.empty()) {
+                const int n_heads_ple = static_cast<int>(cfg_.ple_n_heads);
+                const int hd_ple = static_cast<int>(cfg_.ple_head_dim);
+                std::vector<std::int64_t> rows;
+                compute_ple_rows(st, token, rows);
+                std::vector<float> ple_emb(static_cast<std::size_t>(n_heads_ple) * static_cast<std::size_t>(hd_ple));
+                if (!backend_->ple_gather_emb(rows.data(), n_heads_ple, hd_ple, ple_emb.data())) {
+                    ple_ok = false;
+                } else {
+                    for (std::int64_t pl : cfg_.ple_layers) {
+                        if (!backend_->graph_set_ple_input(static_cast<int>(pl), ple_emb.data(), ple_emb.size())) {
+                            ple_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (ple_ok && backend_->graph_prepare_token(emb.data(), hc, embd, pos)) {
+                if (can_replay) {
+                    bool had_miss = false;
+                    if (backend_->graph_launch_and_wait(want_argmax, had_miss)) {
+                        if (!had_miss) {
+                            finish_graph_output();
+                            return true;
+                        }
+                        backend_->restore_recurrent_state();
+                        graph_cooldown_ = 3;
+                        goto run_eager;
+                    }
+                } else if (backend_->graph_begin_capture(want_argmax, moe_lam, moe_prot,
+                                                         hc, embd, hc_lr, vocab, pos)) {
+                    recording_this_token = true;
+                }
+            }
+        }
+    }
+
+run_eager:
+    res_on_dev = false;
+    auto abort_recording_if_active = [&]() {
+        if (recording_this_token) {
+            backend_->graph_abort_capture();
+            backend_->graph_invalidate();
+            recording_this_token = false;
+        }
+    };
     auto ensure_res_on_dev = [&]() -> bool {
         if (!backend_) return false;
         if (res_on_dev) return true;
@@ -1503,22 +1677,15 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
         }
     };
     if (backend_ && backend_->begin_token_res_hc(emb.data(), hc, embd)) {
+        if (!recording_this_token) backend_->set_token_pos(pos);
         res_on_dev = true;
     } else {
+        abort_recording_if_active();
         for (int s = 0; s < hc; ++s) {
             std::memcpy(res_hc.data() + static_cast<std::size_t>(s) * embd, emb.data(),
                         static_cast<std::size_t>(embd) * sizeof(float));
         }
     }
-
-    // Parse LocalMaxxer routing bias env vars once per token.
-    float moe_lam = 0.2f;
-    int moe_prot = 5;
-    if (const char* e = std::getenv("BATTLEMAGE_MOE_CBIAS")) moe_lam = std::max(0.0f, std::strtof(e, nullptr));
-    if (const char* e = std::getenv("BATTLEMAGE_MOE_CPROT")) moe_prot = std::max(0, std::atoi(e));
-    const int hc_lr = static_cast<int>(cfg_.hc_low_rank);
-    const int n_ff = static_cast<int>(cfg_.ffn_exp_dim);
-    const int n_ff_sh = static_cast<int>(cfg_.ffn_shexp_dim);
 
     std::vector<float> mixed, inject, block_out;
     double t_hc = 0.0, t_attn = 0.0, t_ffn = 0.0, t_ple = 0.0;
@@ -1527,21 +1694,64 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
         return std::chrono::duration<double, std::milli>(
             std::chrono::high_resolution_clock::now().time_since_epoch()).count();
     };
+    bool all_gpu_ok = (backend_ != nullptr) && res_on_dev;
+    std::vector<std::int64_t> ple_rows_buf;
+    std::vector<float> ple_emb_buf;
 
     for (int il = 0; il < static_cast<int>(cfg_.n_layers); ++il) {
         if (!layers_[static_cast<std::size_t>(il)]) {
             auto lw = std::make_unique<LayerWeights>();
-            if (!load_layer(il, *lw, verbose)) return false;
+            if (!load_layer(il, *lw, verbose)) {
+                abort_recording_if_active();
+                if (force_safe) backend_->set_force_safe_moe(false);
+                return false;
+            }
             layers_[static_cast<std::size_t>(il)] = std::move(lw);
         }
         const LayerWeights& lw = *layers_[static_cast<std::size_t>(il)];
 
         const std::string lpfx = "blk." + std::to_string(il) + ".";
         if (lw.is_ple) {
-            ensure_res_on_host();
-            const double t0 = now_ms();
-            ple_layer(lw, st, il, token, res_hc);
-            t_ple += now_ms() - t0;
+            const double t0 = timing ? now_ms() : 0.0;
+            bool ple_done = false;
+            if (backend_ && backend_->ple_gpu_enabled()) {
+                const int n_heads_ple = static_cast<int>(cfg_.ple_n_heads);
+                const int hd_ple = static_cast<int>(cfg_.ple_head_dim);
+                const int ngram = static_cast<int>(cfg_.ple_ngram_size);
+                bool have_emb = recording_this_token;
+                if (!have_emb) {
+                    compute_ple_rows(st, token, ple_rows_buf);
+                    ple_emb_buf.resize(static_cast<std::size_t>(n_heads_ple) * static_cast<std::size_t>(hd_ple));
+                    have_emb = backend_->ple_gather_emb(ple_rows_buf.data(), n_heads_ple, hd_ple, ple_emb_buf.data());
+                }
+                if (have_emb &&
+                    backend_->ple_full_dev_step(
+                        il, recording_this_token ? nullptr : ple_emb_buf.data(),
+                        lw.ple_norm_key.data(), lw.ple_norm_query.data(),
+                        lw.ple_norm_conv.data(), lw.ple_conv1d.data(),
+                        hc, embd, n_heads_ple, hd_ple, cfg_.rms_eps,
+                        ngram, static_cast<int>(cfg_.ple_conv_kernel), pos == 0)) {
+                    ple_done = true;
+                    if (timing) {
+                        const double dt = now_ms() - t0;
+                        t_ple += dt;
+                        g_ple_emb_ms += dt;
+                        g_ple_rest_ms += dt;
+                    }
+                }
+            }
+            if (!ple_done) {
+                if (recording_this_token) {
+                    abort_recording_if_active();
+                    if (force_safe) backend_->set_force_safe_moe(false);
+                    return false;
+                }
+                all_gpu_ok = false;
+                ensure_res_on_host();
+                const double t1 = timing ? now_ms() : 0.0;
+                ple_layer(lw, st, il, token, res_hc);
+                if (timing) t_ple += now_ms() - t1;
+            }
         }
 
         // ---- Attention sub-block (GDN or QSA) ----
@@ -1577,6 +1787,23 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
             const int rope_dim = static_cast<int>(cfg_.rope_dim);
             const int64_t total_tok = pos + 1;
 
+            // v0.9.5 zero-sync GPU QSA path (all projections, indexer, mRoPE, top-k, attention,
+            // output projection and HC combine on GPU with zero host round-trips).
+            const bool qsa_full_ok = (ensure_res_on_dev() &&
+                backend_->qsa_full_dev_step(
+                    il, pos, lw.hc_attn_norm.data(),
+                    lw.idx_k_norm.data(), lw.idx_q_norm.data(),
+                    lw.attn_q_norm.data(), lw.attn_k_norm.data(),
+                    hc, embd, hc_lr,
+                    n_heads, n_kv, hd,
+                    idx_h, idx_dim, kpool, top_k,
+                    rope_dim, cfg_.rope_theta, cfg_.rms_eps));
+            if (qsa_full_ok) {
+                const double dt = now_ms() - t0;
+                t_qsa += dt;
+                t_attn += dt;
+                attn_done_dev = true;
+            } else {
             std::vector<float> qgate(static_cast<std::size_t>(qg_dim));
             std::vector<float> kcur(static_cast<std::size_t>(kv_dim));
             std::vector<float> vcur(static_cast<std::size_t>(kv_dim));
@@ -1686,8 +1913,15 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
                     attn_done_dev = true;
                 }
             }
+            }
         }
         if (!attn_done_dev) {
+            if (recording_this_token) {
+                abort_recording_if_active();
+                if (force_safe) backend_->set_force_safe_moe(false);
+                return false;
+            }
+            all_gpu_ok = false;
             ensure_res_on_host();
             {
                 const double t0 = now_ms();
@@ -1721,6 +1955,12 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
             }
         }
         if (!ffn_done_dev) {
+            if (recording_this_token) {
+                abort_recording_if_active();
+                if (force_safe) backend_->set_force_safe_moe(false);
+                return false;
+            }
+            all_gpu_ok = false;
             ensure_res_on_host();
             {
                 const double t0 = now_ms();
@@ -1744,7 +1984,7 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
                       << " first=" << res_hc[0] << "\n";
         }
     }
-    const double t_lm_start = now_ms();
+    const double t_lm_start = timing ? now_ms() : 0.0;
 
     if (!head_hc_loaded_) {
         const bool need_up = !(backend_ && backend_->has_weight("output_hc_up.weight"));
@@ -1752,20 +1992,58 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
         if (!load_f32(model_, "output_hc_norm.weight", head_hc_norm_) ||
             (need_up && !load_f32(model_, "output_hc_up.weight", head_hc_up_)) ||
             (need_down && !load_f32(model_, "output_hc_down.weight", head_hc_down_))) {
+            abort_recording_if_active();
+            if (force_safe) backend_->set_force_safe_moe(false);
             std::cerr << "Qwen4CpuEngine: missing output HC mixer weights\n";
             return false;
         }
         head_hc_loaded_ = true;
     }
 
-    const int vocab = static_cast<int>(cfg_.vocab_size);
-    logits.assign(static_cast<std::size_t>(vocab), 0.0f);
     bool lm_done_dev = false;
-    if (backend_ && ensure_res_on_dev()) {
-        lm_done_dev = backend_->output_hc_lm_dev_step(head_hc_norm_.data(), hc, embd, hc_lr,
-                                                      cfg_.rms_eps, vocab, logits.data());
+    bool lm_argmax_gpu = false;
+    if (want_argmax && backend_ && ensure_res_on_dev()) {
+        if (backend_->output_hc_lm_argmax_dev_step(head_hc_norm_.data(), hc, embd, hc_lr,
+                                                   cfg_.rms_eps, vocab, argmax_out)) {
+            lm_done_dev = true;
+            lm_argmax_gpu = true;
+            logits.clear();
+        }
     }
     if (!lm_done_dev) {
+        if (!recording_this_token) logits.assign(static_cast<std::size_t>(vocab), 0.0f);
+        if (backend_ && ensure_res_on_dev()) {
+            lm_done_dev = backend_->output_hc_lm_dev_step(head_hc_norm_.data(), hc, embd, hc_lr,
+                                                          cfg_.rms_eps, vocab,
+                                                          recording_this_token ? nullptr : logits.data());
+        }
+    }
+    if (recording_this_token) {
+        if (!lm_done_dev) {
+            abort_recording_if_active();
+            if (force_safe) backend_->set_force_safe_moe(false);
+            return false;
+        }
+        if (!backend_->graph_end_capture()) {
+            if (force_safe) backend_->set_force_safe_moe(false);
+            return false;
+        }
+        recording_this_token = false;
+        bool had_miss = false;
+        if (backend_->graph_launch_and_wait(want_argmax, had_miss)) {
+            if (!had_miss) {
+                finish_graph_output();
+                return true;
+            }
+            backend_->restore_recurrent_state();
+            graph_cooldown_ = 3;
+            goto run_eager;
+        }
+        return false;
+    }
+    if (!lm_done_dev) {
+        all_gpu_ok = false;
+        if (logits.empty()) logits.assign(static_cast<std::size_t>(vocab), 0.0f);
         ensure_res_on_host();
         hc_mix(res_hc, head_hc_norm_, head_hc_down_, head_hc_up_, "output_hc_",
                mixed, inject, false, hc, embd, cfg_.rms_eps);
@@ -1776,7 +2054,10 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
             j.in_dim = static_cast<std::size_t>(embd);
             j.out_dim = static_cast<std::size_t>(vocab);
             j.y = logits.data();
-            if (!backend_->run_batch({j})) return false;
+            if (!backend_->run_batch({j})) {
+                if (force_safe) backend_->set_force_safe_moe(false);
+                return false;
+            }
         } else {
             constexpr int chunk = 4096;
             for (int r0 = 0; r0 < vocab; r0 += chunk) {
@@ -1784,6 +2065,7 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
                 std::vector<float> wrows;
                 if (!model_->load_tensor_f32_rows("output.weight", static_cast<std::uint64_t>(r0),
                                                   static_cast<std::uint64_t>(n), wrows)) {
+                    if (force_safe) backend_->set_force_safe_moe(false);
                     std::cerr << "Qwen4CpuEngine: failed output.weight rows " << r0 << "\n";
                     return false;
                 }
@@ -1797,13 +2079,22 @@ bool Qwen4CpuEngine::forward_token(int seq_id, std::int32_t token,
         }
     }
 
-    st.num_tokens++;
-    const int n_prev_keep = std::max<int>(static_cast<int>(cfg_.ple_ngram_size) - 1, 0);
-    st.prev_tokens.push_back(token);
-    if (static_cast<int>(st.prev_tokens.size()) > n_prev_keep) {
-        st.prev_tokens.erase(st.prev_tokens.begin(),
-                             st.prev_tokens.begin() + static_cast<std::ptrdiff_t>(st.prev_tokens.size() - n_prev_keep));
+    if (argmax_out && !lm_argmax_gpu && !logits.empty()) {
+        auto it = std::max_element(logits.begin(), logits.end());
+        *argmax_out = static_cast<std::int32_t>(std::distance(logits.begin(), it));
     }
+
+    if (backend_ && all_gpu_ok && lm_done_dev) {
+        backend_->mark_graph_buffers_warmed();
+        if (graph_cooldown_ > 0) {
+            const bool eager_had_miss = backend_->take_and_clear_moe_miss_flag();
+            if (eager_had_miss) graph_cooldown_ = 3;
+            else --graph_cooldown_;
+        }
+    }
+    if (force_safe) backend_->set_force_safe_moe(false);
+
+    advance_seq_state();
     if (timing) {
         const double t_lm = now_ms() - t_lm_start;
         const auto t_end = std::chrono::high_resolution_clock::now();

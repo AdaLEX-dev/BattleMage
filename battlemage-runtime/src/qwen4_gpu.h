@@ -51,9 +51,51 @@ public:
     bool moe_hc_dev_step(int il, const float* hc_norm, int hc, int embd,
                          int hc_lr, float eps, int n_ff, int n_ff_sh,
                          float lam, int prot) override;
+    bool qsa_full_dev_step(int il, std::int64_t pos, const float* hc_norm,
+                           const float* idx_k_norm, const float* idx_q_norm,
+                           const float* attn_q_norm, const float* attn_k_norm,
+                           int hc, int embd, int hc_lr,
+                           int n_heads, int n_kv, int hd,
+                           int idx_h, int idx_dim, int kpool, int top_k,
+                           int rope_dim, float rope_theta, float eps) override;
+    bool ple_full_dev_step(int il, const float* emb,
+                           const float* norm_key, const float* norm_query,
+                           const float* norm_conv, const float* conv_w,
+                           int hc, int embd, int n_heads, int head_dim,
+                           float eps, int ngram, int kern,
+                           bool first_token) override;
+    bool output_hc_lm_argmax_dev_step(const float* hc_norm, int hc, int embd,
+                                      int hc_lr, float eps, int vocab,
+                                      std::int32_t* out_token) override;
     bool output_hc_lm_dev_step(const float* hc_norm, int hc, int embd,
                                int hc_lr, float eps, int vocab,
                                float* logits_out) override;
+    void set_token_pos(std::int64_t pos) override;
+    void reset_backend_state() override;
+    bool snapshot_recurrent_state() override;
+    bool restore_recurrent_state() override;
+    bool take_and_clear_moe_miss_flag() override;
+    void set_force_safe_moe(bool force) override;
+    bool ple_gather_emb(const std::int64_t* rows, int n_heads, int head_dim,
+                        float* emb_out) override;
+    bool ple_gpu_enabled() const override;
+    bool graph_enabled() const override;
+    bool graph_is_recording() const override;
+    bool graph_can_replay(bool argmax_mode, std::int64_t pos, float lam, int prot,
+                          int hc, int embd, int hc_lr, int vocab) const override;
+    bool graph_can_capture(std::int64_t pos, int vocab) const override;
+    bool graph_begin_capture(bool argmax_mode, float lam, int prot, int hc, int embd,
+                             int hc_lr, int vocab, std::int64_t pos) override;
+    bool graph_end_capture() override;
+    void graph_abort_capture() override;
+    bool graph_prepare_token(const float* emb, int hc, int embd, std::int64_t pos) override;
+    bool graph_set_ple_input(int il, const float* emb, std::size_t n_floats) override;
+    bool graph_launch_and_wait(bool argmax_mode, bool& had_miss) override;
+    void graph_commit_usage() override;
+    void graph_invalidate() override;
+    void mark_graph_buffers_warmed() override;
+    const float* graph_last_logits(std::size_t* n) const override;
+    std::int32_t graph_last_argmax() const override;
 
     bool gdn_layer_step(int il, std::int64_t pos, const float* cur, const float* conv_w,
                         const float* dt, const float* a, const float* ssm_norm,

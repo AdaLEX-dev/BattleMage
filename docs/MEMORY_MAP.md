@@ -1,6 +1,6 @@
 # Battlemage Memory Map & Binary Formats
 
-> **Status:** Verified `v0.9.0` Arc B580 measurements with `.bmgq4` disk cache, VRAM 8-slot scratch ring, and 16 GB-safe pinned host spillover pool active.
+> **Status:** Verified `v0.9.5` Arc B580 measurements with contiguous FP16 GDN state pool (30.0 MiB, halved from 60.0 MiB FP32), double-buffered `.bmgq4` warm-fill, VRAM 8-slot scratch ring, and 16 GB-safe pinned host spillover pool active.
 
 ---
 
@@ -26,7 +26,7 @@ Model: `Qwen4-35B-A3B-UD-Q4_K_M` (2 shards, 35.2 GB on disk: 40 trunk layers = 3
 | 475 non-expert resident weights (`BMG-Q4`) | **1,241.9 – 1,242.5** | HC mixers, GDN/QSA projections, routers, shared experts, PLE key/value, LM head (`output.weight`). |
 | Routed expert VRAM arena (`raw_arena`) | **8,910.0** | `5,280` slots (`132/layer × 40 layers × 1.6875 MiB`). Budget `8,960 MiB`. |
 | VRAM scratch ring (`v0.9.0`) | **13.5** | `8` slots × `1.6875 MiB` appended inside `raw_arena`. Fits inside the 50 MiB budget slack — **0 resident slots lost** (`8,923.5 MiB` total arena). |
-| GDN recurrent state (30 layers, FP32) | **60.0** | `30 × 32 heads × 128 × 128 × 4 B` (`62,914,560 B`). |
+| GDN recurrent state (30 layers, FP16 pool `v0.9.5`) | **30.0** | Contiguous `gdn_state_pool` (`30 × 32 heads × 128 × 128 × 2 B`; halved from 60.0 MiB FP32, opt-out `BATTLEMAGE_GDN_FP32_STATE=1`). |
 | GDN `conv1d` history (30 layers, FP32) | **~0.7** | `(d_conv - 1) × conv_channels × 4 B` per recurrent layer. |
 | QSA KV cache (10 layers, FP32) | **10 – 640+** | Scales linearly with context (see table below). |
 | HC / GDN / QSA / MoE / LM staging + descriptors | **~40** | Reusable device buffers, `hc_norm_dev`, `gdn_static`, `moe_desc`. |

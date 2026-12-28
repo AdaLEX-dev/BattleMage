@@ -23,6 +23,19 @@ void sycl_sync();
 // Owned by the singleton SYCLContext and freed safely before the queue shuts down.
 void* get_sycl_scratch(std::size_t bytes);
 
+// Graph-capture support: sets a byte offset applied inside get_sycl_scratch so concurrent
+// kernel invocations during command_graph recording receive disjoint scratch regions.
+// Returns the previous offset (pass 0 when done recording).
+std::size_t set_sycl_scratch_offset(std::size_t offset_bytes);
+void ensure_sycl_scratch_capacity(std::size_t bytes);
+std::size_t sycl_scratch_capacity();
+
+// Enables per-call automatic bump allocation inside the scratch buffer so every kernel
+// recorded into a command_graph receives a distinct scratch slice. `reserve_bytes` is the
+// minimum scratch capacity to pre-allocate (grows if needed before recording begins).
+void sycl_scratch_begin_bump(std::size_t reserve_bytes);
+std::size_t sycl_scratch_end_bump();
+
 // Enumerates SYCL GPU devices (prefers Level Zero to avoid OpenCL duplicates).
 std::vector<std::unique_ptr<Device>> enumerate_sycl_devices();
 

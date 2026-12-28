@@ -44,7 +44,7 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
 <div class="wrap">
   <header>
     <div>
-      <h1>Battlemage <span class="badge ok">v0.9.0 verified</span> <span class="badge">v0.9.5 next</span></h1>
+      <h1>Battlemage <span class="badge ok">v0.9.5 verified</span> <span class="badge">v1.0.0 next</span></h1>
       <div class="sub">From-scratch C++20 / SYCL / ESIMD XMX LLM inference engine for Intel Arc B580 (Xe2-HPG, <code>bmg-g21</code>, 12 GB VRAM)</div>
     </div>
     <div class="sub">Branch: <code>experimental</code> &middot; Source: Fortress Occidant HQ</div>
@@ -58,12 +58,12 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
   </nav>
 
   <section id="ov" class="pane on">
-    <div class="note"><strong>Status notice:</strong> <code>v0.9.0</code> is verified on Arc B580: zero-waste CPU load cut TTFT from <code>11.5–15.0 s</code> to <code>188–209 ms</code>, <code>qwen4-resident.bmgq4</code> loads all 475 resident tensors in <code>560–620 ms</code>, and the 4-tier expert cache (5,280 VRAM + 8 scratch + 2.5 GiB pinned spillover + <code>qwen4-experts.bmgq4</code>) raised the 96-token long-prompt benchmark from <code>17.4 → 47.0 tok/s</code> and TTFT from <code>15.0 s → 545 ms</code> with peak <code>96.2 tok/s</code> when fully resident.</div>
+    <div class="note"><strong>Status notice:</strong> <code>v0.9.5</code> is verified on Arc B580: zero-sync <code>SYCL command_graph</code> replay, lean 3-kernel HC mix (<code>HC3=1</code>, +8.8 tok/s), GPU router + <code>dyn_hc</code> <code>ROWS_PER_SG=2</code> MoE with FP16 <code>act</code>, contiguous FP16 GDN state pool, 2-stage GPU argmax, zero-wakeup <code>PrefetchVirtualMemory</code> PLE gather, and double-buffered warm-fill (<code>4.50–4.77 s</code> for 6,437 experts). Warm 16-tok decode reached <strong>113.1–113.3 tok/s</strong> (+49.5% vs <code>v0.9.0</code>'s 75.6–75.8 tok/s), 40-tok with misses hit <strong>88.4 tok/s</strong>, and ChatML 48-tok hit <strong>67.9 tok/s</strong>.</div>
     <div class="grid">
-      <div class="card"><div class="ksub">Qwen4-35B-A3B TTFT (`v0.9.0`)</div><div class="kpi" style="color:var(--grn)">188–209 ms</div><div class="ksub">down from 11.5–15.0 s (-5 GB RAM)</div></div>
-      <div class="card"><div class="ksub">Qwen4-35B-A3B Warm Avg</div><div class="kpi" style="color:var(--acc)">96.2 tok/s</div><div class="ksub">9.95–10.97 ms/tok peak (v0.9.0)</div></div>
-      <div class="card"><div class="ksub">Dense Llama 3.1 8B Q4</div><div class="kpi">89.3 / 3,973</div><div class="ksub">decode / pp512 tok/s (+35% pp vs llama.cpp)</div></div>
-      <div class="card"><div class="ksub">Tests (`v0.9.0`)</div><div class="kpi" style="color:var(--grn)">8/8 &middot; 10/10</div><div class="ksub">CPU (-Werror) &amp; SYCL AOT bmg-g21</div></div>
+      <div class="card"><div class="ksub">Qwen4-35B-A3B Warm 16t (<code>v0.9.5</code>)</div><div class="kpi" style="color:var(--grn)">113.3 tok/s</div><div class="ksub">8.83 ms/tok (0 misses, 2.76&times; LocalMaxxer)</div></div>
+      <div class="card"><div class="ksub">Qwen4-35B-A3B 40t / Chat 48t</div><div class="kpi" style="color:var(--acc)">88.4 / 67.9</div><div class="ksub">tok/s with adaptive hysteresis</div></div>
+      <div class="card"><div class="ksub">Warm-Fill Startup (<code>v0.9.5</code>)</div><div class="kpi">4.50&ndash;4.77 s</div><div class="ksub">6,437 experts (down from ~6.9 s)</div></div>
+      <div class="card"><div class="ksub">Tests (<code>v0.9.5</code>)</div><div class="kpi" style="color:var(--grn)">8/8 &middot; 10/10</div><div class="ksub">CPU (-Werror) &amp; SYCL AOT bmg-g21</div></div>
     </div>
 
     <div class="card">
@@ -183,7 +183,7 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
       <h2>Innovation Roadmap (<code>v0.9.0 &rarr; v1.2.0</code>)</h2>
       <div class="phase done"><b>v0.8.0 &mdash; Verified Baseline (<code>bf7e149</code>)</b><div class="ksub">Device-resident 4-stream HC pipeline, 5,280 BMG-Q4 VRAM slots, pinned staging, parallel PLE, 85.5&ndash;95.0 tok/s warm peak (58.0 avg), 8/8 CPU &amp; 10/10 SYCL tests.</div></div>
       <div class="phase done"><b>v0.9.0 &mdash; Verified (Arc B580)</b><div class="ksub">Zero-waste CPU load (TTFT 188–209 ms, -5 GB RAM), <code>qwen4-resident.bmgq4</code> (618 ms load), <code>qwen4-experts.bmgq4</code> (6,170/10,240 cached), 8-slot VRAM scratch ring, 2.5 GiB pinned spillover. 47.0 tok/s &amp; 545 ms TTFT on 96-tok long prompt (vs 17.4 tok/s &amp; 15.0 s in v0.8.0); 8/8 CPU &amp; 10/10 SYCL tests.</div></div>
-      <div class="phase plan"><b>Phase 2: v0.9.5 &mdash; Zero-Sync Decode Pipeline (target 135&ndash;165 tok/s)</b><div class="ksub">GPU router + device pointer table (-40 syncs), GPU QSA indexer/RMSNorm/mRoPE (-10 syncs), hidden Layer-0 PLE prefetch, GPU argmax, <code>SYCL command_graph</code>, <code>ROWS_PER_SG=2</code> MoE, FP16/BF16 GDN state.</div></div>
+      <div class="phase done"><b>Phase 2: v0.9.5 &mdash; Zero-Sync + Command-Graph Decode (verified Arc B580)</b><div class="ksub"><code>SYCL command_graph</code> + adaptive hysteresis, lean 3-kernel HC3 (+8.8 tok/s), GPU router + <code>dyn_hc</code> <code>ROWS_PER_SG=2</code> MoE, FP16 GDN state pool, 2-stage GPU argmax, <code>PrefetchVirtualMemory</code> PLE gather, double-buffered warm-fill (4.50&ndash;4.77 s). <b>113.1&ndash;113.3 tok/s</b> warm 16t, <b>88.4 tok/s</b> 40t, <b>67.9 tok/s</b> chat 48t, <b>35.3 tok/s</b> 96t cold; 8/8 CPU &amp; 10/10 SYCL tests.</div></div>
       <div class="phase plan"><b>Phase 3: v1.0.0 &mdash; Precision-by-Temperature (target 150&ndash;185 tok/s)</b><div class="ksub">Coalesced SOA <code>BMG-Q3</code> arena (~6,700+ VRAM slots), 3-tier Q4/Q3/pinned-Q3 hierarchy, entropy-aware <code>LocalMaxxer++</code> bias.</div></div>
       <div class="phase plan"><b>Phase 4: v1.0.5 &mdash; Native <code>blk.40</code> MTP Speculative Decode (target 200&ndash;300+ tok/s lossless)</b><div class="ksub">All 31 <code>blk.40</code> MTP tensors verified in shard 1 + zero-VRAM suffix n-gram lookup + low-M W4A8 XMX verify + zero-copy GDN rollback.</div></div>
       <div class="phase plan"><b>Phase 5: v1.1.0 &mdash; Chunked XMX Prefill &amp; Long Context (2.5&ndash;5K pp, 128K&ndash;1M ctx)</b><div class="ksub">Chunked WY GDN + token-sorted grouped MoE XMX + quantized paged QSA KV (<code>KV-Q8</code>/<code>KV-K8V4</code>) + pinned RAM overflow.</div></div>

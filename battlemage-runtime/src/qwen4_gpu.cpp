@@ -26,7 +26,9 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <string>
+#include <sycl/ext/oneapi/experimental/graph.hpp>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -831,11 +833,15 @@ struct Qwen4GpuBackend::Impl {
         }
         if (chosen < 0) return {-1, nullptr};
         const std::uint64_t old_k = spill_owner[static_cast<std::size_t>(chosen)];
-        if (old_k != UINT64_MAX) spill_map.erase(old_k);
+        if (old_k != UINT64_MAX) {
+            spill_map.erase(old_k);
+            slot_table_dirty = true;
+        }
         spill_owner[static_cast<std::size_t>(chosen)] = k;
         spill_map[k] = chosen;
         spill_lru.splice(spill_lru.end(), spill_lru, spill_lru_it[static_cast<std::size_t>(chosen)]);
         spill_touch_seq[static_cast<std::size_t>(chosen)] = spill_seq_counter;
+        slot_table_dirty = true;
         return {chosen, spill_pool.data() + static_cast<std::size_t>(chosen) * spill_slot_size};
     }
 
@@ -1026,6 +1032,288 @@ struct Qwen4GpuBackend::Impl {
         return !resident.empty();
     }
 
+    // ---- v0.9.5 Zero-Sync QSA & PLE state ----
+    // Per-layer resident QSA static weights + caches (zero per-token host round-trips).
+    struct QsaFullState {
+        const ResidentW* w_idx_k = nullptr;
+        const ResidentW* w_idx_q = nullptr;
+        const ResidentW* wq = nullptr;
+        const ResidentW* wk = nullptr;
+        const ResidentW* wv = nullptr;
+        const ResidentW* wo = nullptr;
+        std::unique_ptr<Buffer> idx_raw;   // [(max_tok) * idx_dim] fp32
+        std::unique_ptr<Buffer> idx_pool;  // [(max_tok/kpool + 16) * idx_dim] fp32
+        std::size_t idx_raw_cap_tok = 0;
+        std::size_t idx_pool_cap_blk = 0;
+        Buffer proj_dev;   // [idx_dim + idx_h*idx_dim + 2*n_heads*hd + 2*kv_dim] fp32
+        Buffer idx_q_norm_dev;
+        Buffer qnorm_dev, gate_q_dev, knorm_dev, keep_mask_dev;
+        std::size_t proj_cap = 0, qnorm_cap = 0, knorm_cap = 0, mask_cap = 0;
+        std::unique_ptr<Buffer> k_cache, v_cache; // QSA fp32 KV cache per layer
+        std::size_t kv_cap_tok = 0;
+        std::unique_ptr<Buffer> idx_scores; // scratch for top-k block scores
+        std::size_t idx_scores_cap = 0;
+        // Device copies of norm weights (for graph replay).
+        std::unique_ptr<Buffer> idx_k_norm_dev, idx_q_norm_dev_w, attn_q_norm_dev, attn_k_norm_dev;
+        bool resolved = false;
+    };
+    std::vector<QsaFullState> qsa_full;
+
+    // Per-layer PLE device state + per-sequence PLE history handled in backend (single-seq fast path).
+    struct PleLayerDev {
+        const ResidentW* w_key = nullptr;
+        const ResidentW* w_value = nullptr;
+        std::unique_ptr<Buffer> norm_key_dev;
+        std::unique_ptr<Buffer> norm_query_dev;
+        std::unique_ptr<Buffer> norm_conv_dev;
+        std::unique_ptr<Buffer> conv_w_dev;
+        std::unique_ptr<Buffer> hist_dev;  // [(kern-1)*ngram, hc*embd] fp32
+        Buffer gated_scratch;              // [hc*embd]
+        Buffer normed_scratch;             // [hc*embd]
+        Buffer key_dev;                    // [hc*embd]
+        Buffer value_dev;                  // [embd]
+        std::size_t gated_cap = 0, normed_cap = 0, key_cap = 0, value_cap = 0;
+        int hist_cap = 0;
+        bool resolved = false;
+    };
+    std::vector<PleLayerDev> ple_dev;
+
+    // Helper: ensure VRAM MoE slot table and flat pinned meta/sel/miss buffers exist.
+    void ensure_moe_device_tables() {
+        if (static_cast<int>(moe_sel_ids_pinned.size()) < n_layers) {
+            moe_sel_ids_pinned.resize(static_cast<std::size_t>(n_layers));
+            moe_miss_ids_pinned.resize(static_cast<std::size_t>(n_layers));
+            moe_miss_w_pinned.resize(static_cast<std::size_t>(n_layers));
+            moe_meta_ring.ensure(static_cast<std::size_t>(std::max(1, n_layers)) * 8);
+        }
+        const std::size_t total_tab = static_cast<std::size_t>(n_layers) * static_cast<std::size_t>(n_experts);
+        if (moe_slot_table_dev.size() < total_tab * sizeof(std::uint32_t)) {
+            moe_slot_table_dev = Buffer(total_tab * sizeof(std::uint32_t));
+            slot_table_dirty = true;
+        }
+        if (moe_meta_dev.size() < 16) moe_meta_dev = Buffer(16);
+    }
+
+    // Upload [n_layers * n_experts] slot table to VRAM only when residency/spill changed.
+    // Values: [0 .. n_slots-1] = VRAM slot index; [0x80000000 | spill_slot] = pinned spillover slot;
+    //         0xFFFFFFFF = miss (not currently resident in VRAM or pinned spillover).
+    void flush_slot_table_if_dirty() {
+        ensure_moe_device_tables();
+        if (!slot_table_dirty) return;
+        const std::size_t total_tab = static_cast<std::size_t>(n_layers) * static_cast<std::size_t>(n_experts);
+        std::vector<std::uint32_t> host_tab(total_tab);
+        for (int il = 0; il < n_layers; ++il) {
+            const LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
+            std::uint32_t* dp = host_tab.data() + static_cast<std::size_t>(il) * static_cast<std::size_t>(n_experts);
+            for (int e = 0; e < n_experts; ++e) {
+                const int sl = L.expert_slot[static_cast<std::size_t>(e)];
+                if (sl >= 0) {
+                    dp[e] = static_cast<std::uint32_t>(sl);
+                } else {
+                    auto it = spill_map.find(spill_key(il, e));
+                    dp[e] = (it != spill_map.end())
+                        ? (0x80000000u | static_cast<std::uint32_t>(it->second))
+                        : 0xFFFFFFFFu;
+                }
+            }
+        }
+        moe_slot_table_dev.host_to_device(host_tab.data(), total_tab * sizeof(std::uint32_t));
+        slot_table_dirty = false;
+    }
+
+    void refresh_moe_slot_tables() {
+        flush_slot_table_if_dirty();
+        for (int il = 0; il < n_layers; ++il) {
+            moe_sel_ids_pinned[static_cast<std::size_t>(il)].ensure(16);
+            moe_miss_ids_pinned[static_cast<std::size_t>(il)].ensure(16);
+            moe_miss_w_pinned[static_cast<std::size_t>(il)].ensure(16);
+        }
+    }
+
+    // Count how many experts in layer `il` are NOT in VRAM or pinned spillover.
+    int layer_miss_count(int il) const {
+        const LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
+        int miss = 0;
+        for (int e = 0; e < n_experts; ++e) {
+            if (L.expert_slot[static_cast<std::size_t>(e)] < 0 &&
+                spill_map.find(spill_key(il, e)) == spill_map.end()) {
+                ++miss;
+            }
+        }
+        return miss;
+    }
+
+    bool all_experts_covered() const {
+        for (int il = 0; il < n_layers; ++il) {
+            if (layer_miss_count(il) > 0) return false;
+        }
+        return true;
+    }
+
+    // LM head greedy argmax buffers.
+    Buffer lm_argmax_dev;
+    PinnedBuf<std::int32_t> lm_argmax_host;
+    PinnedBuf<std::uint32_t> moe_meta_ring; // per-layer 8 u32 pinned meta (CPU-readable)
+    Buffer moe_meta_dev;                    // 16-byte VRAM copy for dyn_hc n_exp_dev read
+    Buffer moe_slot_table_dev;              // [n_layers * n_experts] u32 slot table in VRAM
+    bool slot_table_dirty = true;
+    PinnedBuf<std::int64_t> pos_pinned;
+    PinnedBuf<std::int32_t> reset_flag_pinned;
+    PinnedBuf<std::uint32_t> moe_miss_flag_pinned;
+    bool force_safe_moe = false;
+    std::int64_t current_pos = -1;
+
+    // Contiguous GDN recurrent state & conv-hist pools (30 MiB FP16 state + ~2.8 MiB hist).
+    bool gdn_fp16_state = true;
+    int n_gdn_layers = 0;
+    std::vector<int> gdn_layer_slot; // [n_layers] -> 0..n_gdn_layers-1, or -1 if QSA
+    Buffer gdn_state_pool;
+    Buffer gdn_hist_pool;
+    Buffer gdn_state_snap_pool;
+    Buffer gdn_hist_snap_pool;
+    std::size_t gdn_state_layer_bytes = 0;
+    std::size_t gdn_hist_layer_bytes = 0;
+    std::vector<std::unique_ptr<Buffer>> ple_hist_snap;
+    bool has_snapshot = false;
+
+    void ensure_gdn_pools(int n_v, int S, int conv_channels, int hist_rows) {
+        if (n_gdn_layers <= 0) return;
+        const std::size_t elem_sz = gdn_fp16_state ? sizeof(std::uint16_t) : sizeof(float);
+        const std::size_t st_raw = static_cast<std::size_t>(n_v) * static_cast<std::size_t>(S) *
+                                   static_cast<std::size_t>(S) * elem_sz;
+        const std::size_t st_aligned = (st_raw + 255u) & ~std::size_t(255u);
+        const std::size_t need_st = st_aligned * static_cast<std::size_t>(n_gdn_layers);
+        if (gdn_state_pool.size() < need_st) {
+            gdn_state_pool = Buffer(need_st);
+            gdn_state_layer_bytes = st_aligned;
+            gdn_state_snap_pool = Buffer();
+            has_snapshot = false;
+        }
+        const std::size_t h_raw = static_cast<std::size_t>(std::max(hist_rows, 1)) *
+                                  static_cast<std::size_t>(conv_channels) * sizeof(float);
+        const std::size_t h_aligned = (h_raw + 255u) & ~std::size_t(255u);
+        const std::size_t need_h = h_aligned * static_cast<std::size_t>(n_gdn_layers);
+        if (gdn_hist_pool.size() < need_h) {
+            gdn_hist_pool = Buffer(need_h);
+            gdn_hist_layer_bytes = h_aligned;
+            gdn_hist_snap_pool = Buffer();
+            has_snapshot = false;
+        }
+    }
+
+    void* gdn_state_ptr(int il) {
+        if (il < 0 || il >= static_cast<int>(gdn_layer_slot.size())) return nullptr;
+        const int slot = gdn_layer_slot[static_cast<std::size_t>(il)];
+        if (slot < 0 || !gdn_state_pool.data()) return nullptr;
+        return static_cast<std::uint8_t*>(gdn_state_pool.data()) +
+               static_cast<std::size_t>(slot) * gdn_state_layer_bytes;
+    }
+
+    float* gdn_hist_ptr(int il) {
+        if (il < 0 || il >= static_cast<int>(gdn_layer_slot.size())) return nullptr;
+        const int slot = gdn_layer_slot[static_cast<std::size_t>(il)];
+        if (slot < 0 || !gdn_hist_pool.data()) return nullptr;
+        return reinterpret_cast<float*>(
+            static_cast<std::uint8_t*>(gdn_hist_pool.data()) +
+            static_cast<std::size_t>(slot) * gdn_hist_layer_bytes);
+    }
+
+    void ensure_snapshot_pools() {
+        if (gdn_state_pool.size() > 0 && gdn_state_snap_pool.size() < gdn_state_pool.size()) {
+            gdn_state_snap_pool = Buffer(gdn_state_pool.size());
+        }
+        if (gdn_hist_pool.size() > 0 && gdn_hist_snap_pool.size() < gdn_hist_pool.size()) {
+            gdn_hist_snap_pool = Buffer(gdn_hist_pool.size());
+        }
+        if (ple_hist_snap.size() < ple_dev.size()) {
+            ple_hist_snap.resize(ple_dev.size());
+        }
+        for (std::size_t i = 0; i < ple_dev.size(); ++i) {
+            if (!ple_dev[i].hist_dev || ple_dev[i].hist_cap <= 0) continue;
+            const std::size_t bytes = static_cast<std::size_t>(ple_dev[i].hist_cap) * sizeof(float);
+            if (!ple_hist_snap[i] || ple_hist_snap[i]->size() < bytes) {
+                ple_hist_snap[i] = std::make_unique<Buffer>(bytes);
+            }
+        }
+    }
+
+    void enqueue_snapshot_recurrent_state_async() {
+        auto& q = get_sycl_queue();
+        if (gdn_state_pool.size() > 0 && gdn_state_snap_pool.size() >= gdn_state_pool.size()) {
+            q.memcpy(gdn_state_snap_pool.data(), gdn_state_pool.data(), gdn_state_pool.size());
+        }
+        if (gdn_hist_pool.size() > 0 && gdn_hist_snap_pool.size() >= gdn_hist_pool.size()) {
+            q.memcpy(gdn_hist_snap_pool.data(), gdn_hist_pool.data(), gdn_hist_pool.size());
+        }
+        for (std::size_t i = 0; i < ple_dev.size() && i < ple_hist_snap.size(); ++i) {
+            if (!ple_dev[i].hist_dev || !ple_hist_snap[i] || ple_dev[i].hist_cap <= 0) continue;
+            q.memcpy(ple_hist_snap[i]->data(), ple_dev[i].hist_dev->data(),
+                     static_cast<std::size_t>(ple_dev[i].hist_cap) * sizeof(float));
+        }
+        has_snapshot = true;
+    }
+
+    // Per-layer MoE pinned host outputs written by GPU router kernel.
+    std::vector<PinnedBuf<std::uint32_t>> moe_sel_ids_pinned;
+    std::vector<PinnedBuf<std::uint32_t>> moe_miss_ids_pinned;
+    std::vector<PinnedBuf<float>> moe_miss_w_pinned;
+    // Per-layer pinned staging for PLE input emb (graph-safe).
+    std::vector<PinnedBuf<float>> ple_emb_host_by_layer;
+
+    // SYCL command_graph capture/replay state (slot 0 = full logits, slot 1 = greedy argmax).
+    using SyclGraphMod = sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::modifiable>;
+    using SyclGraphExec = sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>;
+    struct CapturedGraph {
+        bool valid = false;
+        std::optional<SyclGraphExec> exec;
+        bool argmax_mode = false;
+        std::size_t min_qsa_kv_cap = 0;
+        std::size_t min_qsa_mask_cap = 0;
+        float lam = 0.0f;
+        int prot = 0;
+        int hc = 0;
+        int embd = 0;
+        int hc_lr = 0;
+        int vocab = 0;
+        bool has_snap_in_graph = false;
+    };
+    CapturedGraph graph_slots[2];
+    std::optional<SyclGraphMod> active_mod_graph;
+    CapturedGraph pending_graph_meta;
+    int pending_graph_slot = 0;
+    bool use_command_graph = true;
+    bool graph_recording = false;
+    bool graph_buffers_warmed = false;
+    bool graph_warned_disabled = false;
+
+    void clear_graphs() {
+        for (int i = 0; i < 2; ++i) {
+            graph_slots[i].valid = false;
+            graph_slots[i].exec.reset();
+        }
+        active_mod_graph.reset();
+        graph_recording = false;
+    }
+
+    bool dbg_disable_moe_gpu = false;
+    bool dbg_disable_ple_gpu = false;
+    bool dbg_disable_qsa_gpu = false;
+    bool dbg_hcfuse = false;
+    bool use_hc3 = true;
+    bool dbg_timing = false;
+
+    // Cached PLE embedding table metadata (avoids 16x linear find_tensor scans/token).
+    const std::uint8_t* ple_table_base = nullptr;
+    GGMLType ple_table_type = GGMLType::F32;
+    std::size_t ple_table_cols = 0;
+    std::size_t ple_table_row_bytes = 0;
+    std::size_t ple_table_rows = 0;
+
+    // Last seen token position for diagnostics.
+    std::int64_t last_seen_pos = -1;
+
     // ---- Host RAM raw-slice cache (for CPU misses) ----
     struct RamEntry {
         std::shared_ptr<std::uint8_t[]> data;
@@ -1038,9 +1326,7 @@ struct Qwen4GpuBackend::Impl {
     std::size_t ram_budget = 6ull * 1024ull * 1024ull * 1024ull;
     std::size_t ram_hits = 0, ram_misses = 0;
 
-    // GPU GDN recurrent states: one Buffer per layer (lazily allocated on first GDN layer use).
-    std::vector<std::unique_ptr<Buffer>> gdn_states;
-    std::vector<std::unique_ptr<Buffer>> gdn_conv_hist; // [d_conv-1, conv_channels] per layer
+    // GPU GDN staging buffers (state/hist live in contiguous pools above).
     Buffer gdn_out_dev;  // staging for state-update output (n_v*S floats)
     Buffer gdn_norm_f16; // fp16 normed activation for ssm_out
     Buffer gdn_final_out;// fp32 ssm_out output (embd floats)
@@ -1246,27 +1532,95 @@ struct Qwen4GpuBackend::Impl {
             nit = hc_norm_dev.find(prefix);
         }
         const float* w_norm_dev = static_cast<const float*>(nit->second->data());
-        kernel_hc_xn_f32_f16(static_cast<const float*>(hc_res_dev.data()), w_norm_dev,
-                             static_cast<float*>(hc_x_f32.data()),
-                             static_cast<std::uint16_t*>(hc_x_f16.data()), hc, embd, eps);
-        kernel_linear_q4_f16_f32(
-            static_cast<const std::uint16_t*>(hc_x_f16.data()),
-            static_cast<const std::uint32_t*>(wd.packed.data()),
-            static_cast<const std::uint16_t*>(wd.scales.data()),
-            nullptr, static_cast<float*>(hc_down_out.data()), 1, wd.cols, wd.rows);
-        kernel_hc_down_post_f32(static_cast<const float*>(hc_down_out.data()),
-                                static_cast<std::uint16_t*>(hc_lo_f16.data()),
-                                static_cast<float*>(hc_inject.data()), hc, hc_lr, has_inject);
-        kernel_linear_q4_f16_f32(
-            static_cast<const std::uint16_t*>(hc_lo_f16.data()),
-            static_cast<const std::uint32_t*>(wu.packed.data()),
-            static_cast<const std::uint16_t*>(wu.scales.data()),
-            nullptr, static_cast<float*>(hc_gate_out.data()), 1, wu.cols, wu.rows);
-        kernel_hc_mix_final_f32_f16(static_cast<const float*>(hc_x_f32.data()),
-                                    static_cast<const float*>(hc_gate_out.data()),
+        if (dbg_hcfuse) {
+            kernel_hc_xn_wd_q4_f32(static_cast<const float*>(hc_res_dev.data()), w_norm_dev,
+                                   static_cast<float*>(hc_x_f32.data()),
+                                   static_cast<const std::uint32_t*>(wd.packed.data()),
+                                   static_cast<const std::uint16_t*>(wd.scales.data()),
+                                   static_cast<float*>(hc_down_out.data()),
+                                   hc, embd, n_total, eps);
+            kernel_hc_up_mix_q4_f32(static_cast<const float*>(hc_down_out.data()),
+                                    static_cast<const float*>(hc_x_f32.data()),
+                                    static_cast<const std::uint32_t*>(wu.packed.data()),
+                                    static_cast<const std::uint16_t*>(wu.scales.data()),
+                                    static_cast<float*>(hc_inject.data()),
                                     write_f32 ? static_cast<float*>(hc_mixed.data()) : nullptr,
-                                    out_f16, hc, embd);
+                                    out_f16, hc, embd, hc_lr, has_inject);
+        } else if (use_hc3) {
+            kernel_hc_xn_f32_f16(static_cast<const float*>(hc_res_dev.data()), w_norm_dev,
+                                 static_cast<float*>(hc_x_f32.data()),
+                                 static_cast<std::uint16_t*>(hc_x_f16.data()), hc, embd, eps);
+            kernel_hc_wd_post_q4_f16(static_cast<const std::uint16_t*>(hc_x_f16.data()),
+                                     static_cast<const std::uint32_t*>(wd.packed.data()),
+                                     static_cast<const std::uint16_t*>(wd.scales.data()),
+                                     static_cast<std::uint16_t*>(hc_lo_f16.data()),
+                                     static_cast<float*>(hc_inject.data()),
+                                     hc, embd, hc_lr, has_inject);
+            kernel_hc_wu_mix_q4_f16(static_cast<const std::uint16_t*>(hc_lo_f16.data()),
+                                    static_cast<const float*>(hc_x_f32.data()),
+                                    static_cast<const std::uint32_t*>(wu.packed.data()),
+                                    static_cast<const std::uint16_t*>(wu.scales.data()),
+                                    write_f32 ? static_cast<float*>(hc_mixed.data()) : nullptr,
+                                    out_f16, hc, embd, hc_lr);
+        } else {
+            kernel_hc_xn_f32_f16(static_cast<const float*>(hc_res_dev.data()), w_norm_dev,
+                                 static_cast<float*>(hc_x_f32.data()),
+                                 static_cast<std::uint16_t*>(hc_x_f16.data()), hc, embd, eps);
+            kernel_linear_q4_f16_f32(
+                static_cast<const std::uint16_t*>(hc_x_f16.data()),
+                static_cast<const std::uint32_t*>(wd.packed.data()),
+                static_cast<const std::uint16_t*>(wd.scales.data()),
+                nullptr, static_cast<float*>(hc_down_out.data()), 1, wd.cols, wd.rows);
+            kernel_hc_down_post_f32(static_cast<const float*>(hc_down_out.data()),
+                                    static_cast<std::uint16_t*>(hc_lo_f16.data()),
+                                    static_cast<float*>(hc_inject.data()), hc, hc_lr, has_inject);
+            kernel_linear_q4_f16_f32(
+                static_cast<const std::uint16_t*>(hc_lo_f16.data()),
+                static_cast<const std::uint32_t*>(wu.packed.data()),
+                static_cast<const std::uint16_t*>(wu.scales.data()),
+                nullptr, static_cast<float*>(hc_gate_out.data()), 1, wu.cols, wu.rows);
+            kernel_hc_mix_final_f32_f16(static_cast<const float*>(hc_x_f32.data()),
+                                        static_cast<const float*>(hc_gate_out.data()),
+                                        write_f32 ? static_cast<float*>(hc_mixed.data()) : nullptr,
+                                        out_f16, hc, embd);
+        }
         return true;
+    }
+
+    const QsaFullState* resolve_qsa_full(int il) {
+        if (qsa_full.empty()) qsa_full.resize(static_cast<std::size_t>(n_layers));
+        auto& qs = qsa_full[static_cast<std::size_t>(il)];
+        if (!qs.resolved) {
+            const std::string lpfx = "blk." + std::to_string(il) + ".";
+            auto R = [&](const std::string& n) -> const ResidentW* {
+                auto it = resident.find(lpfx + n);
+                return it == resident.end() ? nullptr : &it->second;
+            };
+            qs.wq = R("attn_q.weight");
+            qs.wk = R("attn_k.weight");
+            qs.wv = R("attn_v.weight");
+            qs.wo = R("attn_output.weight");
+            qs.w_idx_k = R("indexer.k_proj.weight");
+            qs.w_idx_q = R("indexer.q_proj.weight");
+            if (!qs.wq || !qs.wk || !qs.wv || !qs.wo) return nullptr;
+            qs.resolved = true;
+        }
+        return &qs;
+    }
+
+    const PleLayerDev* resolve_ple_dev(int il) {
+        if (ple_dev.empty()) ple_dev.resize(static_cast<std::size_t>(n_layers));
+        auto& p = ple_dev[static_cast<std::size_t>(il)];
+        if (!p.resolved) {
+            const std::string lpfx = "blk." + std::to_string(il) + ".";
+            auto itk = resident.find(lpfx + "ple_key.weight");
+            auto itv = resident.find(lpfx + "ple_value.weight");
+            if (itk == resident.end() || itv == resident.end()) return nullptr;
+            p.w_key = &itk->second;
+            p.w_value = &itv->second;
+            p.resolved = true;
+        }
+        return &p;
     }
 
     const GdnStatic* resolve_gdn_static(int il, const float* conv_w, const float* dt,
@@ -1676,6 +2030,7 @@ struct Qwen4GpuBackend::Impl {
             r.packed.shrink_to_fit();
             L.owner[static_cast<std::size_t>(slot)] = r.ex;
             L.expert_slot[static_cast<std::size_t>(r.ex)] = slot;
+            slot_table_dirty = true;
             if (!evicted) ++raw_resident_experts;
             ++promotes;
         }
@@ -1713,6 +2068,7 @@ struct Qwen4GpuBackend::Impl {
         LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
         if (L.expert_slot[static_cast<std::size_t>(ex)] >= 0) return true;
         if (L.n_slots <= 0 || !raw_arena) return false;
+        slot_table_dirty = true;
         int slot = -1;
         for (int s = 0; s < L.n_slots; ++s) {
             if (L.owner[static_cast<std::size_t>(s)] < 0) { slot = s; break; }
@@ -1928,9 +2284,8 @@ struct Qwen4GpuBackend::Impl {
     }
 
     void warm_fill_from_usage() {
-        // Synchronous warm-fill at startup: read disk-cached experts sorted by file offset,
-        // transcode only uncached experts in parallel via the CPU pool, append them to the
-        // .bmgq4 disk cache, upload to VRAM in pinned chunks, then pre-fill pinned spillover.
+        // Double-buffered warm-fill at startup: read disk-cached experts sorted by file offset
+        // directly into alternating pinned staging buffers so NVMe reads overlap with async H2D DMA.
         if (!raw_arena || usage.empty()) return;
         if (!pool) pool = std::make_unique<ExpertPool>(std::max(1u, std::thread::hardware_concurrency()));
         const auto t0 = std::chrono::high_resolution_clock::now();
@@ -1939,6 +2294,22 @@ struct Qwen4GpuBackend::Impl {
         std::uint8_t* arena = static_cast<std::uint8_t*>(raw_arena->data());
         auto& q = get_sycl_queue();
         constexpr std::size_t UPLOAD_CHUNK_SLOTS = 32;
+        std::size_t max_slot_sz = 0;
+        for (int il = 0; il < n_layers; ++il) {
+            max_slot_sz = std::max(max_slot_sz, layer_slots[static_cast<std::size_t>(il)].slot_size);
+        }
+        PinnedBuf<std::uint8_t> stage[2];
+        if (max_slot_sz > 0) {
+            stage[0].ensure(UPLOAD_CHUNK_SLOTS * max_slot_sz);
+            stage[1].ensure(UPLOAD_CHUNK_SLOTS * max_slot_sz);
+        }
+        sycl::event ev[2];
+        bool has_ev[2] = {false, false};
+        int buf_idx = 0;
+        auto wait_buf = [&](int bi) {
+            if (has_ev[bi]) { ev[bi].wait(); has_ev[bi] = false; }
+        };
+
         for (int il = 0; il < n_layers; ++il) {
             LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
             if (L.n_slots <= 0) continue;
@@ -1955,81 +2326,106 @@ struct Qwen4GpuBackend::Impl {
                 picks.push_back(pr.second);
             }
             if (picks.empty()) continue;
-            std::vector<std::uint8_t> host(picks.size() * L.slot_size);
-            std::vector<int> ok(picks.size(), 1);
-            struct DiskPick { std::size_t pi; int ex; std::uint64_t off; };
+            struct DiskPick { int ex; std::uint64_t off; };
             std::vector<DiskPick> disk_picks;
-            std::vector<std::size_t> transcode_picks;
+            std::vector<int> transcode_picks;
             disk_picks.reserve(picks.size());
-            for (std::size_t pi = 0; pi < picks.size(); ++pi) {
-                const int ex = picks[pi];
+            for (int ex : picks) {
                 if (has_expert_on_disk(il, ex)) {
-                    disk_picks.push_back({pi, ex, expert_disk_offset(il, ex)});
+                    disk_picks.push_back({ex, expert_disk_offset(il, ex)});
                 } else {
-                    transcode_picks.push_back(pi);
+                    transcode_picks.push_back(ex);
                 }
             }
             // Read cached experts in ascending file-offset order for sequential NVMe bandwidth.
             std::sort(disk_picks.begin(), disk_picks.end(),
                       [](const DiskPick& a, const DiskPick& b) { return a.off < b.off; });
-            for (const auto& dp : disk_picks) {
-                std::uint8_t* dst = host.data() + dp.pi * L.slot_size;
-                if (read_expert_from_disk(il, dp.ex, dst, L.slot_size)) {
-                    ++from_disk;
-                } else {
-                    transcode_picks.push_back(dp.pi);
+            std::size_t slot_cursor = 0;
+            for (std::size_t p0 = 0; p0 < disk_picks.size(); p0 += UPLOAD_CHUNK_SLOTS) {
+                const std::size_t pn = std::min(UPLOAD_CHUNK_SLOTS, disk_picks.size() - p0);
+                wait_buf(buf_idx);
+                std::uint8_t* dst_base = stage[buf_idx].data();
+                std::size_t ok_cnt = 0;
+                const std::size_t slot_start = slot_cursor;
+                for (std::size_t k = 0; k < pn; ++k) {
+                    const int ex = disk_picks[p0 + k].ex;
+                    if (read_expert_from_disk(il, ex, dst_base + ok_cnt * L.slot_size, L.slot_size)) {
+                        const std::size_t sl = slot_start + ok_cnt;
+                        L.owner[sl] = ex;
+                        L.expert_slot[static_cast<std::size_t>(ex)] = static_cast<int>(sl);
+                        ++ok_cnt;
+                        ++from_disk;
+                        ++filled;
+                    } else {
+                        transcode_picks.push_back(ex);
+                    }
+                }
+                if (ok_cnt > 0) {
+                    ev[buf_idx] = q.memcpy(arena + L.base_off + slot_start * L.slot_size,
+                                           dst_base, ok_cnt * L.slot_size);
+                    has_ev[buf_idx] = true;
+                    slot_cursor += ok_cnt;
+                    buf_idx ^= 1;
                 }
             }
-            // Transcode only uncached experts (3 matrices per expert in parallel).
+            // Transcode uncached experts directly into alternating pinned staging buffers.
             if (!transcode_picks.empty()) {
-                pool->parallel_for(transcode_picks.size() * 3, [&](std::size_t t) {
-                    const std::size_t pi = transcode_picks[t / 3];
-                    const int kind = static_cast<int>(t % 3);
-                    const int ex = picks[pi];
-                    const LayerSrcTypes& st = layer_src_types[static_cast<std::size_t>(il)];
-                    GGMLType ty;
-                    std::size_t rows, cols;
-                    std::uint64_t dst_off, dst_pb;
-                    if (kind == 0) { ty = st.g; rows = L.g_rows; cols = L.g_cols; dst_off = L.g_off; dst_pb = L.g_packed_bytes; }
-                    else if (kind == 1) { ty = st.u; rows = L.u_rows; cols = L.u_cols; dst_off = L.u_off; dst_pb = L.u_packed_bytes; }
-                    else { ty = st.d; rows = L.d_rows; cols = L.d_cols; dst_off = L.d_off; dst_pb = L.d_packed_bytes; }
-                    const std::size_t bs = GGUFReader::ggml_type_block_size(ty);
-                    const std::size_t bb = GGUFReader::ggml_type_block_bytes(ty);
-                    const std::size_t raw_bytes = rows * (cols / bs) * bb;
-                    const std::uint8_t* raw = model->tensor_raw_ptr(
-                        expert_tensor_name(il, kind), static_cast<std::uint64_t>(ex) * raw_bytes, raw_bytes);
-                    if (!raw) { ok[pi] = 0; return; }
-                    std::uint8_t* dst = host.data() + pi * L.slot_size;
-                    transcode_gguf_to_bmg_q4(
-                        ty, raw, rows, cols,
-                        reinterpret_cast<std::uint32_t*>(dst + dst_off),
-                        reinterpret_cast<std::uint16_t*>(dst + dst_off + dst_pb));
-                });
-                for (std::size_t pi : transcode_picks) {
-                    if (!ok[pi]) continue;
-                    ++transcoded;
-                    if (exp_disk_open) {
-                        append_expert_to_disk(il, picks[pi], host.data() + pi * L.slot_size, L.slot_size);
+                const LayerSrcTypes& st = layer_src_types[static_cast<std::size_t>(il)];
+                for (std::size_t p0 = 0; p0 < transcode_picks.size(); p0 += UPLOAD_CHUNK_SLOTS) {
+                    const std::size_t pn = std::min(UPLOAD_CHUNK_SLOTS, transcode_picks.size() - p0);
+                    wait_buf(buf_idx);
+                    std::uint8_t* dst_base = stage[buf_idx].data();
+                    std::vector<int> ok(pn, 1);
+                    pool->parallel_for(pn * 3, [&](std::size_t t) {
+                        const std::size_t ci = t / 3;
+                        const int kind = static_cast<int>(t % 3);
+                        const int ex = transcode_picks[p0 + ci];
+                        GGMLType ty;
+                        std::size_t rows, cols;
+                        std::uint64_t dst_off, dst_pb;
+                        if (kind == 0) { ty = st.g; rows = L.g_rows; cols = L.g_cols; dst_off = L.g_off; dst_pb = L.g_packed_bytes; }
+                        else if (kind == 1) { ty = st.u; rows = L.u_rows; cols = L.u_cols; dst_off = L.u_off; dst_pb = L.u_packed_bytes; }
+                        else { ty = st.d; rows = L.d_rows; cols = L.d_cols; dst_off = L.d_off; dst_pb = L.d_packed_bytes; }
+                        const std::size_t bs = GGUFReader::ggml_type_block_size(ty);
+                        const std::size_t bb = GGUFReader::ggml_type_block_bytes(ty);
+                        const std::size_t raw_bytes = rows * (cols / bs) * bb;
+                        const std::uint8_t* raw = model->tensor_raw_ptr(
+                            expert_tensor_name(il, kind), static_cast<std::uint64_t>(ex) * raw_bytes, raw_bytes);
+                        if (!raw) { ok[ci] = 0; return; }
+                        std::uint8_t* dst = dst_base + ci * L.slot_size;
+                        transcode_gguf_to_bmg_q4(
+                            ty, raw, rows, cols,
+                            reinterpret_cast<std::uint32_t*>(dst + dst_off),
+                            reinterpret_cast<std::uint16_t*>(dst + dst_off + dst_pb));
+                    });
+                    // Compact any failed entries before DMA and append valid ones to disk cache.
+                    std::size_t ok_cnt = 0;
+                    const std::size_t slot_start = slot_cursor;
+                    for (std::size_t ci = 0; ci < pn; ++ci) {
+                        if (!ok[ci]) continue;
+                        const int ex = transcode_picks[p0 + ci];
+                        std::uint8_t* src_p = dst_base + ci * L.slot_size;
+                        if (exp_disk_open) append_expert_to_disk(il, ex, src_p, L.slot_size);
+                        if (ok_cnt != ci) std::memcpy(dst_base + ok_cnt * L.slot_size, src_p, L.slot_size);
+                        const std::size_t sl = slot_start + ok_cnt;
+                        L.owner[sl] = ex;
+                        L.expert_slot[static_cast<std::size_t>(ex)] = static_cast<int>(sl);
+                        ++ok_cnt;
+                        ++transcoded;
+                        ++filled;
+                    }
+                    if (ok_cnt > 0) {
+                        ev[buf_idx] = q.memcpy(arena + L.base_off + slot_start * L.slot_size,
+                                               dst_base, ok_cnt * L.slot_size);
+                        has_ev[buf_idx] = true;
+                        slot_cursor += ok_cnt;
+                        buf_idx ^= 1;
                     }
                 }
             }
-            // Upload to VRAM in pinned staging chunks (avoids extra 220+ MiB pinned alloc).
-            const std::size_t chunk_slots = std::min(UPLOAD_CHUNK_SLOTS, picks.size());
-            io_stage.ensure(chunk_slots * L.slot_size);
-            for (std::size_t p0 = 0; p0 < picks.size(); p0 += chunk_slots) {
-                const std::size_t pn = std::min(chunk_slots, picks.size() - p0);
-                const std::size_t bytes = pn * L.slot_size;
-                std::memcpy(io_stage.data(), host.data() + p0 * L.slot_size, bytes);
-                q.memcpy(arena + L.base_off + p0 * L.slot_size, io_stage.data(), bytes).wait();
-            }
-            for (std::size_t pi = 0; pi < picks.size(); ++pi) {
-                if (!ok[pi]) continue;
-                const int ex = picks[pi];
-                L.owner[pi] = ex;
-                L.expert_slot[static_cast<std::size_t>(ex)] = static_cast<int>(pi);
-                ++filled;
-            }
         }
+        wait_buf(0);
+        wait_buf(1);
         // Pre-fill pinned spillover pool with hottest non-VRAM experts already cached on disk.
         if (spill_n_slots > 0 && exp_disk_open) {
             struct SpillCand { float count; int il; int ex; std::uint64_t off; };
@@ -2064,6 +2460,7 @@ struct Qwen4GpuBackend::Impl {
         }
         flush_expert_disk_index();
         raw_resident_experts = filled;
+        slot_table_dirty = true;
         const auto t1 = std::chrono::high_resolution_clock::now();
         if (verbose) {
             std::cout << "Qwen4GpuBackend: warm-filled " << filled << " VRAM experts ("
@@ -2112,12 +2509,26 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
     }
     im.close_expert_disk_cache();
     im.release_spill_pool();
+    im.clear_graphs();
+    im.graph_buffers_warmed = false;
+    im.graph_warned_disabled = false;
+    im.gdn_state_pool = Buffer();
+    im.gdn_hist_pool = Buffer();
+    im.gdn_state_snap_pool = Buffer();
+    im.gdn_hist_snap_pool = Buffer();
+    im.gdn_state_layer_bytes = 0;
+    im.gdn_hist_layer_bytes = 0;
+    im.ple_hist_snap.clear();
+    im.ple_emb_host_by_layer.clear();
+    im.has_snapshot = false;
     im.resident.clear();
     im.hc_cache.clear();
     im.hc_norm_dev.clear();
     im.gdn_static.clear();
     im.qsa_static.clear();
+    im.qsa_full.clear();
     im.qsa_layers.clear();
+    im.ple_dev.clear();
     im.moe_static.clear();
     im.lm_head_w = nullptr;
     im.layer_slots.clear();
@@ -2140,6 +2551,14 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
     const Qwen4Config& cfg = model->qwen4_config();
     im.n_layers = static_cast<int>(cfg.n_layers);
     im.n_experts = static_cast<int>(cfg.n_expert);
+    im.gdn_layer_slot.assign(static_cast<std::size_t>(im.n_layers), -1);
+    im.n_gdn_layers = 0;
+    for (int il = 0; il < im.n_layers; ++il) {
+        const bool recr = il < static_cast<int>(cfg.is_recurrent.size()) &&
+                          cfg.is_recurrent[static_cast<std::size_t>(il)] != 0;
+        if (recr) im.gdn_layer_slot[static_cast<std::size_t>(il)] = im.n_gdn_layers++;
+    }
+    im.ple_emb_host_by_layer.resize(static_cast<std::size_t>(im.n_layers));
     im.usage.assign(static_cast<std::size_t>(im.n_layers) * static_cast<std::size_t>(im.n_experts), 0.0f);
     im.model_fingerprint = compute_model_fingerprint(model);
 
@@ -2331,15 +2750,59 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
                   << " MiB (" << im.spill_n_slots << " slots); RAM slice cache "
                   << (im.ram_budget / (1024.0 * 1024.0)) << " MiB\n";
     }
-    // Pre-touch all expert tensors' mmap mappings on the main thread (initializes mappings_ once)
-    // so the background promoter thread can read raw pointers safely.
+    // Pre-touch all expert tensors' and PLE table mmap mappings on the main thread
+    // so parallel gather and background promoter threads read raw pointers safely.
     for (int il = 0; il < im.n_layers; ++il) {
         for (int kind = 0; kind < 3; ++kind) {
             (void)model->tensor_raw_ptr(expert_tensor_name(il, kind), 0, 1);
         }
     }
+    im.ple_table_base = nullptr;
+    im.ple_table_cols = 0;
+    im.ple_table_row_bytes = 0;
+    im.ple_table_rows = 0;
+    if (const TensorInfo* ti = model->get_tensor_info("per_layer_token_embd.weight");
+        ti && ti->dims.size() >= 2) {
+        const std::size_t cols = static_cast<std::size_t>(ti->dims[ti->dims.size() - 1]);
+        const std::size_t rows = static_cast<std::size_t>(ti->dims[ti->dims.size() - 2]);
+        const std::size_t bs = GGUFReader::ggml_type_block_size(ti->type);
+        const std::size_t bb = GGUFReader::ggml_type_block_bytes(ti->type);
+        if (bs > 0 && (cols % bs) == 0 && rows > 0) {
+            const std::size_t row_bytes = (cols / bs) * bb;
+            if (const std::uint8_t* p = model->tensor_raw_ptr("per_layer_token_embd.weight", 0, row_bytes)) {
+                im.ple_table_base = p;
+                im.ple_table_type = ti->type;
+                im.ple_table_cols = cols;
+                im.ple_table_row_bytes = row_bytes;
+                im.ple_table_rows = rows;
+            }
+        }
+    }
     im.open_expert_disk_cache();
     im.warm_fill_from_usage();
+    im.refresh_moe_slot_tables();
+    im.pos_pinned.ensure(1);
+    im.pos_pinned[0] = -1;
+    im.reset_flag_pinned.ensure(1);
+    im.reset_flag_pinned[0] = 1;
+    im.moe_miss_flag_pinned.ensure(1);
+    im.moe_miss_flag_pinned[0] = 0;
+    im.dbg_disable_moe_gpu = false;
+    im.dbg_disable_ple_gpu = false;
+    im.dbg_disable_qsa_gpu = false;
+    im.dbg_hcfuse = false;
+    im.use_hc3 = true;
+    im.dbg_timing = false;
+    im.use_command_graph = true;
+    im.gdn_fp16_state = true;
+    if (const char* e = std::getenv("BATTLEMAGE_V095_MOE")) im.dbg_disable_moe_gpu = (e[0] == '0');
+    if (const char* e = std::getenv("BATTLEMAGE_V095_PLE")) im.dbg_disable_ple_gpu = (e[0] == '0');
+    if (const char* e = std::getenv("BATTLEMAGE_V095_QSA")) im.dbg_disable_qsa_gpu = (e[0] == '0');
+    if (const char* e = std::getenv("BATTLEMAGE_V095_HCFUSE")) im.dbg_hcfuse = (e[0] == '1');
+    if (const char* e = std::getenv("BATTLEMAGE_V095_HC3")) im.use_hc3 = (e[0] != '0');
+    if (const char* e = std::getenv("BATTLEMAGE_QWEN4_TIMING")) im.dbg_timing = (e[0] == '1');
+    if (const char* e = std::getenv("BATTLEMAGE_V095_GRAPH")) im.use_command_graph = (e[0] != '0');
+    if (const char* e = std::getenv("BATTLEMAGE_GDN_FP32_STATE")) im.gdn_fp16_state = (e[0] != '1');
     im.start_promoter();
     return !im.resident.empty();
 }
@@ -2348,6 +2811,303 @@ bool Qwen4GpuBackend::has_weight(const std::string& name) const {
     return impl_->resident.find(name) != impl_->resident.end();
 }
 
+bool Qwen4GpuBackend::qsa_full_dev_step(int il, std::int64_t pos, const float* hc_norm,
+                                        const float* idx_k_norm, const float* idx_q_norm_w,
+                                        const float* attn_q_norm, const float* attn_k_norm,
+                                        int hc, int embd, int hc_lr,
+                                        int n_heads, int n_kv, int hd,
+                                        int idx_h, int idx_dim, int kpool, int top_k,
+                                        int rope_dim, float rope_theta, float eps) {
+    Impl& im = *impl_;
+    if (il < 0 || il >= im.n_layers || embd <= 0 || n_heads <= 0 || n_kv <= 0 || hd <= 0) return false;
+    if (im.dbg_disable_qsa_gpu) return false;
+    const Impl::QsaFullState* qs = im.resolve_qsa_full(il);
+    if (!qs) return false;
+    const std::size_t hc_n_total = static_cast<std::size_t>(hc_lr) + static_cast<std::size_t>(hc);
+    im.ensure_hc_buffers(hc, embd, hc_lr, hc_n_total);
+    const std::string hc_prefix = "blk." + std::to_string(il) + ".hc_attn_";
+    if (!im.enqueue_hc_mix_dev(hc_prefix, hc_norm, true, hc, embd, hc_lr, eps,
+                               false, static_cast<std::uint16_t*>(im.hc_mixed_f16.data()))) {
+        return false;
+    }
+
+    auto align16 = [](std::size_t v) { return (v + 15u) & ~std::size_t(15u); };
+    const std::size_t kv_dim = static_cast<std::size_t>(n_kv) * static_cast<std::size_t>(hd);
+    const std::size_t qg_dim = 2 * static_cast<std::size_t>(n_heads) * static_cast<std::size_t>(hd);
+    const std::size_t hd_f = static_cast<std::size_t>(n_heads) * static_cast<std::size_t>(hd);
+    const bool do_idx = (idx_h > 0 && idx_dim > 0 && qs->w_idx_k && qs->w_idx_q);
+    const std::size_t idx_q_dim = do_idx ? (static_cast<std::size_t>(idx_h) * static_cast<std::size_t>(idx_dim)) : 0;
+
+    std::size_t off_ik = 0, off_iq = 0, off_q = 0, off_k = 0, off_v = 0, cur = 0;
+    if (do_idx) { off_ik = cur; cur = align16(cur + static_cast<std::size_t>(idx_dim)); }
+    if (do_idx) { off_iq = cur; cur = align16(cur + idx_q_dim); }
+    off_q = cur; cur = align16(cur + qg_dim);
+    off_k = cur; cur = align16(cur + kv_dim);
+    off_v = cur; cur += kv_dim;
+
+    Impl::QsaFullState& mut_qs = im.qsa_full[static_cast<std::size_t>(il)];
+    if (mut_qs.proj_cap < cur) {
+        mut_qs.proj_dev = Buffer(cur * sizeof(float));
+        mut_qs.proj_cap = cur;
+    }
+    const std::size_t total_tok = static_cast<std::size_t>(pos) + 1;
+    // Unified power-of-2 capacity across KV, idx_raw, idx_pool, keep_mask, and idx_scores.
+    const std::size_t kp_sz = static_cast<std::size_t>(std::max(kpool, 1));
+    std::size_t cur_cap = mut_qs.kv_cap_tok;
+    if (cur_cap < total_tok) {
+        if (im.graph_recording) return false; // never reallocate during graph recording
+        std::size_t cap = std::max<std::size_t>(256, cur_cap * 2);
+        while (cap < total_tok) cap *= 2;
+        const std::size_t need_blk = (cap / kp_sz) + 16;
+        if (do_idx) {
+            auto new_raw = std::make_unique<Buffer>(cap * static_cast<std::size_t>(idx_dim) * sizeof(float));
+            if (mut_qs.idx_raw && mut_qs.idx_raw_cap_tok > 0 && pos > 0) {
+                const std::size_t cp = std::min<std::size_t>(static_cast<std::size_t>(pos), mut_qs.idx_raw_cap_tok) *
+                                       static_cast<std::size_t>(idx_dim) * sizeof(float);
+                get_sycl_queue().memcpy(new_raw->data(), mut_qs.idx_raw->data(), cp).wait();
+            }
+            mut_qs.idx_raw = std::move(new_raw);
+            mut_qs.idx_raw_cap_tok = cap;
+
+            auto new_pool = std::make_unique<Buffer>(need_blk * static_cast<std::size_t>(idx_dim) * sizeof(float));
+            if (mut_qs.idx_pool && mut_qs.idx_pool_cap_blk > 0 && pos > 0) {
+                const std::size_t old_blk = static_cast<std::size_t>(pos) / kp_sz;
+                const std::size_t cp_blk = std::min<std::size_t>(old_blk, mut_qs.idx_pool_cap_blk);
+                if (cp_blk > 0) {
+                    get_sycl_queue().memcpy(new_pool->data(), mut_qs.idx_pool->data(),
+                                            cp_blk * static_cast<std::size_t>(idx_dim) * sizeof(float)).wait();
+                }
+            }
+            mut_qs.idx_pool = std::move(new_pool);
+            mut_qs.idx_pool_cap_blk = need_blk;
+
+            if (!mut_qs.idx_scores || mut_qs.idx_scores_cap < need_blk) {
+                mut_qs.idx_scores = std::make_unique<Buffer>(need_blk * sizeof(float));
+                mut_qs.idx_scores_cap = need_blk;
+            }
+        }
+        mut_qs.keep_mask_dev = Buffer(cap);
+        mut_qs.mask_cap = cap;
+
+        auto new_k = std::make_unique<Buffer>(cap * kv_dim * sizeof(float));
+        auto new_v = std::make_unique<Buffer>(cap * kv_dim * sizeof(float));
+        if (mut_qs.k_cache && mut_qs.v_cache && mut_qs.kv_cap_tok > 0 && pos > 0) {
+            const std::size_t cp = std::min<std::size_t>(static_cast<std::size_t>(pos), mut_qs.kv_cap_tok) * kv_dim * sizeof(float);
+            auto& q = get_sycl_queue();
+            q.memcpy(new_k->data(), mut_qs.k_cache->data(), cp);
+            q.memcpy(new_v->data(), mut_qs.v_cache->data(), cp).wait();
+        }
+        mut_qs.k_cache = std::move(new_k);
+        mut_qs.v_cache = std::move(new_v);
+        mut_qs.kv_cap_tok = cap;
+    }
+    if (mut_qs.qnorm_cap < hd_f) {
+        mut_qs.qnorm_dev = Buffer(hd_f * sizeof(float));
+        mut_qs.gate_q_dev = Buffer(hd_f * sizeof(float));
+        mut_qs.qnorm_cap = hd_f;
+    }
+    if (mut_qs.knorm_cap < kv_dim) {
+        mut_qs.knorm_dev = Buffer(kv_dim * sizeof(float));
+        mut_qs.knorm_cap = kv_dim;
+    }
+    if (im.qsa_gated_cap < hd_f) {
+        im.qsa_gated_f16 = Buffer(hd_f * sizeof(std::uint16_t));
+        im.qsa_gated_cap = hd_f;
+    }
+    if (im.qsa_out_cap < static_cast<std::size_t>(embd)) {
+        im.qsa_out_dev = Buffer(static_cast<std::size_t>(embd) * sizeof(float));
+        im.qsa_out_cap = static_cast<std::size_t>(embd);
+    }
+    if (do_idx) {
+        const std::size_t iq_n = static_cast<std::size_t>(idx_h) * static_cast<std::size_t>(idx_dim);
+        if (mut_qs.idx_q_norm_dev.size() < iq_n * sizeof(float)) {
+            mut_qs.idx_q_norm_dev = Buffer(iq_n * sizeof(float));
+        }
+        if (!mut_qs.idx_k_norm_dev) {
+            mut_qs.idx_k_norm_dev = std::make_unique<Buffer>(static_cast<std::size_t>(idx_dim) * sizeof(float));
+            mut_qs.idx_k_norm_dev->host_to_device(idx_k_norm, static_cast<std::size_t>(idx_dim) * sizeof(float));
+        }
+        if (!mut_qs.idx_q_norm_dev_w) {
+            mut_qs.idx_q_norm_dev_w = std::make_unique<Buffer>(static_cast<std::size_t>(idx_dim) * sizeof(float));
+            mut_qs.idx_q_norm_dev_w->host_to_device(idx_q_norm_w, static_cast<std::size_t>(idx_dim) * sizeof(float));
+        }
+    }
+    if (!mut_qs.attn_q_norm_dev) {
+        mut_qs.attn_q_norm_dev = std::make_unique<Buffer>(static_cast<std::size_t>(hd) * sizeof(float));
+        mut_qs.attn_q_norm_dev->host_to_device(attn_q_norm, static_cast<std::size_t>(hd) * sizeof(float));
+    }
+    if (!mut_qs.attn_k_norm_dev) {
+        mut_qs.attn_k_norm_dev = std::make_unique<Buffer>(static_cast<std::size_t>(hd) * sizeof(float));
+        mut_qs.attn_k_norm_dev->host_to_device(attn_k_norm, static_cast<std::size_t>(hd) * sizeof(float));
+    }
+
+    // Projections on GPU.
+    const auto* x16 = static_cast<const std::uint16_t*>(im.hc_mixed_f16.data());
+    auto* pd = static_cast<float*>(mut_qs.proj_dev.data());
+    auto launch = [&](const ResidentW* w, std::size_t off) {
+        kernel_linear_q4_f16_f32(x16, static_cast<const std::uint32_t*>(w->packed.data()),
+                                 static_cast<const std::uint16_t*>(w->scales.data()),
+                                 nullptr, pd + off, 1, w->cols, w->rows);
+    };
+    if (do_idx) {
+        launch(qs->w_idx_k, off_ik);
+        launch(qs->w_idx_q, off_iq);
+    }
+    launch(qs->wq, off_q);
+    launch(qs->wk, off_k);
+    launch(qs->wv, off_v);
+
+    // QSA prep/norm/imrope + indexer/top-k + attention + wo + HC combine, all on GPU.
+    const std::int64_t* pdev = im.graph_recording ? im.pos_pinned.data() : nullptr;
+    const std::size_t pos_arg = im.graph_recording ? 0u : static_cast<std::size_t>(pos);
+    if (do_idx) {
+        kernel_qsa_prep_norm_f32(
+            pd + off_ik, static_cast<float*>(mut_qs.idx_raw->data()),
+            pd + off_iq, static_cast<float*>(mut_qs.idx_q_norm_dev.data()),
+            pd + off_q, static_cast<float*>(mut_qs.qnorm_dev.data()),
+            static_cast<float*>(mut_qs.gate_q_dev.data()),
+            pd + off_k, static_cast<float*>(mut_qs.knorm_dev.data()),
+            static_cast<const float*>(mut_qs.idx_k_norm_dev->data()),
+            static_cast<const float*>(mut_qs.idx_q_norm_dev_w->data()),
+            static_cast<const float*>(mut_qs.attn_q_norm_dev->data()),
+            static_cast<const float*>(mut_qs.attn_k_norm_dev->data()),
+            static_cast<float*>(mut_qs.idx_pool->data()),
+            pos_arg, n_heads, n_kv, hd,
+            idx_h, idx_dim, kpool, rope_dim, rope_theta, eps, pdev);
+        kernel_qsa_index_topk_mask_f32(
+            static_cast<const float*>(mut_qs.idx_q_norm_dev.data()),
+            static_cast<const float*>(mut_qs.idx_pool->data()),
+            static_cast<std::uint8_t*>(mut_qs.keep_mask_dev.data()),
+            static_cast<float*>(mut_qs.idx_scores->data()),
+            pos_arg,
+            pdev ? mut_qs.mask_cap : total_tok,
+            idx_h, idx_dim, kpool, top_k, pdev);
+    } else {
+        kernel_qsa_prep_norm_f32(
+            nullptr, nullptr, nullptr, nullptr,
+            pd + off_q, static_cast<float*>(mut_qs.qnorm_dev.data()),
+            static_cast<float*>(mut_qs.gate_q_dev.data()),
+            pd + off_k, static_cast<float*>(mut_qs.knorm_dev.data()),
+            nullptr, nullptr,
+            static_cast<const float*>(mut_qs.attn_q_norm_dev->data()),
+            static_cast<const float*>(mut_qs.attn_k_norm_dev->data()),
+            nullptr, pos_arg, n_heads, n_kv, hd,
+            0, 0, 0, rope_dim, rope_theta, eps, pdev);
+    }
+
+    kernel_qsa_attention_step_f32(
+        static_cast<float*>(mut_qs.k_cache->data()),
+        static_cast<float*>(mut_qs.v_cache->data()),
+        mut_qs.kv_cap_tok,
+        static_cast<const float*>(mut_qs.qnorm_dev.data()),
+        static_cast<const float*>(mut_qs.knorm_dev.data()),
+        pd + off_v,
+        static_cast<const float*>(mut_qs.gate_q_dev.data()),
+        do_idx ? static_cast<const std::uint8_t*>(mut_qs.keep_mask_dev.data()) : nullptr,
+        nullptr,
+        pos_arg,
+        static_cast<std::size_t>(n_heads), static_cast<std::size_t>(n_kv), static_cast<std::size_t>(hd),
+        static_cast<std::uint16_t*>(im.qsa_gated_f16.data()), pdev);
+    const ResidentW& wo = *qs->wo;
+    kernel_linear_q4_f16_f32(
+        static_cast<const std::uint16_t*>(im.qsa_gated_f16.data()),
+        static_cast<const std::uint32_t*>(wo.packed.data()),
+        static_cast<const std::uint16_t*>(wo.scales.data()),
+        nullptr, static_cast<float*>(im.qsa_out_dev.data()), 1, wo.cols, wo.rows);
+    kernel_hc_combine_f32(static_cast<float*>(im.hc_res_dev.data()),
+                          static_cast<const float*>(im.qsa_out_dev.data()),
+                          static_cast<const float*>(im.hc_inject.data()), hc, embd);
+    return true;
+}
+
+bool Qwen4GpuBackend::ple_full_dev_step(int il, const float* emb,
+                                        const float* norm_key, const float* norm_query,
+                                        const float* norm_conv, const float* conv_w,
+                                        int hc, int embd, int n_heads, int head_dim,
+                                        float eps, int ngram, int kern,
+                                        bool first_token) {
+    Impl& im = *impl_;
+    if (il < 0 || il >= im.n_layers || hc <= 0 || embd <= 0 || n_heads <= 0 || head_dim <= 0) return false;
+    if (!im.graph_recording && !emb) return false;
+    if (im.dbg_disable_ple_gpu) return false;
+    const Impl::PleLayerDev* p = im.resolve_ple_dev(il);
+    if (!p) return false;
+    Impl::PleLayerDev& mut = im.ple_dev[static_cast<std::size_t>(il)];
+    const std::size_t hc_dim = static_cast<std::size_t>(hc) * static_cast<std::size_t>(embd);
+    const std::size_t ple_in = static_cast<std::size_t>(n_heads) * static_cast<std::size_t>(head_dim);
+    const int hist_rows = std::max(0, kern - 1) * ngram;
+    const std::size_t hist_floats = static_cast<std::size_t>(std::max(hist_rows, 1)) * hc_dim;
+
+    if (!mut.norm_key_dev) {
+        if (im.graph_recording) return false;
+        mut.norm_key_dev = std::make_unique<Buffer>(hc_dim * sizeof(float));
+        mut.norm_key_dev->host_to_device(norm_key, hc_dim * sizeof(float));
+        mut.norm_query_dev = std::make_unique<Buffer>(hc_dim * sizeof(float));
+        mut.norm_query_dev->host_to_device(norm_query, hc_dim * sizeof(float));
+        mut.norm_conv_dev = std::make_unique<Buffer>(hc_dim * sizeof(float));
+        mut.norm_conv_dev->host_to_device(norm_conv, hc_dim * sizeof(float));
+        mut.conv_w_dev = std::make_unique<Buffer>(hc_dim * static_cast<std::size_t>(std::max(kern, 1)) * sizeof(float));
+        mut.conv_w_dev->host_to_device(conv_w, hc_dim * static_cast<std::size_t>(std::max(kern, 1)) * sizeof(float));
+    }
+    if (!mut.hist_dev || mut.hist_cap < static_cast<int>(hist_floats)) {
+        if (im.graph_recording) return false;
+        mut.hist_dev = std::make_unique<Buffer>(hist_floats * sizeof(float));
+        mut.hist_cap = static_cast<int>(hist_floats);
+    }
+    if (mut.gated_cap < hc_dim) {
+        mut.gated_scratch = Buffer(hc_dim * sizeof(float));
+        mut.normed_scratch = Buffer(hc_dim * sizeof(float));
+        mut.gated_cap = hc_dim;
+        mut.normed_cap = hc_dim;
+    }
+    if (mut.key_cap < hc_dim) {
+        mut.key_dev = Buffer(hc_dim * sizeof(float));
+        mut.key_cap = hc_dim;
+    }
+    if (mut.value_cap < static_cast<std::size_t>(embd)) {
+        mut.value_dev = Buffer(static_cast<std::size_t>(embd) * sizeof(float));
+        mut.value_cap = static_cast<std::size_t>(embd);
+    }
+    // Convert pinned host emb -> device fp16 (zero sync, graph-safe).
+    if (im.x_dev_f16.size() < ple_in * sizeof(std::uint16_t)) {
+        im.x_dev_f16 = Buffer(ple_in * sizeof(std::uint16_t));
+    }
+    im.x_host_f16.ensure(ple_in);
+    auto& ple_host = im.ple_emb_host_by_layer[static_cast<std::size_t>(il)];
+    ple_host.ensure(ple_in);
+    if (!im.graph_recording) {
+        std::memcpy(ple_host.data(), emb, ple_in * sizeof(float));
+    }
+    kernel_f32_to_f16_from_host(ple_host.data(),
+                                static_cast<std::uint16_t*>(im.x_dev_f16.data()), ple_in);
+    const auto* x16 = static_cast<const std::uint16_t*>(im.x_dev_f16.data());
+    kernel_linear_q4_f16_f32(x16, static_cast<const std::uint32_t*>(p->w_key->packed.data()),
+                             static_cast<const std::uint16_t*>(p->w_key->scales.data()),
+                             nullptr, static_cast<float*>(mut.key_dev.data()),
+                             1, p->w_key->cols, p->w_key->rows);
+    kernel_linear_q4_f16_f32(x16, static_cast<const std::uint32_t*>(p->w_value->packed.data()),
+                             static_cast<const std::uint16_t*>(p->w_value->scales.data()),
+                             nullptr, static_cast<float*>(mut.value_dev.data()),
+                             1, p->w_value->cols, p->w_value->rows);
+    const bool fk_arg = im.graph_recording ? false : first_token;
+    const std::int32_t* fdev = im.graph_recording ? im.reset_flag_pinned.data() : nullptr;
+    kernel_ple_post_f32(
+        static_cast<const float*>(mut.key_dev.data()),
+        static_cast<const float*>(mut.value_dev.data()),
+        static_cast<float*>(mut.hist_dev->data()),
+        static_cast<const float*>(mut.norm_key_dev->data()),
+        static_cast<const float*>(mut.norm_query_dev->data()),
+        static_cast<const float*>(mut.norm_conv_dev->data()),
+        static_cast<const float*>(mut.conv_w_dev->data()),
+        static_cast<float*>(im.hc_res_dev.data()),
+        static_cast<float*>(mut.gated_scratch.data()),
+        static_cast<float*>(mut.normed_scratch.data()),
+        hc, embd, eps, ngram, kern, fk_arg ? 1 : 0, fdev);
+    return true;
+}
+
+
+
 bool Qwen4GpuBackend::is_expert_resident(int il, int ex) const {
     return impl_->is_expert_resident(il, ex);
 }
@@ -2355,13 +3115,17 @@ bool Qwen4GpuBackend::is_expert_resident(int il, int ex) const {
 bool Qwen4GpuBackend::begin_token_res_hc(const float* emb, int hc, int embd) {
     if (!emb || hc <= 0 || embd <= 0) return false;
     Impl& im = *impl_;
-    const std::size_t hc_dim = static_cast<std::size_t>(hc) * static_cast<std::size_t>(embd);
     im.ensure_hc_buffers(hc, embd, 0, 0);
-    std::memcpy(im.emb_host.data(), emb, static_cast<std::size_t>(embd) * sizeof(float));
-    auto& q = get_sycl_queue();
-    q.memcpy(im.hc_emb_dev.data(), im.emb_host.data(), static_cast<std::size_t>(embd) * sizeof(float));
-    kernel_hc_broadcast_f32(static_cast<const float*>(im.hc_emb_dev.data()),
-                            static_cast<float*>(im.hc_res_dev.data()), hc, embd);
+    if (im.graph_recording) {
+        kernel_hc_broadcast_from_host(im.emb_host.data(),
+                                      static_cast<float*>(im.hc_res_dev.data()), hc, embd);
+    } else {
+        std::memcpy(im.emb_host.data(), emb, static_cast<std::size_t>(embd) * sizeof(float));
+        auto& q = get_sycl_queue();
+        q.memcpy(im.hc_emb_dev.data(), im.emb_host.data(), static_cast<std::size_t>(embd) * sizeof(float));
+        kernel_hc_broadcast_f32(static_cast<const float*>(im.hc_emb_dev.data()),
+                                static_cast<float*>(im.hc_res_dev.data()), hc, embd);
+    }
     return true;
 }
 
@@ -2431,14 +3195,10 @@ bool Qwen4GpuBackend::gdn_hc_dev_step(int il, std::int64_t pos, const float* hc_
         im.gdn_beta_dev = Buffer(n_dt * sizeof(float));
         im.gdn_gate_dev = Buffer(n_dt * sizeof(float));
     }
-    if (im.gdn_states.empty()) im.gdn_states.resize(static_cast<std::size_t>(im.n_layers));
-    auto& st = im.gdn_states[static_cast<std::size_t>(il)];
-    const std::size_t state_floats = val_f * static_cast<std::size_t>(S);
-    if (!st || st->size() < state_floats * sizeof(float)) st = std::make_unique<Buffer>(state_floats * sizeof(float));
-    if (im.gdn_conv_hist.empty()) im.gdn_conv_hist.resize(static_cast<std::size_t>(im.n_layers));
-    auto& ch = im.gdn_conv_hist[static_cast<std::size_t>(il)];
-    const std::size_t hist_floats = static_cast<std::size_t>(std::max(hist_rows, 1)) * static_cast<std::size_t>(conv_channels);
-    if (!ch || ch->size() < hist_floats * sizeof(float)) ch = std::make_unique<Buffer>(hist_floats * sizeof(float));
+    im.ensure_gdn_pools(n_v, S, conv_channels, hist_rows);
+    void* state_ptr = im.gdn_state_ptr(il);
+    float* hist_ptr = im.gdn_hist_ptr(il);
+    if (!state_ptr || !hist_ptr) return false;
     if (im.gdn_out_cap < val_f) { im.gdn_out_dev = Buffer(val_f * sizeof(float)); im.gdn_out_cap = val_f; }
     if (im.gdn_norm_cap < val_f) { im.gdn_norm_f16 = Buffer(val_f * sizeof(std::uint16_t)); im.gdn_norm_cap = val_f; }
     if (im.gdn_final_cap < static_cast<std::size_t>(embd)) { im.gdn_final_out = Buffer(static_cast<std::size_t>(embd) * sizeof(float)); im.gdn_final_cap = static_cast<std::size_t>(embd); }
@@ -2452,6 +3212,8 @@ bool Qwen4GpuBackend::gdn_hc_dev_step(int il, std::int64_t pos, const float* hc_
     const ResidentW& wqkv = *gs->wqkv;
     const ResidentW& wba = *gs->wba;
     const ResidentW& wout = *gs->wout;
+    const bool do_rst = im.graph_recording ? false : (pos == 0);
+    const std::int32_t* rflag = im.graph_recording ? im.reset_flag_pinned.data() : nullptr;
 
     kernel_linear_q4_f16_f32(x16, static_cast<const std::uint32_t*>(wqkv.packed.data()),
                              static_cast<const std::uint16_t*>(wqkv.scales.data()),
@@ -2462,23 +3224,36 @@ bool Qwen4GpuBackend::gdn_hc_dev_step(int il, std::int64_t pos, const float* hc_
     kernel_gdn_prep_f32(
         static_cast<const float*>(im.gdn_qkvz_dev.data()),
         static_cast<const float*>(im.gdn_ba_dev.data()),
-        conv_w_d, static_cast<float*>(ch->data()), dt_d, a_d,
+        conv_w_d, hist_ptr, dt_d, a_d,
         static_cast<float*>(im.gdn_qn_dev.data()),
         static_cast<float*>(im.gdn_kn_dev.data()),
         static_cast<float*>(im.gdn_vc_dev.data()),
         static_cast<float*>(im.gdn_beta_dev.data()),
         static_cast<float*>(im.gdn_gate_dev.data()),
-        qkv_dim, z_dim, conv_channels, n_k, n_v, S, d_conv, eps, pos == 0);
-    kernel_gdn_state_update_f32(
-        static_cast<float*>(st->data()),
-        static_cast<const float*>(im.gdn_qn_dev.data()),
-        static_cast<const float*>(im.gdn_kn_dev.data()),
-        static_cast<const float*>(im.gdn_vc_dev.data()),
-        static_cast<const float*>(im.gdn_gate_dev.data()),
-        static_cast<const float*>(im.gdn_beta_dev.data()),
-        static_cast<float*>(im.gdn_out_dev.data()),
-        static_cast<std::size_t>(n_v), static_cast<std::size_t>(n_k),
-        static_cast<std::size_t>(S), pos == 0);
+        qkv_dim, z_dim, conv_channels, n_k, n_v, S, d_conv, eps, do_rst, rflag);
+    if (im.gdn_fp16_state) {
+        kernel_gdn_state_update_f16_state(
+            static_cast<std::uint16_t*>(state_ptr),
+            static_cast<const float*>(im.gdn_qn_dev.data()),
+            static_cast<const float*>(im.gdn_kn_dev.data()),
+            static_cast<const float*>(im.gdn_vc_dev.data()),
+            static_cast<const float*>(im.gdn_gate_dev.data()),
+            static_cast<const float*>(im.gdn_beta_dev.data()),
+            static_cast<float*>(im.gdn_out_dev.data()),
+            static_cast<std::size_t>(n_v), static_cast<std::size_t>(n_k),
+            static_cast<std::size_t>(S), do_rst, rflag);
+    } else {
+        kernel_gdn_state_update_f32(
+            static_cast<float*>(state_ptr),
+            static_cast<const float*>(im.gdn_qn_dev.data()),
+            static_cast<const float*>(im.gdn_kn_dev.data()),
+            static_cast<const float*>(im.gdn_vc_dev.data()),
+            static_cast<const float*>(im.gdn_gate_dev.data()),
+            static_cast<const float*>(im.gdn_beta_dev.data()),
+            static_cast<float*>(im.gdn_out_dev.data()),
+            static_cast<std::size_t>(n_v), static_cast<std::size_t>(n_k),
+            static_cast<std::size_t>(S), do_rst, rflag);
+    }
     const float* z_d = static_cast<const float*>(im.gdn_qkvz_dev.data()) + qkv_dim;
     kernel_gdn_norm_gate_f16(
         static_cast<const float*>(im.gdn_out_dev.data()), z_d, norm_d,
@@ -2667,7 +3442,7 @@ bool Qwen4GpuBackend::moe_hc_dev_step(int il, const float* hc_norm, int hc, int 
     if (im.moe_out_dev.size() < embd_z * sizeof(float)) im.moe_out_dev = Buffer(embd_z * sizeof(float));
     if (im.moe_cpu_dev.size() < embd_z * sizeof(float)) im.moe_cpu_dev = Buffer(embd_z * sizeof(float));
     im.moe_cpu_host.ensure(embd_z);
-    const std::size_t desc_stride = static_cast<std::size_t>(std::max(1, n_used)) * 16;
+    const std::size_t desc_stride = static_cast<std::size_t>(std::max(1, n_used + 1)) * 16;
     if (im.moe_desc_stride_u32 < desc_stride) {
         im.moe_desc_stride_u32 = desc_stride;
         im.desc_dev = Buffer(desc_stride * sizeof(std::uint32_t));
@@ -2682,6 +3457,134 @@ bool Qwen4GpuBackend::moe_hc_dev_step(int il, const float* hc_norm, int hc, int 
 
     auto& q = get_sycl_queue();
     const auto* cur16 = static_cast<const std::uint16_t*>(im.moe_cur_f16.data());
+    const Impl::LayerSlots& L = im.layer_slots[static_cast<std::size_t>(il)];
+    const bool arena_ok = (L.n_slots > 0 && im.raw_arena != nullptr);
+
+    // ---- v0.9.5 GPU Router + Fused MoE Fast Path ----
+    // GPU router picks top-k experts with LocalMaxxer bias, writes absolute-address descriptors
+    // for VRAM + pinned spillover + shared expert at index n_gpu, and records any misses into
+    // pinned host buffers. `kernel_moe_bmg_q4_f16_dyn_hc` immediately executes routed + shared
+    // experts fused with HC residual combine.
+    if (im.dbg_disable_moe_gpu || im.force_safe_moe) {
+        // Fall through to host-routing safe path below.
+    } else if (arena_ok && (n_ff == n_ff_sh)) {
+        im.ensure_moe_device_tables();
+        std::uint32_t* meta_layer = im.moe_meta_ring.data() + static_cast<std::size_t>(il) * 8;
+        auto& sel_buf = im.moe_sel_ids_pinned[static_cast<std::size_t>(il)];
+        auto& miss_ids_buf = im.moe_miss_ids_pinned[static_cast<std::size_t>(il)];
+        auto& miss_w_buf = im.moe_miss_w_pinned[static_cast<std::size_t>(il)];
+        if (!im.graph_recording) {
+            im.poll_promotions();
+            im.flush_slot_table_if_dirty();
+            sel_buf.ensure(16);
+            miss_ids_buf.ensure(16);
+            miss_w_buf.ensure(16);
+            meta_layer[0] = 1;
+            meta_layer[1] = 0;
+            meta_layer[2] = 0;
+            meta_layer[3] = static_cast<std::uint32_t>(n_used);
+        }
+
+        auto* router_dev = static_cast<float*>(im.moe_router_dev.data());
+        const auto* x_mixed_f32 = static_cast<const float*>(im.hc_mixed.data());
+        kernel_linear_q4_f16_f32(cur16, static_cast<const std::uint32_t*>(wr.packed.data()),
+                                 static_cast<const std::uint16_t*>(wr.scales.data()),
+                                 nullptr, router_dev, 1, wr.cols, wr.rows);
+        const std::uint64_t vram_base = reinterpret_cast<std::uint64_t>(im.raw_arena->data());
+        const std::uint64_t spill_base = im.spill_pool.data()
+            ? reinterpret_cast<std::uint64_t>(im.spill_pool.data()) : 0ull;
+        const std::uint64_t sh_gp = reinterpret_cast<std::uint64_t>(ms->sh_gate->packed.data());
+        const std::uint64_t sh_gs = reinterpret_cast<std::uint64_t>(ms->sh_gate->scales.data());
+        const std::uint64_t sh_up = reinterpret_cast<std::uint64_t>(ms->sh_up->packed.data());
+        const std::uint64_t sh_us = reinterpret_cast<std::uint64_t>(ms->sh_up->scales.data());
+        const std::uint64_t sh_dp = reinterpret_cast<std::uint64_t>(ms->sh_down->packed.data());
+        const std::uint64_t sh_ds = reinterpret_cast<std::uint64_t>(ms->sh_down->scales.data());
+        const std::uint32_t* vram_slot_tab =
+            static_cast<const std::uint32_t*>(im.moe_slot_table_dev.data()) +
+            static_cast<std::size_t>(il) * static_cast<std::size_t>(n_exp);
+
+        kernel_moe_router_topk_desc(
+            router_dev, vram_slot_tab, x_mixed_f32,
+            ms->gate_inp_shexp_dev ? static_cast<const float*>(ms->gate_inp_shexp_dev->data()) : nullptr,
+            static_cast<std::uint32_t*>(im.desc_dev.data()),
+            static_cast<std::uint32_t*>(im.moe_meta_dev.data()),
+            sel_buf.data(), miss_ids_buf.data(), miss_w_buf.data(),
+            vram_base, spill_base, L.base_off, L.slot_size, static_cast<std::uint64_t>(im.spill_slot_size),
+            L.g_off, L.g_packed_bytes, L.u_off, L.u_packed_bytes, L.d_off, L.d_packed_bytes,
+            sh_gp, sh_gs, sh_up, sh_us, sh_dp, sh_ds,
+            lam, prot, static_cast<std::uint32_t>(n_exp), static_cast<std::uint32_t>(n_used), embd,
+            im.moe_miss_flag_pinned.data(), meta_layer);
+
+        if (im.graph_recording) {
+            kernel_moe_bmg_q4_f16_dyn_hc(
+                cur16, nullptr, static_cast<const std::uint32_t*>(im.desc_dev.data()),
+                static_cast<const std::uint32_t*>(im.moe_meta_dev.data()),
+                static_cast<float*>(im.hc_res_dev.data()),
+                static_cast<const float*>(im.hc_inject.data()),
+                static_cast<std::size_t>(n_used + 1),
+                embd_z, ffn_z, hc);
+            return true;
+        }
+
+        q.wait();
+        const int n_miss = static_cast<int>(meta_layer[1]);
+        const int n_gpu = static_cast<int>(meta_layer[2]);
+        const int n_used_picked = static_cast<int>(meta_layer[3]);
+        float* urow = im.usage.data() + static_cast<std::size_t>(il) * static_cast<std::size_t>(n_exp);
+        int n_vram_used = 0;
+        int n_spill_used = 0;
+        for (int k = 0; k < n_used_picked; ++k) {
+            const int ex = static_cast<int>(sel_buf.data()[k]);
+            if (ex >= 0 && ex < n_exp) {
+                urow[ex] += 1.0f;
+                if (L.expert_slot[static_cast<std::size_t>(ex)] >= 0) ++n_vram_used;
+                else if (im.spill_map.find(Impl::spill_key(il, ex)) != im.spill_map.end()) ++n_spill_used;
+            }
+        }
+        im.vram_ex_hits += static_cast<std::size_t>(n_vram_used);
+        im.spill_ex_hits += static_cast<std::size_t>(n_spill_used);
+        kernel_moe_bmg_q4_f16_dyn_hc(
+            cur16, nullptr, static_cast<const std::uint32_t*>(im.desc_dev.data()),
+            static_cast<const std::uint32_t*>(im.moe_meta_dev.data()),
+            static_cast<float*>(im.hc_res_dev.data()),
+            static_cast<const float*>(im.hc_inject.data()),
+            static_cast<std::size_t>(n_used + 1),
+            embd_z, ffn_z, hc);
+        if (n_miss == 0) {
+            im.hits += static_cast<std::size_t>(n_gpu) * 3;
+            return true;
+        }
+        // Rare miss path: fetch hc_mixed for CPU microbatch; GPU dyn_hc runs concurrently.
+        q.memcpy(im.hc_mixed_host.data(), im.hc_mixed.data(), embd_z * sizeof(float)).wait();
+        std::vector<int> m_cpu(static_cast<std::size_t>(n_miss));
+        std::vector<float> m_w(static_cast<std::size_t>(n_miss));
+        for (int i = 0; i < n_miss; ++i) {
+            const int ex = static_cast<int>(miss_ids_buf.data()[i]);
+            m_cpu[static_cast<std::size_t>(i)] = ex;
+            m_w[static_cast<std::size_t>(i)] = miss_w_buf.data()[i];
+            if (ex >= 0 && ex < n_exp && urow[ex] >= 2.0f) {
+                im.enqueue_promotion(il, ex, urow[ex]);
+            }
+        }
+        std::fill_n(im.moe_cpu_host.data(), embd_z, 0.0f);
+        if (!im.run_cpu_microbatch(il, m_cpu, m_w, im.hc_mixed_host.data(),
+                                   im.moe_cpu_host.data(), embd, n_ff)) {
+            return false;
+        }
+        q.memcpy(im.moe_cpu_dev.data(), im.moe_cpu_host.data(), embd_z * sizeof(float));
+        kernel_moe_combine_share_hc_f32(static_cast<const float*>(im.moe_cpu_dev.data()),
+                                        nullptr, nullptr, nullptr,
+                                        static_cast<float*>(im.hc_res_dev.data()),
+                                        static_cast<const float*>(im.hc_inject.data()),
+                                        embd_z, hc);
+        im.hits += static_cast<std::size_t>(n_gpu) * 3;
+        im.misses += static_cast<std::size_t>(n_miss) * 3;
+        im.cpu_ex_misses += static_cast<std::size_t>(n_miss);
+        return true;
+    }
+
+    // Fallback host-routing path (used when arena not initialized or safe rollback active).
+
     auto* router_dev = static_cast<float*>(im.moe_router_dev.data());
     kernel_linear_q4_f16_f32(cur16, static_cast<const std::uint32_t*>(wr.packed.data()),
                              static_cast<const std::uint16_t*>(wr.scales.data()),
@@ -2759,8 +3662,6 @@ bool Qwen4GpuBackend::moe_hc_dev_step(int il, const float* hc_norm, int hc, int 
     }
 
     float* urow = im.usage.data() + static_cast<std::size_t>(il) * static_cast<std::size_t>(n_exp);
-    const Impl::LayerSlots& L = im.layer_slots[static_cast<std::size_t>(il)];
-    const bool arena_ok = (L.n_slots > 0 && im.raw_arena != nullptr);
     im.poll_promotions();
     ++im.spill_seq_counter;
 
@@ -2859,14 +3760,13 @@ bool Qwen4GpuBackend::moe_hc_dev_step(int il, const float* hc_norm, int hc, int 
     if (cpu_ex.empty()) {
         // All-resident fast path: zero second sync!
         launch_gpu_experts();
-        kernel_moe_combine_share_f32(static_cast<const float*>(im.moe_routed_dev.data()),
-                                     static_cast<const float*>(im.moe_sh_down_dev.data()),
-                                     static_cast<const float*>(im.hc_mixed.data()),
-                                     gate_inp_dev,
-                                     static_cast<float*>(im.moe_out_dev.data()), embd_z);
-        kernel_hc_combine_f32(static_cast<float*>(im.hc_res_dev.data()),
-                              static_cast<const float*>(im.moe_out_dev.data()),
-                              static_cast<const float*>(im.hc_inject.data()), hc, embd);
+        kernel_moe_combine_share_hc_f32(static_cast<const float*>(im.moe_routed_dev.data()),
+                                        static_cast<const float*>(im.moe_sh_down_dev.data()),
+                                        static_cast<const float*>(im.hc_mixed.data()),
+                                        gate_inp_dev,
+                                        static_cast<float*>(im.hc_res_dev.data()),
+                                        static_cast<const float*>(im.hc_inject.data()),
+                                        embd_z, hc);
         im.hits += gpu_ex.size() * 3;
         return true;
     }
@@ -2907,7 +3807,7 @@ bool Qwen4GpuBackend::output_hc_lm_dev_step(const float* hc_norm, int hc, int em
                                             int hc_lr, float eps, int vocab,
                                             float* logits_out) {
     Impl& im = *impl_;
-    if (!hc_norm || !logits_out || vocab <= 0) return false;
+    if (!hc_norm || (!im.graph_recording && !logits_out) || vocab <= 0) return false;
     if (!im.lm_head_w) {
         auto it = im.resident.find("output.weight");
         if (it == im.resident.end()) return false;
@@ -2922,17 +3822,506 @@ bool Qwen4GpuBackend::output_hc_lm_dev_step(const float* hc_norm, int hc, int em
         return false;
     }
     if (im.lm_out_cap < static_cast<std::size_t>(vocab)) {
+        if (im.graph_recording) return false;
         im.lm_out_dev = Buffer(static_cast<std::size_t>(vocab) * sizeof(float));
         im.lm_out_host.ensure(static_cast<std::size_t>(vocab));
+        im.lm_argmax_dev = Buffer(sizeof(std::int32_t));
+        im.lm_argmax_host.ensure(1);
         im.lm_out_cap = static_cast<std::size_t>(vocab);
     }
     kernel_linear_q4_f16_f32(static_cast<const std::uint16_t*>(im.hc_mixed_f16.data()),
                              static_cast<const std::uint32_t*>(w.packed.data()),
                              static_cast<const std::uint16_t*>(w.scales.data()),
                              nullptr, static_cast<float*>(im.lm_out_dev.data()), 1, w.cols, w.rows);
-    get_sycl_queue().memcpy(im.lm_out_host.data(), im.lm_out_dev.data(),
-                            static_cast<std::size_t>(vocab) * sizeof(float)).wait();
+    auto& q = get_sycl_queue();
+    q.memcpy(im.lm_out_host.data(), im.lm_out_dev.data(),
+             static_cast<std::size_t>(vocab) * sizeof(float));
+    if (im.graph_recording) return true;
+    q.wait();
     std::memcpy(logits_out, im.lm_out_host.data(), static_cast<std::size_t>(vocab) * sizeof(float));
+    return true;
+}
+
+bool Qwen4GpuBackend::output_hc_lm_argmax_dev_step(const float* hc_norm, int hc, int embd,
+                                                   int hc_lr, float eps, int vocab,
+                                                   std::int32_t* out_token) {
+    Impl& im = *impl_;
+    if (!hc_norm || (!im.graph_recording && !out_token) || vocab <= 0) return false;
+    if (!im.lm_head_w) {
+        auto it = im.resident.find("output.weight");
+        if (it == im.resident.end()) return false;
+        im.lm_head_w = &it->second;
+    }
+    const ResidentW& w = *im.lm_head_w;
+    if (w.cols != static_cast<std::size_t>(embd) || w.rows != static_cast<std::size_t>(vocab))
+        return false;
+    im.ensure_hc_buffers(hc, embd, hc_lr, static_cast<std::size_t>(hc_lr));
+    if (!im.enqueue_hc_mix_dev("output_hc_", hc_norm, false, hc, embd, hc_lr, eps,
+                               false, static_cast<std::uint16_t*>(im.hc_mixed_f16.data()))) {
+        return false;
+    }
+    if (im.lm_out_cap < static_cast<std::size_t>(vocab)) {
+        if (im.graph_recording) return false;
+        im.lm_out_dev = Buffer(static_cast<std::size_t>(vocab) * sizeof(float));
+        im.lm_out_host.ensure(static_cast<std::size_t>(vocab));
+        im.lm_argmax_dev = Buffer(sizeof(std::int32_t));
+        im.lm_argmax_host.ensure(1);
+        im.lm_out_cap = static_cast<std::size_t>(vocab);
+    }
+    kernel_linear_q4_f16_f32(static_cast<const std::uint16_t*>(im.hc_mixed_f16.data()),
+                             static_cast<const std::uint32_t*>(w.packed.data()),
+                             static_cast<const std::uint16_t*>(w.scales.data()),
+                             nullptr, static_cast<float*>(im.lm_out_dev.data()), 1, w.cols, w.rows);
+    kernel_argmax_f32_single(static_cast<const float*>(im.lm_out_dev.data()),
+                             static_cast<std::int32_t*>(im.lm_argmax_dev.data()),
+                             static_cast<std::size_t>(vocab));
+    auto& q = get_sycl_queue();
+    q.memcpy(im.lm_argmax_host.data(), im.lm_argmax_dev.data(), sizeof(std::int32_t));
+    if (im.graph_recording) return true;
+    q.wait();
+    *out_token = im.lm_argmax_host[0];
+    return true;
+}
+
+void Qwen4GpuBackend::set_token_pos(std::int64_t pos) {
+    Impl& im = *impl_;
+    im.current_pos = pos;
+    im.pos_pinned.ensure(1);
+    im.pos_pinned[0] = pos;
+    im.reset_flag_pinned.ensure(1);
+    im.reset_flag_pinned[0] = (pos == 0) ? 1 : 0;
+    im.moe_miss_flag_pinned.ensure(1);
+    im.moe_miss_flag_pinned[0] = 0;
+    im.last_seen_pos = pos;
+}
+
+void Qwen4GpuBackend::reset_backend_state() {
+    Impl& im = *impl_;
+    im.current_pos = -1;
+    im.reset_flag_pinned.ensure(1);
+    im.reset_flag_pinned[0] = 1;
+    im.pos_pinned.ensure(1);
+    im.pos_pinned[0] = 0;
+    auto& q = get_sycl_queue();
+    for (auto& pl : im.ple_dev) {
+        if (pl.hist_dev && pl.hist_cap > 0) {
+            q.memset(pl.hist_dev->data(), 0, static_cast<std::size_t>(pl.hist_cap) * sizeof(float));
+        }
+    }
+    q.wait();
+}
+
+bool Qwen4GpuBackend::snapshot_recurrent_state() {
+    Impl& im = *impl_;
+    im.ensure_snapshot_pools();
+    im.enqueue_snapshot_recurrent_state_async();
+    get_sycl_queue().wait();
+    return true;
+}
+
+bool Qwen4GpuBackend::restore_recurrent_state() {
+    Impl& im = *impl_;
+    if (!im.has_snapshot) return false;
+    auto& q = get_sycl_queue();
+    if (im.gdn_state_pool.size() > 0 && im.gdn_state_snap_pool.size() >= im.gdn_state_pool.size()) {
+        q.memcpy(im.gdn_state_pool.data(), im.gdn_state_snap_pool.data(), im.gdn_state_pool.size());
+    }
+    if (im.gdn_hist_pool.size() > 0 && im.gdn_hist_snap_pool.size() >= im.gdn_hist_pool.size()) {
+        q.memcpy(im.gdn_hist_pool.data(), im.gdn_hist_snap_pool.data(), im.gdn_hist_pool.size());
+    }
+    for (std::size_t i = 0; i < im.ple_dev.size() && i < im.ple_hist_snap.size(); ++i) {
+        if (!im.ple_dev[i].hist_dev || !im.ple_hist_snap[i] || im.ple_dev[i].hist_cap <= 0) continue;
+        q.memcpy(im.ple_dev[i].hist_dev->data(), im.ple_hist_snap[i]->data(),
+                 static_cast<std::size_t>(im.ple_dev[i].hist_cap) * sizeof(float));
+    }
+    q.wait();
+    return true;
+}
+
+bool Qwen4GpuBackend::take_and_clear_moe_miss_flag() {
+    Impl& im = *impl_;
+    im.moe_miss_flag_pinned.ensure(1);
+    const bool had = (im.moe_miss_flag_pinned[0] != 0);
+    im.moe_miss_flag_pinned[0] = 0;
+    return had;
+}
+
+void Qwen4GpuBackend::set_force_safe_moe(bool force) {
+    impl_->force_safe_moe = force;
+}
+
+bool Qwen4GpuBackend::ple_gpu_enabled() const {
+    return impl_ && !impl_->dbg_disable_ple_gpu;
+}
+
+bool Qwen4GpuBackend::graph_enabled() const {
+    return impl_ && impl_->use_command_graph && !impl_->dbg_disable_moe_gpu && !impl_->dbg_disable_qsa_gpu;
+}
+
+bool Qwen4GpuBackend::graph_is_recording() const {
+    return impl_ && impl_->graph_recording;
+}
+
+bool Qwen4GpuBackend::graph_can_capture(std::int64_t pos, int vocab) const {
+    const Impl& im = *impl_;
+    if (!graph_enabled() || !im.graph_buffers_warmed || !im.raw_arena || !im.lm_head_w) return false;
+    if (im.lm_out_cap < static_cast<std::size_t>(vocab) || !im.lm_argmax_dev.data()) return false;
+    if (im.moe_slot_table_dev.size() < static_cast<std::size_t>(im.n_layers) * static_cast<std::size_t>(im.n_experts) * 4) {
+        return false;
+    }
+    const std::size_t need_tok = static_cast<std::size_t>(pos) + 1;
+    for (const auto& qs : im.qsa_full) {
+        if (!qs.resolved) continue;
+        if (!qs.k_cache || !qs.v_cache || qs.kv_cap_tok < need_tok || qs.mask_cap < need_tok) {
+            return false;
+        }
+        if (qs.w_idx_k && qs.w_idx_q && (!qs.idx_raw || qs.idx_raw_cap_tok < need_tok)) {
+            return false;
+        }
+    }
+    for (const auto& pl : im.ple_dev) {
+        if (!pl.resolved) continue;
+        if (!pl.norm_key_dev || !pl.hist_dev || pl.hist_cap <= 0) return false;
+    }
+    return true;
+}
+
+bool Qwen4GpuBackend::graph_can_replay(bool argmax_mode, std::int64_t pos, float lam, int prot,
+                                       int hc, int embd, int hc_lr, int vocab) const {
+    const Impl& im = *impl_;
+    if (!graph_enabled()) return false;
+    const auto& slot = im.graph_slots[argmax_mode ? 1 : 0];
+    if (!slot.valid || !slot.exec.has_value()) return false;
+    const std::size_t need_tok = static_cast<std::size_t>(pos) + 1;
+    return slot.min_qsa_kv_cap >= need_tok &&
+           slot.min_qsa_mask_cap >= need_tok &&
+           slot.lam == lam &&
+           slot.prot == prot &&
+           slot.hc == hc &&
+           slot.embd == embd &&
+           slot.hc_lr == hc_lr &&
+           slot.vocab == vocab;
+}
+
+bool Qwen4GpuBackend::graph_begin_capture(bool argmax_mode, float lam, int prot, int hc, int embd,
+                                          int hc_lr, int vocab, std::int64_t pos) {
+    Impl& im = *impl_;
+    if (!graph_can_capture(pos, vocab)) return false;
+    try {
+        im.poll_promotions();
+        im.flush_slot_table_if_dirty();
+        // Pre-size SYCL scratch buffer so kernels inside the graph never reallocate or wait.
+        std::size_t min_kv_cap = SIZE_MAX;
+        std::size_t min_mask_cap = SIZE_MAX;
+        std::size_t max_qsa_scores = 0;
+        const std::size_t n_heads = static_cast<std::size_t>(im.model->qwen4_config().n_heads);
+        for (const auto& qs : im.qsa_full) {
+            if (!qs.resolved) continue;
+            min_kv_cap = std::min(min_kv_cap, qs.kv_cap_tok);
+            min_mask_cap = std::min(min_mask_cap, qs.mask_cap);
+            max_qsa_scores = std::max(max_qsa_scores, n_heads * qs.kv_cap_tok * sizeof(float));
+        }
+        if (min_kv_cap == SIZE_MAX) min_kv_cap = 0;
+        if (min_mask_cap == SIZE_MAX) min_mask_cap = 0;
+        const std::size_t need_scratch = std::max<std::size_t>(4ull << 20, max_qsa_scores + 65536ull);
+        ensure_sycl_scratch_capacity(need_scratch);
+
+        const bool need_snap = !im.all_experts_covered();
+        if (need_snap) im.ensure_snapshot_pools();
+        // Ensure per-layer pinned host meta/sel/miss buffers exist before recording.
+        im.ensure_moe_device_tables();
+        for (int il = 0; il < im.n_layers; ++il) {
+            im.moe_sel_ids_pinned[static_cast<std::size_t>(il)].ensure(16);
+            im.moe_miss_ids_pinned[static_cast<std::size_t>(il)].ensure(16);
+            im.moe_miss_w_pinned[static_cast<std::size_t>(il)].ensure(16);
+        }
+        im.moe_miss_flag_pinned.ensure(1);
+        im.pos_pinned.ensure(1);
+        im.reset_flag_pinned.ensure(1);
+        im.ensure_hc_buffers(hc, embd, hc_lr, static_cast<std::size_t>(hc_lr) + static_cast<std::size_t>(hc));
+
+        auto& q = get_sycl_queue();
+        q.wait();
+        namespace syclexp = sycl::ext::oneapi::experimental;
+        im.active_mod_graph.emplace(
+            q.get_context(), q.get_device(),
+            sycl::property_list{syclexp::property::graph::assume_buffer_outlives_graph{}});
+        im.active_mod_graph->begin_recording(q);
+        if (need_snap) {
+            im.enqueue_snapshot_recurrent_state_async();
+        }
+        im.pending_graph_slot = argmax_mode ? 1 : 0;
+        im.pending_graph_meta = {};
+        im.pending_graph_meta.argmax_mode = argmax_mode;
+        im.pending_graph_meta.min_qsa_kv_cap = min_kv_cap;
+        im.pending_graph_meta.min_qsa_mask_cap = min_mask_cap;
+        im.pending_graph_meta.lam = lam;
+        im.pending_graph_meta.prot = prot;
+        im.pending_graph_meta.hc = hc;
+        im.pending_graph_meta.embd = embd;
+        im.pending_graph_meta.hc_lr = hc_lr;
+        im.pending_graph_meta.vocab = vocab;
+        im.pending_graph_meta.has_snap_in_graph = need_snap;
+        im.graph_recording = true;
+        return true;
+    } catch (const std::exception& e) {
+        im.graph_recording = false;
+        im.active_mod_graph.reset();
+        if (!im.graph_warned_disabled) {
+            std::cerr << "Qwen4GpuBackend: command_graph capture failed (" << e.what()
+                      << "); falling back to eager mode.\n";
+            im.graph_warned_disabled = true;
+        }
+        im.use_command_graph = false;
+        return false;
+    }
+}
+
+bool Qwen4GpuBackend::graph_end_capture() {
+    Impl& im = *impl_;
+    if (!im.graph_recording || !im.active_mod_graph.has_value()) return false;
+    try {
+        im.active_mod_graph->end_recording();
+        im.graph_recording = false;
+        auto exec = im.active_mod_graph->finalize();
+        im.active_mod_graph.reset();
+        auto& slot = im.graph_slots[im.pending_graph_slot];
+        slot = {};
+        slot.valid = true;
+        slot.exec.emplace(std::move(exec));
+        slot.argmax_mode = im.pending_graph_meta.argmax_mode;
+        slot.min_qsa_kv_cap = im.pending_graph_meta.min_qsa_kv_cap;
+        slot.min_qsa_mask_cap = im.pending_graph_meta.min_qsa_mask_cap;
+        slot.lam = im.pending_graph_meta.lam;
+        slot.prot = im.pending_graph_meta.prot;
+        slot.hc = im.pending_graph_meta.hc;
+        slot.embd = im.pending_graph_meta.embd;
+        slot.hc_lr = im.pending_graph_meta.hc_lr;
+        slot.vocab = im.pending_graph_meta.vocab;
+        slot.has_snap_in_graph = im.pending_graph_meta.has_snap_in_graph;
+        return true;
+    } catch (const std::exception& e) {
+        im.graph_recording = false;
+        im.active_mod_graph.reset();
+        if (!im.graph_warned_disabled) {
+            std::cerr << "Qwen4GpuBackend: command_graph finalize failed (" << e.what()
+                      << "); falling back to eager mode.\n";
+            im.graph_warned_disabled = true;
+        }
+        im.use_command_graph = false;
+        return false;
+    }
+}
+
+void Qwen4GpuBackend::graph_abort_capture() {
+    Impl& im = *impl_;
+    if (im.active_mod_graph.has_value()) {
+        try { im.active_mod_graph->end_recording(); } catch (...) {}
+        im.active_mod_graph.reset();
+    }
+    im.graph_recording = false;
+}
+
+bool Qwen4GpuBackend::graph_prepare_token(const float* emb, int hc, int embd, std::int64_t pos) {
+    Impl& im = *impl_;
+    if (!emb || hc <= 0 || embd <= 0) return false;
+    im.ensure_hc_buffers(hc, embd, 0, 0);
+    std::memcpy(im.emb_host.data(), emb, static_cast<std::size_t>(embd) * sizeof(float));
+    im.pos_pinned.ensure(1);
+    im.pos_pinned[0] = pos;
+    im.reset_flag_pinned.ensure(1);
+    im.reset_flag_pinned[0] = (pos == 0) ? 1 : 0;
+    im.moe_miss_flag_pinned.ensure(1);
+    im.moe_miss_flag_pinned[0] = 0;
+    im.last_seen_pos = pos;
+    return true;
+}
+
+bool Qwen4GpuBackend::graph_set_ple_input(int il, const float* emb, std::size_t n_floats) {
+    Impl& im = *impl_;
+    if (il < 0 || il >= im.n_layers || !emb || n_floats == 0) return false;
+    if (static_cast<int>(im.ple_emb_host_by_layer.size()) < im.n_layers) {
+        im.ple_emb_host_by_layer.resize(static_cast<std::size_t>(im.n_layers));
+    }
+    auto& buf = im.ple_emb_host_by_layer[static_cast<std::size_t>(il)];
+    buf.ensure(n_floats);
+    std::memcpy(buf.data(), emb, n_floats * sizeof(float));
+    return true;
+}
+
+bool Qwen4GpuBackend::graph_launch_and_wait(bool argmax_mode, bool& had_miss) {
+    Impl& im = *impl_;
+    had_miss = false;
+    auto& slot = im.graph_slots[argmax_mode ? 1 : 0];
+    if (!slot.valid || !slot.exec.has_value()) return false;
+    try {
+        im.poll_promotions();
+        im.flush_slot_table_if_dirty();
+        im.moe_miss_flag_pinned[0] = 0;
+        auto& q = get_sycl_queue();
+        q.ext_oneapi_graph(*slot.exec);
+        q.wait();
+        had_miss = (im.moe_miss_flag_pinned[0] != 0);
+        if (slot.has_snap_in_graph) im.has_snapshot = true;
+        return true;
+    } catch (const std::exception& e) {
+        if (!im.graph_warned_disabled) {
+            std::cerr << "Qwen4GpuBackend: command_graph launch failed (" << e.what()
+                      << "); falling back to eager mode.\n";
+            im.graph_warned_disabled = true;
+        }
+        im.clear_graphs();
+        im.use_command_graph = false;
+        return false;
+    }
+}
+
+void Qwen4GpuBackend::graph_commit_usage() {
+    Impl& im = *impl_;
+    if (im.n_layers <= 0 || im.n_experts <= 0) return;
+    for (int il = 0; il < im.n_layers; ++il) {
+        const std::uint32_t* meta = im.moe_meta_ring.data() + static_cast<std::size_t>(il) * 8;
+        const int n_gpu = static_cast<int>(meta[2]);
+        const int n_picked = static_cast<int>(meta[3]);
+        const std::uint32_t* sel = im.moe_sel_ids_pinned[static_cast<std::size_t>(il)].data();
+        const Impl::LayerSlots& L = im.layer_slots[static_cast<std::size_t>(il)];
+        float* urow = im.usage.data() + static_cast<std::size_t>(il) * static_cast<std::size_t>(im.n_experts);
+        int n_vram = 0;
+        int n_spill = 0;
+        for (int k = 0; k < n_picked && k < 16; ++k) {
+            const int ex = static_cast<int>(sel[k]);
+            if (ex >= 0 && ex < im.n_experts) {
+                urow[ex] += 1.0f;
+                if (L.expert_slot[static_cast<std::size_t>(ex)] >= 0) ++n_vram;
+                else if (im.spill_map.find(Impl::spill_key(il, ex)) != im.spill_map.end()) ++n_spill;
+            }
+        }
+        im.vram_ex_hits += static_cast<std::size_t>(n_vram);
+        im.spill_ex_hits += static_cast<std::size_t>(n_spill);
+        im.hits += static_cast<std::size_t>(n_gpu) * 3;
+    }
+}
+
+void Qwen4GpuBackend::graph_invalidate() {
+    impl_->clear_graphs();
+}
+
+void Qwen4GpuBackend::mark_graph_buffers_warmed() {
+    impl_->graph_buffers_warmed = true;
+}
+
+const float* Qwen4GpuBackend::graph_last_logits(std::size_t* n) const {
+    const Impl& im = *impl_;
+    if (n) *n = im.lm_out_cap;
+    return im.lm_out_host.data();
+}
+
+std::int32_t Qwen4GpuBackend::graph_last_argmax() const {
+    const Impl& im = *impl_;
+    return im.lm_argmax_host.capacity() > 0 ? im.lm_argmax_host[0] : -1;
+}
+
+bool Qwen4GpuBackend::ple_gather_emb(const std::int64_t* rows, int n_heads, int head_dim,
+                                     float* emb_out) {
+    Impl& im = *impl_;
+    if (!im.model || !rows || !emb_out || n_heads <= 0 || head_dim <= 0) return false;
+
+    // Fast path: cached base pointer + OS PrefetchVirtualMemory + single-thread inline gather.
+    // Avoids ExpertPool condvar wakeup (~0.55-0.60 ms) for ~1.1 KB of cached embedding rows.
+    if (im.ple_table_base && im.ple_table_cols == static_cast<std::size_t>(head_dim) &&
+        (im.ple_table_type == GGMLType::IQ4_NL || im.ple_table_type == GGMLType::F32)) {
+        const std::uint8_t* base = im.ple_table_base;
+        const std::size_t cols = im.ple_table_cols;
+        const std::size_t row_bytes = im.ple_table_row_bytes;
+        const std::size_t max_rows = im.ple_table_rows;
+        const bool is_iq4 = (im.ple_table_type == GGMLType::IQ4_NL);
+        const std::size_t n_blocks = cols / 32;
+#ifdef _WIN32
+        struct BmMemRange {
+            void* VirtualAddress;
+            std::size_t NumberOfBytes;
+        };
+        using PrefetchFn = BOOL (WINAPI*)(HANDLE, ULONG_PTR, BmMemRange*, ULONG);
+        static const PrefetchFn prefetch_vm = []() -> PrefetchFn {
+            HMODULE k32 = GetModuleHandleA("kernel32.dll");
+            if (!k32) return nullptr;
+            return reinterpret_cast<PrefetchFn>(
+                reinterpret_cast<void*>(GetProcAddress(k32, "PrefetchVirtualMemory")));
+        }();
+        if (prefetch_vm) {
+            BmMemRange ranges[64];
+            ULONG_PTR n_ranges = 0;
+            for (int h = 0; h < n_heads; ++h) {
+                const std::int64_t r = rows[h];
+                if (r >= 0 && static_cast<std::size_t>(r) < max_rows) {
+                    ranges[n_ranges++] = BmMemRange{
+                        const_cast<std::uint8_t*>(base + static_cast<std::size_t>(r) * row_bytes),
+                        row_bytes
+                    };
+                    if (n_ranges == 64) {
+                        prefetch_vm(GetCurrentProcess(), n_ranges, ranges, 0);
+                        n_ranges = 0;
+                    }
+                }
+            }
+            if (n_ranges > 0) {
+                prefetch_vm(GetCurrentProcess(), n_ranges, ranges, 0);
+            }
+        }
+#endif
+        for (int h = 0; h < n_heads; ++h) {
+            float* dst = emb_out + static_cast<std::size_t>(h) * cols;
+            const std::int64_t r = rows[h];
+            if (r < 0) {
+                std::memset(dst, 0, cols * sizeof(float));
+                continue;
+            }
+            if (static_cast<std::size_t>(r) >= max_rows) {
+                return false;
+            }
+            const std::uint8_t* p = base + static_cast<std::size_t>(r) * row_bytes;
+            if (is_iq4) {
+                for (std::size_t b = 0; b < n_blocks; ++b) {
+                    dequantize_gguf_iq4_nl(p + b * 18, dst + b * 32);
+                }
+            } else {
+                std::memcpy(dst, p, cols * sizeof(float));
+            }
+        }
+        return true;
+    }
+
+    if (!im.pool) im.pool = std::make_unique<ExpertPool>(std::max(1u, std::thread::hardware_concurrency()));
+
+    const std::string tname = "per_layer_token_embd.weight";
+    const TensorInfo* ti = im.model->get_tensor_info(tname);
+    if (!ti || ti->dims.size() < 2) return false;
+    const std::size_t cols = static_cast<std::size_t>(head_dim);
+    if (cols != static_cast<std::size_t>(ti->dims[ti->dims.size() - 1])) return false;
+    const std::size_t bs = GGUFReader::ggml_type_block_size(ti->type);
+    const std::size_t bb = GGUFReader::ggml_type_block_bytes(ti->type);
+    if (bs == 0 || (cols % bs) != 0) return false;
+    const std::size_t row_bytes = (cols / bs) * bb;
+
+    // Generic fallback for other quant types.
+    std::vector<std::uint8_t> raw(static_cast<std::size_t>(n_heads) * row_bytes);
+    std::atomic<int> failed{0};
+    im.pool->parallel_for(static_cast<std::size_t>(n_heads), [&](std::size_t h) {
+        const std::int64_t r = rows[h];
+        if (r < 0) { std::memset(raw.data() + h * row_bytes, 0, row_bytes); return; }
+        const std::uint8_t* p = im.model->tensor_raw_ptr(
+            tname, static_cast<std::uint64_t>(r) * row_bytes, row_bytes);
+        if (p) std::memcpy(raw.data() + h * row_bytes, p, row_bytes);
+        else failed.store(1, std::memory_order_relaxed);
+    });
+    if (failed.load(std::memory_order_relaxed) != 0) return false;
+    TensorInfo one = *ti;
+    one.dims = {1, static_cast<std::int64_t>(cols)};
+    for (int h = 0; h < n_heads; ++h) {
+        Tensor dt;
+        if (!dequantize_tensor(one, raw.data() + static_cast<std::size_t>(h) * row_bytes, dt)) return false;
+        std::memcpy(emb_out + static_cast<std::size_t>(h) * cols, dt.data(), cols * sizeof(float));
+    }
     return true;
 }
 
@@ -3018,20 +4407,10 @@ bool Qwen4GpuBackend::gdn_layer_step(int il, std::int64_t pos, const float* cur,
         im.gdn_gate_dev = Buffer(static_cast<std::size_t>(n_v) * sizeof(float));
     }
 
-    if (im.gdn_states.empty()) im.gdn_states.resize(static_cast<std::size_t>(im.n_layers));
-    auto& st = im.gdn_states[static_cast<std::size_t>(il)];
-    const std::size_t state_floats = static_cast<std::size_t>(n_v) * static_cast<std::size_t>(S) *
-                                     static_cast<std::size_t>(S);
-    if (!st || st->size() < state_floats * sizeof(float)) {
-        st = std::make_unique<Buffer>(state_floats * sizeof(float));
-    }
-    if (im.gdn_conv_hist.empty()) im.gdn_conv_hist.resize(static_cast<std::size_t>(im.n_layers));
-    auto& ch = im.gdn_conv_hist[static_cast<std::size_t>(il)];
-    const std::size_t hist_floats = static_cast<std::size_t>(std::max(hist_rows, 1)) *
-                                    static_cast<std::size_t>(conv_channels);
-    if (!ch || ch->size() < hist_floats * sizeof(float)) {
-        ch = std::make_unique<Buffer>(hist_floats * sizeof(float));
-    }
+    im.ensure_gdn_pools(n_v, S, conv_channels, hist_rows);
+    void* state_ptr = im.gdn_state_ptr(il);
+    float* hist_ptr = im.gdn_hist_ptr(il);
+    if (!state_ptr || !hist_ptr) return false;
     if (im.gdn_out_cap < static_cast<std::size_t>(val_dim)) {
         im.gdn_out_dev = Buffer(static_cast<std::size_t>(val_dim) * sizeof(float));
         im.gdn_out_cap = static_cast<std::size_t>(val_dim);
@@ -3068,7 +4447,7 @@ bool Qwen4GpuBackend::gdn_layer_step(int il, std::int64_t pos, const float* cur,
     kernel_gdn_prep_f32(
         static_cast<const float*>(im.gdn_qkvz_dev.data()),
         static_cast<const float*>(im.gdn_ba_dev.data()),
-        conv_w_d, static_cast<float*>(ch->data()),
+        conv_w_d, hist_ptr,
         dt_d, a_d,
         static_cast<float*>(im.gdn_qn_dev.data()),
         static_cast<float*>(im.gdn_kn_dev.data()),
@@ -3077,18 +4456,29 @@ bool Qwen4GpuBackend::gdn_layer_step(int il, std::int64_t pos, const float* cur,
         static_cast<float*>(im.gdn_gate_dev.data()),
         qkv_dim, z_dim, conv_channels, n_k, n_v, S, d_conv, eps, pos == 0);
     // 3. State update (resets at pos==0).
-    const std::size_t state_off_z = static_cast<std::size_t>(n_v) * static_cast<std::size_t>(S);
-    kernel_gdn_state_update_f32(
-        static_cast<float*>(st->data()),
-        static_cast<const float*>(im.gdn_qn_dev.data()),
-        static_cast<const float*>(im.gdn_kn_dev.data()),
-        static_cast<const float*>(im.gdn_vc_dev.data()),
-        static_cast<const float*>(im.gdn_gate_dev.data()),
-        static_cast<const float*>(im.gdn_beta_dev.data()),
-        static_cast<float*>(im.gdn_out_dev.data()),
-        static_cast<std::size_t>(n_v), static_cast<std::size_t>(n_k),
-        static_cast<std::size_t>(S), pos == 0);
-    (void)state_off_z;
+    if (im.gdn_fp16_state) {
+        kernel_gdn_state_update_f16_state(
+            static_cast<std::uint16_t*>(state_ptr),
+            static_cast<const float*>(im.gdn_qn_dev.data()),
+            static_cast<const float*>(im.gdn_kn_dev.data()),
+            static_cast<const float*>(im.gdn_vc_dev.data()),
+            static_cast<const float*>(im.gdn_gate_dev.data()),
+            static_cast<const float*>(im.gdn_beta_dev.data()),
+            static_cast<float*>(im.gdn_out_dev.data()),
+            static_cast<std::size_t>(n_v), static_cast<std::size_t>(n_k),
+            static_cast<std::size_t>(S), pos == 0);
+    } else {
+        kernel_gdn_state_update_f32(
+            static_cast<float*>(state_ptr),
+            static_cast<const float*>(im.gdn_qn_dev.data()),
+            static_cast<const float*>(im.gdn_kn_dev.data()),
+            static_cast<const float*>(im.gdn_vc_dev.data()),
+            static_cast<const float*>(im.gdn_gate_dev.data()),
+            static_cast<const float*>(im.gdn_beta_dev.data()),
+            static_cast<float*>(im.gdn_out_dev.data()),
+            static_cast<std::size_t>(n_v), static_cast<std::size_t>(n_k),
+            static_cast<std::size_t>(S), pos == 0);
+    }
     // 4. Norm + sigmoid(z) gate -> fp16.
     const float* z_d = static_cast<const float*>(im.gdn_qkvz_dev.data()) + qkv_dim;
     kernel_gdn_norm_gate_f16(

@@ -1214,6 +1214,16 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
             const int seq_id = batch.seq_ids[s];
             auto it = sequences_.find(seq_id);
             if (it == sequences_.end() || batch.token_chunks[s].empty()) return false;
+            if (next_tokens_per_seq && !last_logits_per_seq &&
+                using_gpu() && qwen4_engine_->has_backend() && batch.token_chunks[s].size() == 1) {
+                // Greedy decode fast path: GPU argmax LM head (4-byte D2H instead of 1 MB).
+                std::int32_t got = -1;
+                if (qwen4_engine_->forward_token_argmax(seq_id, batch.token_chunks[s][0], std::span<float>(), got)) {
+                    it->second.num_cached_tokens += batch.token_chunks[s].size();
+                    (*next_tokens_per_seq)[s] = got;
+                    continue;
+                }
+            }
             std::vector<float> last_logits;
             if (!qwen4_engine_->forward(batch.token_chunks[s], last_logits, seq_id)) return false;
             it->second.num_cached_tokens += batch.token_chunks[s].size();
@@ -1952,12 +1962,30 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
         const auto step_t0 = std::chrono::high_resolution_clock::now();
         std::vector<std::int32_t> next_ids;
         if (cur_params.temperature <= 0.0f) {
-            BatchStepInput batch;
-            batch.seq_ids.push_back(seq_id);
-            batch.token_chunks.push_back(step_tokens);
-            if (!forward_batch_paged_argmax(batch, next_ids) || next_ids.empty()) {
-                std::cerr << "Runtime: paged argmax failed at step " << i << "\n";
-                break;
+            if (model_ && model_->is_qwen4() && qwen4_engine_ && qwen4_engine_->has_backend() && using_gpu()) {
+                std::int32_t got = -1;
+                bool ok = true;
+                if (step_tokens.size() > 1) {
+                    std::vector<std::int32_t> prefix(step_tokens.begin(), step_tokens.end() - 1);
+                    std::vector<float> dummy;
+                    ok = qwen4_engine_->forward(prefix, dummy, seq_id);
+                }
+                if (ok) {
+                    ok = qwen4_engine_->forward_token_argmax(seq_id, step_tokens.back(), std::span<float>(), got);
+                }
+                if (ok && got >= 0) next_ids.push_back(got);
+                else {
+                    std::cerr << "Runtime: qwen4 argmax forward failed at step " << i << "\n";
+                    break;
+                }
+            } else {
+                BatchStepInput batch;
+                batch.seq_ids.push_back(seq_id);
+                batch.token_chunks.push_back(step_tokens);
+                if (!forward_batch_paged_argmax(batch, next_ids) || next_ids.empty()) {
+                    std::cerr << "Runtime: paged argmax failed at step " << i << "\n";
+                    break;
+                }
             }
         } else {
             BatchStepInput batch;

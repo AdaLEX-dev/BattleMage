@@ -265,10 +265,7 @@ void kernel_moe_native_f16(const std::uint16_t* x_f16,
 // kernel (or the same kernel with reduction) produces attn_out[h][i] = sum_j p[j]*...
 // Simpler contract: compute the full updated row and write p[j] = out_proj[j] (dot with q).
 // If reset_state is true, zero the state rows rather than reusing them.
-void kernel_gdn_state_update_f32(float* state, const float* q, const float* k, const float* v,
-                                 const float* gate, const float* beta, float* out_rows,
-                                 std::size_t n_v, std::size_t n_k, std::size_t S,
-                                 bool reset_state);
+// (kernel_gdn_state_update_f32 declaration is below with optional reset_flag_dev.)
 
 // Per-head RMSNorm + sigmoid(z) gate + multiply by norm[S], writing fp16 output.
 // oh: [n_v, S] fp32 (from kernel_gdn_state_update_f32), z: [n_v, S], norm: [S],
@@ -288,6 +285,10 @@ void kernel_hc_mix_final_f32_f16(const float* xn, const float* gate, float* mixe
                                  std::uint16_t* mixed_f16, int hc, int embd);
 // Broadcast emb[embd] into all hc streams of res_hc[hc * embd].
 void kernel_hc_broadcast_f32(const float* emb, float* res_hc, int hc, int embd);
+// Same as kernel_hc_broadcast_f32 but reads emb directly from pinned host USM (graph-replayable).
+void kernel_hc_broadcast_from_host(const float* host_emb, float* res_hc, int hc, int embd);
+// Convert n floats from pinned host USM directly to device fp16 (graph-replayable).
+void kernel_f32_to_f16_from_host(const float* host_src, std::uint16_t* dev_dst, std::size_t n);
 // In-place residual combine: res_hc[s, i] += block_out[i] * inject[s].
 void kernel_hc_combine_f32(float* res_hc, const float* block_out, const float* inject,
                            int hc, int embd);
@@ -303,7 +304,8 @@ void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max
                                    const float* gate_q, const std::uint8_t* keep_mask,
                                    float* out_gated, std::size_t pos,
                                    std::size_t n_heads, std::size_t n_kv, std::size_t hd,
-                                   std::uint16_t* out_gated_f16 = nullptr);
+                                   std::uint16_t* out_gated_f16 = nullptr,
+                                   const std::int64_t* pos_dev = nullptr);
 
 // Hyper-connections mix on device:
 //   xn[s,i] = res[s,i] * w_norm[s,i] / sqrt(mean(res[s]^2) + eps)  (per stream s)
@@ -333,7 +335,21 @@ void kernel_gdn_prep_f32(const float* qkvz, const float* ba, const float* conv_w
                          float* hist, const float* dt, const float* a,
                          float* qn, float* kn, float* v_conv, float* beta, float* gate,
                          int qkv_dim, int z_dim, int conv_channels, int n_k, int n_v,
-                         int S, int d_conv, float eps, bool reset_hist = false);
+                         int S, int d_conv, float eps, bool reset_hist = false,
+                         const std::int32_t* reset_flag_dev = nullptr);
+
+// Gated DeltaNet recurrent state update (fused single-pass, in-place on device fp32 state).
+void kernel_gdn_state_update_f32(float* state, const float* q, const float* k, const float* v,
+                                 const float* gate, const float* beta, float* out_rows,
+                                 std::size_t n_v, std::size_t n_k, std::size_t S,
+                                 bool reset_state, const std::int32_t* reset_flag_dev = nullptr);
+
+// Gated DeltaNet recurrent state update with FP16 storage + FP32 delta-rule math (halves VRAM & bandwidth).
+void kernel_gdn_state_update_f16_state(std::uint16_t* state_f16, const float* q, const float* k,
+                                       const float* v, const float* gate, const float* beta,
+                                       float* out_rows, std::size_t n_v, std::size_t n_k,
+                                       std::size_t S, bool reset_state,
+                                       const std::int32_t* reset_flag_dev = nullptr);
 
 // BMG-Q4 MoE expert FFN on device (fast packed INT4 group-32 layout):
 // `desc` has 16 u32 per selected expert:
@@ -369,5 +385,129 @@ void kernel_moe_combine_f32(const float* routed, const float* shexp_down, float 
 void kernel_moe_combine_share_f32(const float* routed, const float* shexp_down,
                                   const float* x, const float* gate_vec,
                                   float* out, std::size_t embd);
+
+// ----- v0.9.5 zero-sync Qwen4 fused kernels -----
+
+// Fused HC stream RMSNorm + low-rank down GEMV (replaces kernel_hc_xn_f32_f16 + wd GEMV).
+// Computes xn_f16[hc*embd] in SLM, writes xn_f32[hc*embd] once (wg 0), and down_out[n_rows].
+// n_rows = hc_lr + (has_inject ? hc : 0) for layer mixers, or hc_lr for output mixer.
+void kernel_hc_xn_wd_q4_f32(const float* res_hc, const float* w_norm,
+                            float* xn_f32, const std::uint32_t* wd_packed,
+                            const std::uint16_t* wd_scales, float* down_out,
+                            int hc, int embd, int n_rows, float eps);
+
+// Fused HC down-post + up GEMV + final mix (replaces down_post + wu GEMV + mix_final).
+// Computes lo_f16[hc_lr] in SLM, writes inject[hc] (if has_inject && wg0), gate per stream,
+// and outputs mixed[embd] (if non-null) and mixed_f16[embd].
+void kernel_hc_up_mix_q4_f32(const float* down_out, const float* xn_f32,
+                             const std::uint32_t* wu_packed, const std::uint16_t* wu_scales,
+                             float* inject, float* mixed, std::uint16_t* mixed_f16,
+                             int hc, int embd, int hc_lr, bool has_inject);
+
+// Lean 3-kernel HC mix helpers (replaces 5-kernel default):
+// 1) kernel_hc_xn_f32_f16 (existing, 4 WGs, computes xn once).
+// 2) kernel_hc_wd_post_q4_f16: ROWS_PER_SG=2 wd GEMV + fused /hc, silu->lo_f16, 2*sigmoid->inject.
+void kernel_hc_wd_post_q4_f16(const std::uint16_t* xn_f16,
+                              const std::uint32_t* wd_packed,
+                              const std::uint16_t* wd_scales,
+                              std::uint16_t* lo_f16,
+                              float* inject,
+                              int hc, int embd, int hc_lr, bool has_inject);
+// 3) kernel_hc_wu_mix_q4_f16: zero-SLM, zero-barrier wu GEMV + sigmoid gate + stream mix.
+void kernel_hc_wu_mix_q4_f16(const std::uint16_t* lo_f16,
+                             const float* xn_f32,
+                             const std::uint32_t* wu_packed,
+                             const std::uint16_t* wu_scales,
+                             float* mixed,
+                             std::uint16_t* mixed_f16,
+                             int hc, int embd, int hc_lr);
+
+// Fused MoE combine_share + HC residual combine (replaces kernel_moe_combine_share_f32 +
+// kernel_hc_combine_f32): res_hc[s,i] += (routed[i] + share*shexp_down[i]) * inject[s].
+void kernel_moe_combine_share_hc_f32(const float* routed, const float* shexp_down,
+                                     const float* x, const float* gate_vec,
+                                     float* res_hc, const float* inject,
+                                     std::size_t embd, int hc);
+
+// GPU-side MoE top-k router + LocalMaxxer bias + BMG-Q4 descriptor builder (zero host sync
+// for all-VRAM/spillover layers). Single workgroup of 256 threads:
+//   logits[n_exp] -> softmax -> top n_used (with optional bias toward VRAM/spillover experts),
+//   builds descriptors into desc_out (16 u32/expert) using absolute addresses for both VRAM
+//   and pinned spillover slots, appends shared-expert descriptor with weight=share, and
+//   records any missing experts (slot_table == 0xFFFFFFFF).
+// out_meta: [0]=n_exp_for_moe (routed_gpu + 1 shared), [1]=miss_flag, [2]=n_routed_gpu, [3]=n_miss.
+void kernel_moe_router_topk_desc(const float* logits,
+                                 const std::uint32_t* slot_table,
+                                 const float* x_f32,
+                                 const float* gate_inp,
+                                 std::uint32_t* desc_out,
+                                 std::uint32_t* out_meta,
+                                 std::uint32_t* out_sel_ids,
+                                 std::uint32_t* out_miss_ids,
+                                 float* out_miss_w,
+                                 std::uint64_t vram_arena_base,
+                                 std::uint64_t spill_base,
+                                 std::uint64_t layer_base_off,
+                                 std::uint64_t slot_size,
+                                 std::uint64_t spill_slot_size,
+                                 std::uint64_t g_off, std::uint64_t g_pb,
+                                 std::uint64_t u_off, std::uint64_t u_pb,
+                                 std::uint64_t d_off, std::uint64_t d_pb,
+                                 std::uint64_t sh_gp, std::uint64_t sh_gs,
+                                 std::uint64_t sh_up, std::uint64_t sh_us,
+                                 std::uint64_t sh_dp, std::uint64_t sh_ds,
+                                 float lam, int prot,
+                                 std::uint32_t n_exp, std::uint32_t n_used, int embd,
+                                 std::uint32_t* miss_flag_host = nullptr,
+                                 std::uint32_t* meta_host_out = nullptr);
+
+// Dynamic-count fused BMG-Q4 MoE kernel (routed + shared expert) that writes directly into
+// res_hc[s*embd + r] += acc * inject[s], eliminating intermediate routed/out buffers and
+// separate combine/hc_combine kernels. Reads n_exp from `n_exp_dev`.
+void kernel_moe_bmg_q4_f16_dyn_hc(const std::uint16_t* x_f16,
+                                  const std::uint8_t* slot_base,
+                                  const std::uint32_t* desc,
+                                  const std::uint32_t* n_exp_dev,
+                                  float* res_hc,
+                                  const float* inject,
+                                  std::size_t max_exp, std::size_t embd, std::size_t ffn,
+                                  int hc);
+
+// GPU QSA prep: RMSNorm + IMROPE on qgate->(qnorm, gate_q), kcur->knorm, idx_q; writes
+// idx_kraw into idx_raw_cache[pos]; if (pos+1)%kpool==0, pools + norms + ropes new block.
+void kernel_qsa_prep_norm_f32(const float* idx_kraw, float* idx_raw_cache,
+                              const float* idx_q_raw, float* idx_q_norm_out,
+                              const float* qgate, float* qnorm_q, float* gate_q,
+                              const float* kcur, float* knorm_k,
+                              const float* idx_k_norm, const float* idx_q_norm,
+                              const float* attn_q_norm, const float* attn_k_norm,
+                              float* idx_pool_cache,
+                              std::size_t pos, int n_heads, int n_kv, int hd,
+                              int idx_h, int idx_dim, int kpool, int rope_dim,
+                              float rope_theta, float rms_eps,
+                              const std::int64_t* pos_dev = nullptr);
+
+// GPU QSA indexer + top-k block keep_mask (device pointer, zero host sync).
+// Fast path: if top_k >= n_pool * kpool, fills keep_mask[0..total_tok) = 1.
+void kernel_qsa_index_topk_mask_f32(const float* idx_q_norm, const float* idx_pool_cache,
+                                    std::uint8_t* keep_mask_out, float* scores_scratch,
+                                    std::size_t pos, std::size_t total_tok,
+                                    int idx_h, int idx_dim, int kpool, int top_k,
+                                    const std::int64_t* pos_dev = nullptr);
+
+// GPU PLE post-processing: key_n/query_n RMSNorm, dot-gate, grouped norm, dilated conv with
+// device history (`ple_hist` [(kern-1)*dil, hc_dim] updated in place), and residual add into
+// `res_hc` (no host round-trip).
+void kernel_ple_post_f32(const float* key, const float* value,
+                         float* ple_hist,
+                         const float* norm_key, const float* norm_query,
+                         const float* norm_conv, const float* conv_w,
+                         float* res_hc, float* gated_scratch, float* normed_scratch,
+                         int hc, int embd, float eps,
+                         int ngram, int kern, int first_token,
+                         const std::int32_t* first_tok_dev = nullptr);
+
+// GPU greedy argmax: reads logits[vocab], writes 1 int32 token id to `out_id_dev`.
+void kernel_argmax_f32_single(const float* logits, std::int32_t* out_id_dev, std::size_t vocab);
 
 } // namespace battlemage
