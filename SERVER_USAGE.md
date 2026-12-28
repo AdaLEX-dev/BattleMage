@@ -9,13 +9,13 @@ Global cross-project rules live in `F:/Programming/AGENTS.md`; session prompt li
 
 ## 1. Server Overview
 
-- **Public address:** https://foccidant.pages.dev (`hq-server 3.9.4`, Cloudflare Pages `foccidant-v2` edge gate → HTTP/2 quick tunnel → always-on laptop `NB-22-01-00042` running a passwordless `hq` session across unattended reboots).
+- **Public address:** https://foccidant.pages.dev (`hq-server 3.9.5`, Cloudflare Pages `foccidant-v2` edge gate → HTTP/2 quick tunnel → always-on laptop `NB-22-01-00042` running a passwordless `hq` session across unattended reboots).
 - **Battlemage repo UI:** https://foccidant.pages.dev/handoff/Battlemage (`D:\git\Battlemage.git`, default branch `experimental`).
 - **Clone URL (Member+ or admin auth required; visitors get `401`):** `https://foccidant.pages.dev/git/Battlemage.git`
 - **All repos:** https://foccidant.pages.dev/handoff
 - **Live laptop monitor:** https://foccidant.pages.dev/sites/laptop-status/
-- **Kiosk status page:** `http://127.0.0.1:8787/status` (local kiosk) — remote `/status` is admin-only (hq-server 3.9.4).
-- **Public frontdoor, single login & tiers (3.9.4):** landing `/` has one `Log in` link, smooth-scroll buttons and a gated `Proceed to the Fortress →` button; `/tiers` lists pricing (Member $9/mo, Fortress Patron $29/mo, Inner Circle $199/mo invite) with cart and `POST /api/orders`; `/login` is the ONE login page (API key `focc_...` auto-detects tier; credentials admin/root only); `/proceed` gates protected pages (`visitor` → `/login?next=/proceed`, Member → `/handoff`, Patron/Admin/Root → `/home`).
+- **Kiosk status page:** `http://127.0.0.1:8787/status` (local kiosk) — remote `/status` is admin-only (hq-server 3.9.5).
+- **Public frontdoor, single login & tiers (3.9.5):** landing `/` has one `Log in` link, smooth-scroll buttons and a gated `Proceed to the Fortress →` button; `/tiers` lists pricing (Member $9/mo, Fortress Patron $29/mo, Inner Circle $199/mo invite) with cart and `POST /api/orders`; `/login` is the ONE login page (API key `focc_...` auto-detects tier; credentials admin/root only); `/proceed` gates protected pages (`visitor` → `/login?next=/proceed`, Member → `/handoff`, Patron/Admin/Root → `/home`).
 
 ---
 
