@@ -1,13 +1,13 @@
 # Battlemage Documentation Index
 
-This directory is the primary index for Battlemage (`v0.9.8`, `experimental`) and the multi-phase roadmap across `Qwen4`, `PhantomBlood`, and `BattleTendency`.
+This directory is the primary index for Battlemage (`v1.0.0` Phase C, `experimental`) and the multi-phase roadmap across `Qwen4`, `PhantomBlood`, and `BattleTendency`.
 
 ## Current Active Stage
 
-- **Version:** `v0.9.8` (Layer-Major XMX Prefill, commit `66e4ffc`, branch `experimental`)
+- **Version:** `v1.0.0` Phase C complete (DXGI arena, `KV-Q8` 104K verified, optional `BMG-Q3` tier, scheduling A/B; branch `experimental`)
 - **Live portal:** <https://foccidant.pages.dev/sites/Battlemage/>
 - **Primary model:** `Qwen4-35B-A3B` (`qwen4exp`) on Intel Arc B580 (`bmg-g21`, 12 GB VRAM) under a 16 GB host RAM ceiling.
-- **Next milestones:** finish Qwen4 Phase C (`v1.0.0`, 96K+ quantized KV + DXGI tiered `BMG-Q3`), Phase D (`v1.0.5`, native `blk.40` MTP spec decode), seam cleanup, then `PhantomBlood` (Phase 2) and `BattleTendency` (Phase 4).
+- **Next milestones:** Qwen4 Phase D (`v1.0.5`, native `blk.40` MTP spec decode), seam cleanup + minimal loopback OpenAI API, final Qwen4 verification matrix, then `PhantomBlood` (Phase 2) and `BattleTendency` (Phase 4).
 
 ## Master & Stage Roadmaps
 

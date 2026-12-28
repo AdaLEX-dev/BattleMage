@@ -2,7 +2,7 @@
 
 > **Doc index:** [`docs/README.md`](README.md) · Master roadmap: [`roadmap.md`](roadmap.md) · Qwen4 checklist: [`qwen4-roadmap.md`](qwen4-roadmap.md)
 
-> **Status:** Verified `v0.9.8` Arc B580 measurements with contiguous FP16 GDN state pool (30.0 MiB), dual-bank ping-pong state/snapshot pools, double-buffered `.bmgq4` warm-fill, 5,280-slot expert VRAM arena + 8-slot scratch ring, adaptive 16 GB-safe pinned host spillover pool (up to 5,120 MiB / 3,034 slots), and Layer-Major full-prompt prefill (`QSA` KV grows 1.5× + 512 aligned; 512-token internal activation tiles while holding the full-prompt residual `[N, 4, 2048]` = 118.7 MiB at 3,798 tokens; peak host RAM 5.7–6.1 GiB warm and 11.7 GiB fully cold 4K prefill).
+> **Status:** Verified Phase C (`v1.0.0`) Arc B580 measurements: DXGI-queried dynamic expert arena (`BATTLEMAGE_DXGI_ARENA=1`), `KV-Q8` packed QSA cache (`10,560 B/tok`), fixed `5 MiB` circular `idx_raw` ring (1,024 rows), optional tiered `BMG-Q3` arena (`BATTLEMAGE_EXPERT_Q3=0/1/2`, up to `6,520` slots), contiguous FP16 GDN state pool (30.0 MiB), dual-bank ping-pong state/snapshot pools, adaptive 16 GB-safe pinned host spillover pool (up to 5,120 MiB / 3,034 slots), and 4K macro-window Layer-Major prefill (peak host RAM `6.2 GiB` warm 4K, `6.5 GiB` at 104K, `11.7 GiB` fully cold 4K).
 
 ---
 
@@ -26,23 +26,24 @@ Model: `Qwen4-35B-A3B-UD-Q4_K_M` (2 shards, 35.2 GB on disk: 40 trunk layers = 3
 | Region | Size (MiB) | Notes |
 |---|---:|---|
 | 475 non-expert resident weights (`BMG-Q4`) | **1,241.9 – 1,242.5** | HC mixers, GDN/QSA projections, routers, shared experts, PLE key/value, LM head (`output.weight`). |
-| Routed expert VRAM arena (`raw_arena`) | **8,910.0** | `5,280` slots (`132/layer × 40 layers × 1.6875 MiB`). Budget `8,960 MiB` (`v0.9.8` auto-reserves 256 MiB → `8,704 MiB` when Layer-Major is enabled so the full-prompt residual and Layer-Major workspace fit without evicting slots; verified 5,280 VRAM slots warm-filled). |
+| Routed expert VRAM arena (`raw_arena`) | **DXGI-sized** (~7,168 – 8,704) | Phase C `BATTLEMAGE_DXGI_ARENA=1` queries DXGI `QueryVideoMemoryInfo` after loading residents: `budget = free_mb - (768 os_margin + 512 lm_ws [192 chunk] + 96 gdn_misc + 1.25 × kv_est_mb)`. Yields **`5,080` Q4 slots** at 4K (`244.6 MiB` free VRAM) and **`4,240` Q4 slots** at 104K (`568.7 MiB` free VRAM). Optional `BATTLEMAGE_EXPERT_Q3=1/2` fits **`5,800`–`6,520` slots** in the same arena (`1.3125 MiB`/Q3 slot vs `1.6875 MiB`/Q4 slot). |
 | VRAM scratch ring (`v0.9.0`) | **13.5** | `8` slots × `1.6875 MiB` appended inside `raw_arena`. Fits inside the 50 MiB budget slack — **0 resident slots lost** (`8,923.5 MiB` total arena). |
 | GDN recurrent state (30 layers, FP16 pool `v0.9.5`) | **30.0** | Contiguous `gdn_state_pool` (`30 × 32 heads × 128 × 128 × 2 B`; halved from 60.0 MiB FP32, opt-out `BATTLEMAGE_GDN_FP32_STATE=1`). |
 | GDN `conv1d` history (30 layers, FP32) | **~0.7** | `(d_conv - 1) × conv_channels × 4 B` per recurrent layer. |
-| QSA KV cache (10 layers, FP32) | **10 – 640+** | Scales linearly with context (see table below). |
-| HC / GDN / QSA / MoE / LM staging + descriptors | **~40** | Reusable device buffers, `hc_norm_dev`, `gdn_static`, `moe_desc`. |
-| **Driver / OS / Display Headroom** | **~1,550** | Available headroom at 512–4K ctx (`~1.5 GiB`). |
+| QSA KV cache (10 layers, `KV-Q8` default) | **5 – 1,320** | Exact `10,560 B/tok` (INT8 codes + FP16 per-64-dim scales across 10 QSA layers). `BATTLEMAGE_QSA_KV_Q8=0` reverts to FP32 (`40,960 B/tok`). Fixed **`5 MiB`** circular `idx_raw` ring (1,024 rows across 10 layers vs ~500 MiB @ 96K). |
+| HC / GDN / QSA / MoE / LM staging + descriptors | **~40** | Reusable device buffers, `hc_norm_dev`, `gdn_static`, `moe_desc`, `pre_moe_stage_dev` (+ optional `pre_moe_stage_dev_b` if `ASYNC_H2D=1`). |
+| **Driver / OS / Display Headroom** | **245 – 569** | Verified DXGI free VRAM: `244.6 MiB` @ 4K, **`568.7 MiB` @ 104K** (`BATTLEMAGE_VRAM_RESERVE_MB` overrides 768 MiB margin). |
 
-### QSA 10-Layer KV Cache Scaling (FP32 Today vs Planned Quantized)
-| Context | FP32 (`v0.8.0`) | Planned `KV-Q8` (`v1.1`) | Planned `KV-K8V4` (`v1.1`) |
+### QSA 10-Layer KV Cache Scaling (Verified Exact `KV-Q8` vs `FP32`)
+| Context | FP32 (`40,960 B/tok`) | **`KV-Q8` (`10,560 B/tok`, Phase C default)** | `idx_raw` Circular Ring |
 |---:|---:|---:|---:|
-| 512 tok | ~10 MiB | ~2.7 MiB | ~2.0 MiB |
-| 4,096 tok | ~80 MiB | ~21 MiB | ~16 MiB |
-| 32,768 tok | ~640 MiB | ~170 MiB | ~128 MiB |
-| 131,072 tok (128K) | ~2,560 MiB | ~680 MiB | ~512 MiB |
+| 512 tok | ~20 MiB | **~5.2 MiB** | 5.0 MiB (fixed) |
+| 4,096 tok | ~160 MiB | **~41 MiB** | 5.0 MiB (fixed) |
+| 32,768 tok | ~1,280 MiB | **~330 MiB** | 5.0 MiB (fixed) |
+| 98,304 tok (96K) | ~3,840 MiB | **~990 MiB** | 5.0 MiB (fixed) |
+| 131,072 tok (128K) | ~5,120 MiB | **~1,320 MiB** | 5.0 MiB (fixed) |
 
-*(Exact per-token FP32 QSA KV cost = `10 layers × 2 (K,V) × n_kv_heads × head_dim × 4 B`.)*
+*(Exact per-token `KV-Q8` cost = `10 layers × 2 (K,V) × [n_kv_heads × head_dim × 1 B codes + n_kv_heads × ceil(head_dim/64) × 2 B FP16 scales]` = `10,560 B/tok` for Qwen4-35B-A3B. `keep_mask_dev` adds `10 B/tok`.)*
 
 ---
 
@@ -72,7 +73,7 @@ Every sub-buffer is 256-byte aligned:
 | `1,179,648` | `down` packed + 256B pad + scales | `589,824` | `[embd × (n_ff/32) × 4]` u32 + `[embd × (n_ff/32)]` f16 |
 | **Total** | **`L.slot_size`** | **`1,769,472 B` (`1.6875 MiB`)** | All 40 layers uniform; 10,240 total experts = **17.3 GiB** full model. Prefill staging defaults to `STAGE_SLOTS=64` in Layer-Major (108 MiB per ping-pong pinned host buffer × 2 = 216 MiB + 108 MiB VRAM staging; 32 in chunk-major fallback); `BATTLEMAGE_PREFILL_STAGE_SLOTS` overrides 4..128. |
 
-*(For `BMG-Q3` planned in `v1.0.0`: 3 × `uint32_t` = 12 B + 2 B FP16 scale = 14 B per 32 weights = 3.5 bpw → `~1.31 MiB`/expert → **~6,700+ VRAM slots** in the same 8.9 GiB arena.)*
+*(Optional `BMG-Q3` tier in Phase C `v1.0.0`: 3 × `uint32_t` = 12 B + 2 B FP16 scale = 14 B per 32 weights = 3.5 bpw → **`1.3125 MiB`/expert** (`qwen4-experts.bmgq3`, magic `BMG30001`, slot-table bit 30 `0x40000000u`) → up to **`6,520` VRAM slots** on B580 via `BATTLEMAGE_EXPERT_Q3=2`, or hybrid Q4-hot + Q3-tail via `BATTLEMAGE_EXPERT_Q3=1` + `BATTLEMAGE_EXPERT_Q4_HOT_FRAC`.)*
 
 ### MoE Kernel Descriptor Format (`kernel_moe_bmg_q4_f16`)
 Each selected expert occupies `16 × uint32_t` (64 bytes) in `desc_dev`, referencing byte offsets inside `raw_arena` (identical for both VRAM resident slots and VRAM scratch slots):

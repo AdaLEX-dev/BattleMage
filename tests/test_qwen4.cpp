@@ -1647,6 +1647,234 @@ void test_qwen4_kv_q8_and_topk() {
     run_topk_case(949, 2048, false);
     run_topk_case(3000, 2048, true);
 }
+
+// Test 10: BMG-Q3 mixed Q4+Q3 kernel_moe_bmg_q4_f16_dyn_hc + bit-exact Q3->Q4 GPU unpack.
+void test_qwen4_bmg_q3_moe_and_unpack() {
+    std::cout << "[Test 10] BMG-Q3 mixed Q4+Q3 dyn_hc MoE & GPU unpack parity...\n";
+    constexpr std::size_t embd = 128;
+    constexpr std::size_t ffn = 64;
+    constexpr int hc = 4;
+    constexpr std::size_t ng_e = embd / 32;
+    constexpr std::size_t ng_f = ffn / 32;
+    auto align256 = [](std::size_t v) { return (v + 255u) & ~std::size_t(255u); };
+
+    // Slot geometries matching qwen4_gpu.cpp
+    const std::size_t q4_g_pb = align256(ffn * ng_e * 16), q4_g_sb = ffn * ng_e * 2;
+    const std::size_t q4_u_pb = align256(ffn * ng_e * 16), q4_u_sb = ffn * ng_e * 2;
+    const std::size_t q4_d_pb = align256(embd * ng_f * 16), q4_d_sb = embd * ng_f * 2;
+    const std::size_t q4_g_off = 0;
+    const std::size_t q4_u_off = align256(q4_g_pb + q4_g_sb);
+    const std::size_t q4_d_off = q4_u_off + align256(q4_u_pb + q4_u_sb);
+    const std::size_t q4_slot_sz = align256(q4_d_off + q4_d_pb + q4_d_sb);
+
+    const std::size_t q3_g_pb = align256(ffn * ng_e * 12), q3_g_sb = ffn * ng_e * 2;
+    const std::size_t q3_u_pb = align256(ffn * ng_e * 12), q3_u_sb = ffn * ng_e * 2;
+    const std::size_t q3_d_pb = align256(embd * ng_f * 12), q3_d_sb = embd * ng_f * 2;
+    const std::size_t q3_g_off = 0;
+    const std::size_t q3_u_off = align256(q3_g_pb + q3_g_sb);
+    const std::size_t q3_d_off = q3_u_off + align256(q3_u_pb + q3_u_sb);
+    const std::size_t q3_slot_sz = align256(q3_d_off + q3_d_pb + q3_d_sb);
+
+    std::mt19937 rng(20261229);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+    auto make_mat = [&](std::size_t rows, std::size_t cols) {
+        std::vector<float> m(rows * cols);
+        for (auto& v : m) v = nd(rng);
+        return m;
+    };
+    auto deq_q3 = [&](const std::vector<std::uint32_t>& pk, const std::vector<std::uint16_t>& sc,
+                      std::size_t rows, std::size_t cols) {
+        std::vector<float> out(rows * cols, 0.0f);
+        const std::size_t ng = cols / 32;
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t g = 0; g < ng; ++g) {
+                const float s = fp16_bits_to_f32(sc[r * ng + g]);
+                const std::uint32_t a0 = pk[(r * ng + g) * 3 + 0];
+                const std::uint32_t a1 = pk[(r * ng + g) * 3 + 1];
+                const std::uint32_t a2 = pk[(r * ng + g) * 3 + 2];
+                for (int i = 0; i < 10; ++i) {
+                    out[r * cols + g * 32 + i] = (static_cast<float>((a0 >> (i * 3)) & 7u) - 4.0f) * s;
+                    out[r * cols + g * 32 + 10 + i] = (static_cast<float>((a1 >> (i * 3)) & 7u) - 4.0f) * s;
+                    out[r * cols + g * 32 + 20 + i] = (static_cast<float>((a2 >> (i * 3)) & 7u) - 4.0f) * s;
+                }
+                const std::uint32_t q30 = ((a0 >> 30) & 3u) | (((a1 >> 30) & 1u) << 2);
+                const std::uint32_t q31 = ((a1 >> 31) & 1u) | (((a2 >> 30) & 3u) << 1);
+                out[r * cols + g * 32 + 30] = (static_cast<float>(q30) - 4.0f) * s;
+                out[r * cols + g * 32 + 31] = (static_cast<float>(q31) - 4.0f) * s;
+            }
+        }
+        return out;
+    };
+
+    // Expert 0: BMG-Q4
+    auto g0_f = make_mat(ffn, embd), u0_f = make_mat(ffn, embd), d0_f = make_mat(embd, ffn);
+    auto g0_q4 = quantize_matrix_bmg_q4(g0_f.data(), ffn, embd);
+    auto u0_q4 = quantize_matrix_bmg_q4(u0_f.data(), ffn, embd);
+    auto d0_q4 = quantize_matrix_bmg_q4(d0_f.data(), embd, ffn);
+
+    // Expert 1: BMG-Q3
+    auto g1_f = make_mat(ffn, embd), u1_f = make_mat(ffn, embd), d1_f = make_mat(embd, ffn);
+    std::vector<std::uint32_t> g1_pk(ffn * ng_e * 3), u1_pk(ffn * ng_e * 3), d1_pk(embd * ng_f * 3);
+    std::vector<std::uint16_t> g1_sc(ffn * ng_e), u1_sc(ffn * ng_e), d1_sc(embd * ng_f);
+    transcode_gguf_to_bmg_q3(GGMLType::F32, reinterpret_cast<const std::uint8_t*>(g1_f.data()), ffn, embd, g1_pk.data(), g1_sc.data());
+    transcode_gguf_to_bmg_q3(GGMLType::F32, reinterpret_cast<const std::uint8_t*>(u1_f.data()), ffn, embd, u1_pk.data(), u1_sc.data());
+    transcode_gguf_to_bmg_q3(GGMLType::F32, reinterpret_cast<const std::uint8_t*>(d1_f.data()), embd, ffn, d1_pk.data(), d1_sc.data());
+
+    // Pack arena: [Q4 slot 0 | Q3 slot 0]
+    std::vector<std::uint8_t> arena_h(q4_slot_sz + q3_slot_sz, 0);
+    auto copy_q4_part = [&](std::size_t off, std::size_t pb, const QuantizedQ4& q) {
+        std::memcpy(arena_h.data() + off, q.packed.data(), q.packed.size() * 4);
+        std::memcpy(arena_h.data() + off + pb, q.scales.data(), q.scales.size() * 2);
+    };
+    copy_q4_part(q4_g_off, q4_g_pb, g0_q4);
+    copy_q4_part(q4_u_off, q4_u_pb, u0_q4);
+    copy_q4_part(q4_d_off, q4_d_pb, d0_q4);
+
+    auto copy_q3_part = [&](std::size_t off, std::size_t pb, const std::vector<std::uint32_t>& pk,
+                            const std::vector<std::uint16_t>& sc) {
+        std::memcpy(arena_h.data() + q4_slot_sz + off, pk.data(), pk.size() * 4);
+        std::memcpy(arena_h.data() + q4_slot_sz + off + pb, sc.data(), sc.size() * 2);
+    };
+    copy_q3_part(q3_g_off, q3_g_pb, g1_pk, g1_sc);
+    copy_q3_part(q3_u_off, q3_u_pb, u1_pk, u1_sc);
+    copy_q3_part(q3_d_off, q3_d_pb, d1_pk, d1_sc);
+
+    Buffer arena_d(arena_h.size());
+    arena_d.host_to_device(arena_h.data(), arena_h.size());
+    const std::uint64_t arena_base = reinterpret_cast<std::uint64_t>(arena_d.data());
+
+    // Descriptors (absolute addresses, slot_base=nullptr)
+    std::vector<std::uint32_t> desc_h(2 * 16, 0);
+    auto put64 = [&](std::uint32_t* d, int at, std::uint64_t v) {
+        d[at] = static_cast<std::uint32_t>(v & 0xFFFFFFFFu);
+        d[at + 1] = static_cast<std::uint32_t>(v >> 32);
+    };
+    const float w0 = 0.6f, w1 = 0.4f;
+    {
+        std::uint32_t* d = desc_h.data();
+        put64(d, 0, arena_base + q4_g_off); put64(d, 2, arena_base + q4_g_off + q4_g_pb);
+        put64(d, 4, arena_base + q4_u_off); put64(d, 6, arena_base + q4_u_off + q4_u_pb);
+        put64(d, 8, arena_base + q4_d_off); put64(d, 10, arena_base + q4_d_off + q4_d_pb);
+        d[12] = 0; std::memcpy(&d[13], &w0, 4); d[14] = 0u;
+    }
+    {
+        std::uint32_t* d = desc_h.data() + 16;
+        const std::uint64_t b = arena_base + q4_slot_sz;
+        put64(d, 0, b + q3_g_off); put64(d, 2, b + q3_g_off + q3_g_pb);
+        put64(d, 4, b + q3_u_off); put64(d, 6, b + q3_u_off + q3_u_pb);
+        put64(d, 8, b + q3_d_off); put64(d, 10, b + q3_d_off + q3_d_pb);
+        d[12] = 1; std::memcpy(&d[13], &w1, 4); d[14] = 1u;
+    }
+
+    std::vector<float> x_f(embd), inject(hc), res_init(hc * embd);
+    std::vector<std::uint16_t> x_h(embd);
+    for (std::size_t i = 0; i < embd; ++i) {
+        x_f[i] = nd(rng);
+        x_h[i] = f32_to_fp16_bits(x_f[i]);
+        x_f[i] = fp16_bits_to_f32(x_h[i]);
+    }
+    for (int s = 0; s < hc; ++s) inject[s] = 0.25f + 0.1f * static_cast<float>(s);
+    for (auto& v : res_init) v = nd(rng) * 0.1f;
+
+    Buffer x_d(embd * 2), desc_d(desc_h.size() * 4), nexp_d(4), res_d(res_init.size() * 4), inj_d(hc * 4);
+    const std::uint32_t nexp = 2u;
+    x_d.host_to_device(x_h.data(), embd * 2);
+    desc_d.host_to_device(desc_h.data(), desc_h.size() * 4);
+    nexp_d.host_to_device(&nexp, 4);
+    res_d.host_to_device(res_init.data(), res_init.size() * 4);
+    inj_d.host_to_device(inject.data(), hc * 4);
+
+    kernel_moe_bmg_q4_f16_dyn_hc(
+        static_cast<const std::uint16_t*>(x_d.data()), nullptr,
+        static_cast<const std::uint32_t*>(desc_d.data()),
+        static_cast<const std::uint32_t*>(nexp_d.data()),
+        static_cast<float*>(res_d.data()),
+        static_cast<const float*>(inj_d.data()),
+        2, embd, ffn, hc);
+    get_sycl_queue().wait();
+    std::vector<float> res_got(res_init.size());
+    res_d.device_to_host(res_got.data(), res_got.size() * 4);
+
+    // CPU reference
+    auto run_exp_ref = [&](const std::vector<float>& G, const std::vector<float>& U,
+                           const std::vector<float>& D, float w, std::vector<float>& acc) {
+        std::vector<float> act(ffn);
+        for (std::size_t r = 0; r < ffn; ++r) {
+            float gv = 0.0f, uv = 0.0f;
+            for (std::size_t c = 0; c < embd; ++c) {
+                gv += G[r * embd + c] * x_f[c];
+                uv += U[r * embd + c] * x_f[c];
+            }
+            const float a = (gv / (1.0f + std::exp(-gv))) * uv;
+            act[r] = fp16_bits_to_f32(f32_to_fp16_bits(a));
+        }
+        for (std::size_t r = 0; r < embd; ++r) {
+            float dv = 0.0f;
+            for (std::size_t c = 0; c < ffn; ++c) dv += D[r * ffn + c] * act[c];
+            acc[r] += w * dv;
+        }
+    };
+    std::vector<float> g0_dq(ffn * embd), u0_dq(ffn * embd), d0_dq(embd * ffn);
+    dequantize_matrix_bmg_q4(g0_q4, g0_dq.data());
+    dequantize_matrix_bmg_q4(u0_q4, u0_dq.data());
+    dequantize_matrix_bmg_q4(d0_q4, d0_dq.data());
+    auto g1_dq = deq_q3(g1_pk, g1_sc, ffn, embd);
+    auto u1_dq = deq_q3(u1_pk, u1_sc, ffn, embd);
+    auto d1_dq = deq_q3(d1_pk, d1_sc, embd, ffn);
+    std::vector<float> acc(embd, 0.0f);
+    run_exp_ref(g0_dq, u0_dq, d0_dq, w0, acc);
+    run_exp_ref(g1_dq, u1_dq, d1_dq, w1, acc);
+    float max_err = 0.0f;
+    for (int s = 0; s < hc; ++s) {
+        for (std::size_t i = 0; i < embd; ++i) {
+            const float ref = res_init[s * embd + i] + acc[i] * inject[s];
+            max_err = std::max(max_err, std::fabs(res_got[s * embd + i] - ref));
+        }
+    }
+    std::cout << "  [mixed Q4+Q3 dyn_hc] max_abs_err=" << max_err << "\n";
+    BM_CHECK(max_err < 2e-3f);
+
+    // 2) Bit-exact GPU unpack parity: kernel_unpack_bmg_q3_slots_to_q4 -> dequant == Q3 dequant
+    std::uint64_t q3_off = q4_slot_sz;
+    Buffer offs_d(sizeof(std::uint64_t)), dst_q4_d(q4_slot_sz);
+    offs_d.host_to_device(&q3_off, sizeof(std::uint64_t));
+    get_sycl_queue().memset(dst_q4_d.data(), 0, q4_slot_sz).wait();
+    kernel_unpack_bmg_q3_slots_to_q4(
+        static_cast<const std::uint8_t*>(arena_d.data()),
+        static_cast<const std::uint64_t*>(offs_d.data()),
+        static_cast<std::uint8_t*>(dst_q4_d.data()),
+        1,
+        q3_g_off, q3_g_pb, q3_g_sb,
+        q3_u_off, q3_u_pb, q3_u_sb,
+        q3_d_off, q3_d_pb, q3_d_sb,
+        q4_slot_sz,
+        q4_g_off, q4_g_pb,
+        q4_u_off, q4_u_pb,
+        q4_d_off, q4_d_pb);
+    get_sycl_queue().wait();
+    std::vector<std::uint8_t> unpacked_h(q4_slot_sz);
+    dst_q4_d.device_to_host(unpacked_h.data(), q4_slot_sz);
+
+    auto check_unpack = [&](const char* name, std::size_t off, std::size_t pb,
+                            std::size_t rows, std::size_t cols, const std::vector<float>& q3_ref) {
+        QuantizedQ4 q4;
+        q4.rows = rows; q4.cols = cols;
+        const std::size_t ng = rows * (cols / 32);
+        q4.packed.resize(ng * 4);
+        q4.scales.resize(ng);
+        std::memcpy(q4.packed.data(), unpacked_h.data() + off, ng * 16);
+        std::memcpy(q4.scales.data(), unpacked_h.data() + off + pb, ng * 2);
+        std::vector<float> dq(rows * cols);
+        dequantize_matrix_bmg_q4(q4, dq.data());
+        float md = 0.0f;
+        for (std::size_t i = 0; i < dq.size(); ++i) md = std::max(md, std::fabs(dq[i] - q3_ref[i]));
+        std::cout << "  [unpack Q3->Q4 " << name << "] max_abs_diff=" << md << "\n";
+        BM_CHECK(md == 0.0f);
+    };
+    check_unpack("gate", q4_g_off, q4_g_pb, ffn, embd, g1_dq);
+    check_unpack("up",   q4_u_off, q4_u_pb, ffn, embd, u1_dq);
+    check_unpack("down", q4_d_off, q4_d_pb, embd, ffn, d1_dq);
+}
 #endif
 
 } // namespace
@@ -1664,6 +1892,7 @@ int main() {
         test_qwen4_graph_vs_eager_parity();
         test_qwen4_chunked_prefill_parity();
         test_qwen4_kv_q8_and_topk();
+        test_qwen4_bmg_q3_moe_and_unpack();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;

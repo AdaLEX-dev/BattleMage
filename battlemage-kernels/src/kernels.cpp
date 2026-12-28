@@ -1106,7 +1106,11 @@ void kernel_moe_router_topk_desc(const float* logits,
                                  std::uint64_t sh_dp, std::uint64_t sh_ds,
                                  float lam, int prot,
                                  std::uint32_t n_exp, std::uint32_t n_used, int embd,
-                                 std::uint32_t* miss_flag_host, std::uint32_t* meta_host_out) {
+                                 std::uint32_t* miss_flag_host, std::uint32_t* meta_host_out,
+                                 std::uint64_t q3_layer_base_off, std::uint64_t q3_slot_size,
+                                 std::uint64_t q3_g_off, std::uint64_t q3_g_pb,
+                                 std::uint64_t q3_u_off, std::uint64_t q3_u_pb,
+                                 std::uint64_t q3_d_off, std::uint64_t q3_d_pb) {
     (void)logits; (void)slot_table; (void)x_f32; (void)gate_inp; (void)desc_out;
     (void)out_meta; (void)out_sel_ids; (void)out_miss_ids; (void)out_miss_w;
     (void)vram_arena_base; (void)spill_base; (void)layer_base_off;
@@ -1115,6 +1119,27 @@ void kernel_moe_router_topk_desc(const float* logits,
     (void)sh_gp; (void)sh_gs; (void)sh_up; (void)sh_us; (void)sh_dp; (void)sh_ds;
     (void)lam; (void)prot; (void)n_exp; (void)n_used; (void)embd;
     (void)miss_flag_host; (void)meta_host_out;
+    (void)q3_layer_base_off; (void)q3_slot_size;
+    (void)q3_g_off; (void)q3_g_pb; (void)q3_u_off; (void)q3_u_pb; (void)q3_d_off; (void)q3_d_pb;
+}
+
+void kernel_unpack_bmg_q3_slots_to_q4(const std::uint8_t* arena_base,
+                                      const std::uint64_t* src_q3_offs_dev,
+                                      std::uint8_t* dst_q4_stage,
+                                      std::size_t n_slots,
+                                      std::size_t q3_g_off, std::size_t q3_g_pb, std::size_t q3_g_sb,
+                                      std::size_t q3_u_off, std::size_t q3_u_pb, std::size_t q3_u_sb,
+                                      std::size_t q3_d_off, std::size_t q3_d_pb, std::size_t q3_d_sb,
+                                      std::size_t q4_slot_size,
+                                      std::size_t q4_g_off, std::size_t q4_g_pb,
+                                      std::size_t q4_u_off, std::size_t q4_u_pb,
+                                      std::size_t q4_d_off, std::size_t q4_d_pb) {
+    (void)arena_base; (void)src_q3_offs_dev; (void)dst_q4_stage; (void)n_slots;
+    (void)q3_g_off; (void)q3_g_pb; (void)q3_g_sb;
+    (void)q3_u_off; (void)q3_u_pb; (void)q3_u_sb;
+    (void)q3_d_off; (void)q3_d_pb; (void)q3_d_sb;
+    (void)q4_slot_size; (void)q4_g_off; (void)q4_g_pb;
+    (void)q4_u_off; (void)q4_u_pb; (void)q4_d_off; (void)q4_d_pb;
 }
 
 void kernel_moe_bmg_q4_f16_dyn_hc(const std::uint16_t* x_f16,

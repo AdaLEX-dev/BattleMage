@@ -1,8 +1,11 @@
 #include "quant.h"
 #include "gguf_reader.h"
 #include <cassert>
+#include <cstring>
 #include <iostream>
 #include <cmath>
+#include <random>
+#include <vector>
 
 int main() {
     std::cout << "=== Test: Quantization / Dequantization ===\n";
@@ -56,6 +59,68 @@ int main() {
     assert(std::fabs(f - 0.0f) < 1e-5f);
 
     std::cout << "fp16 conversion test passed.\n";
+
+    // Test transcode_gguf_to_bmg_q3 MSE beats naive absmax quantize_matrix_bmg_q3
+    {
+        const std::size_t rows = 16, cols = 128;
+        const std::size_t ng = cols / 32;
+        std::mt19937 rng(12345);
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        std::vector<float> w(rows * cols);
+        for (auto& v : w) v = nd(rng);
+        // Add an occasional outlier per group so MSE clipping beats absmax.
+        for (std::size_t g = 0; g < rows * ng; ++g) w[g * 32] *= 4.0f;
+        // Zero group edge case
+        for (std::size_t i = 0; i < 32; ++i) w[i] = 0.0f;
+
+        auto q_abs = battlemage::quantize_matrix_bmg_q3(w.data(), rows, cols);
+        battlemage::QuantizedQ3 q_mse;
+        q_mse.rows = rows;
+        q_mse.cols = cols;
+        q_mse.packed.resize(rows * ng * 3);
+        q_mse.scales.resize(rows * ng);
+        battlemage::transcode_gguf_to_bmg_q3(
+            battlemage::GGMLType::F32, reinterpret_cast<const std::uint8_t*>(w.data()),
+            rows, cols, q_mse.packed.data(), q_mse.scales.data());
+
+        std::vector<float> d_abs(rows * cols), d_mse(rows * cols);
+        battlemage::dequantize_matrix_bmg_q3(q_abs, d_abs.data());
+        battlemage::dequantize_matrix_bmg_q3(q_mse, d_mse.data());
+        double mse_abs = 0.0, mse_mse = 0.0;
+        for (std::size_t i = 0; i < w.size(); ++i) {
+            const double ea = w[i] - d_abs[i];
+            const double em = w[i] - d_mse[i];
+            mse_abs += ea * ea;
+            mse_mse += em * em;
+        }
+        assert(mse_mse <= mse_abs);
+        for (std::size_t i = 0; i < 32; ++i) assert(std::fabs(d_mse[i]) < 1e-6f);
+
+        // Also test Q8_0 round-trip
+        std::vector<std::uint8_t> q8_raw(rows * ng * 34);
+        std::vector<float> w_q8_ref(rows * cols);
+        for (std::size_t g = 0; g < rows * ng; ++g) {
+            std::uint8_t* blk = q8_raw.data() + g * 34;
+            const std::uint16_t sf = battlemage::f32_to_fp16_bits(0.05f);
+            std::memcpy(blk, &sf, 2);
+            for (int i = 0; i < 32; ++i) {
+                const int qi = static_cast<int>((g * 7 + i * 13) % 255) - 127;
+                blk[2 + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(qi));
+            }
+            battlemage::dequantize_gguf_q8_0(blk, w_q8_ref.data() + g * 32);
+        }
+        battlemage::QuantizedQ3 q_q8;
+        q_q8.rows = rows; q_q8.cols = cols;
+        q_q8.packed.resize(rows * ng * 3);
+        q_q8.scales.resize(rows * ng);
+        battlemage::transcode_gguf_to_bmg_q3(
+            battlemage::GGMLType::Q8_0, q8_raw.data(), rows, cols, q_q8.packed.data(), q_q8.scales.data());
+        std::vector<float> d_q8(rows * cols);
+        battlemage::dequantize_matrix_bmg_q3(q_q8, d_q8.data());
+        for (float v : d_q8) assert(std::isfinite(v));
+        std::cout << "BMG-Q3 MSE transcode test passed (mse_abs=" << (mse_abs / w.size())
+                  << " vs mse_mse=" << (mse_mse / w.size()) << ").\n";
+    }
     std::cout << "Quantization test passed.\n";
     return 0;
 }

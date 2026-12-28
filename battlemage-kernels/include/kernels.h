@@ -462,7 +462,25 @@ void kernel_moe_router_topk_desc(const float* logits,
                                  float lam, int prot,
                                  std::uint32_t n_exp, std::uint32_t n_used, int embd,
                                  std::uint32_t* miss_flag_host = nullptr,
-                                 std::uint32_t* meta_host_out = nullptr);
+                                 std::uint32_t* meta_host_out = nullptr,
+                                 std::uint64_t q3_layer_base_off = 0,
+                                 std::uint64_t q3_slot_size = 0,
+                                 std::uint64_t q3_g_off = 0, std::uint64_t q3_g_pb = 0,
+                                 std::uint64_t q3_u_off = 0, std::uint64_t q3_u_pb = 0,
+                                 std::uint64_t q3_d_off = 0, std::uint64_t q3_d_pb = 0);
+
+// Bit-exact GPU unpack of N BMG-Q3 expert slots into BMG-Q4 staging slots (q4 = q3 + 4, scales copied).
+void kernel_unpack_bmg_q3_slots_to_q4(const std::uint8_t* arena_base,
+                                      const std::uint64_t* src_q3_offs_dev,
+                                      std::uint8_t* dst_q4_stage,
+                                      std::size_t n_slots,
+                                      std::size_t q3_g_off, std::size_t q3_g_pb, std::size_t q3_g_sb,
+                                      std::size_t q3_u_off, std::size_t q3_u_pb, std::size_t q3_u_sb,
+                                      std::size_t q3_d_off, std::size_t q3_d_pb, std::size_t q3_d_sb,
+                                      std::size_t q4_slot_size,
+                                      std::size_t q4_g_off, std::size_t q4_g_pb,
+                                      std::size_t q4_u_off, std::size_t q4_u_pb,
+                                      std::size_t q4_d_off, std::size_t q4_d_pb);
 
 // Dynamic-count fused BMG-Q4 MoE kernel (routed + shared expert) that writes directly into
 // res_hc[s*embd + r] += acc * inject[s], eliminating intermediate routed/out buffers and

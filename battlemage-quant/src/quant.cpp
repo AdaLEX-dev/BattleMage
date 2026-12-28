@@ -875,6 +875,173 @@ void transcode_gguf_to_bmg_q4(GGMLType type, const std::uint8_t* raw, std::size_
     }
 }
 
+namespace {
+
+inline void quantize_group32_to_bmg_q3_mse(const float* v, std::uint32_t* out3, std::uint16_t* scale_out) {
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        const float a = std::fabs(v[i]);
+        if (a > amax) amax = a;
+    }
+    if (amax <= 1e-12f) {
+        *scale_out = 0u;
+        std::uint32_t w0 = 0u, w1 = 0u, w2 = 0u;
+        for (int i = 0; i < 10; ++i) {
+            w0 |= (4u << (i * 3));
+            w1 |= (4u << (i * 3));
+            w2 |= (4u << (i * 3));
+        }
+        w0 |= (0u << 30);          // 4 & 3 == 0
+        w1 |= (1u << 30) | (0u << 31); // (4>>2)&1==1, 4&1==0
+        w2 |= (2u << 30);          // (4>>1)&3==2
+        out3[0] = w0;
+        out3[1] = w1;
+        out3[2] = w2;
+        return;
+    }
+    constexpr float kAlphas[4] = {1.0f, 0.90f, 0.82f, 0.74f};
+    std::uint16_t best_sf16 = 0u;
+    float best_mse = 1e30f;
+    std::uint32_t best_vals[32];
+    for (int ai = 0; ai < 4; ++ai) {
+        const std::uint16_t sf16 = f32_to_fp16_bits(std::max(amax * kAlphas[ai], 1e-8f) / 3.0f);
+        const float sc = fp16_bits_to_f32(sf16);
+        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        float mse = 0.0f;
+        std::uint32_t vals[32];
+        for (int i = 0; i < 32; ++i) {
+            const int qi = std::clamp(static_cast<int>(std::lround(v[i] * inv)) + 4, 1, 7);
+            vals[i] = static_cast<std::uint32_t>(qi);
+            const float diff = v[i] - static_cast<float>(qi - 4) * sc;
+            mse += diff * diff;
+        }
+        if (mse < best_mse) {
+            best_mse = mse;
+            best_sf16 = sf16;
+            for (int i = 0; i < 32; ++i) best_vals[i] = vals[i];
+        }
+    }
+    *scale_out = best_sf16;
+    std::uint32_t w0 = 0u, w1 = 0u, w2 = 0u;
+    for (int i = 0; i < 10; ++i) {
+        w0 |= (best_vals[i] << (i * 3));
+        w1 |= (best_vals[i + 10] << (i * 3));
+        w2 |= (best_vals[i + 20] << (i * 3));
+    }
+    w0 |= ((best_vals[30] & 0x3u) << 30);
+    w1 |= (((best_vals[30] >> 2) & 0x1u) << 30);
+    w1 |= ((best_vals[31] & 0x1u) << 31);
+    w2 |= (((best_vals[31] >> 1) & 0x3u) << 30);
+    out3[0] = w0;
+    out3[1] = w1;
+    out3[2] = w2;
+}
+
+} // namespace
+
+void transcode_gguf_to_bmg_q3(GGMLType type, const std::uint8_t* raw, std::size_t rows, std::size_t cols,
+                              std::uint32_t* packed_out, std::uint16_t* scales_out) {
+    const std::size_t groups_per_row = cols / BMG_QUANT_GROUP;
+    switch (type) {
+        case GGMLType::Q4_0: {
+            const std::size_t nb = cols / 32;
+            for (std::size_t r = 0; r < rows; ++r) {
+                const std::uint8_t* src = raw + r * nb * 18;
+                std::uint32_t* dst_p = packed_out + r * groups_per_row * 3;
+                std::uint16_t* dst_s = scales_out + r * groups_per_row;
+                for (std::size_t b = 0; b < nb; ++b) {
+                    float tmp[32];
+                    dequantize_gguf_q4_0(src + b * 18, tmp);
+                    quantize_group32_to_bmg_q3_mse(tmp, dst_p + b * 3, dst_s + b);
+                }
+            }
+            break;
+        }
+        case GGMLType::Q8_0: {
+            const std::size_t nb = cols / 32;
+            for (std::size_t r = 0; r < rows; ++r) {
+                const std::uint8_t* src = raw + r * nb * 34;
+                std::uint32_t* dst_p = packed_out + r * groups_per_row * 3;
+                std::uint16_t* dst_s = scales_out + r * groups_per_row;
+                for (std::size_t b = 0; b < nb; ++b) {
+                    float tmp[32];
+                    dequantize_gguf_q8_0(src + b * 34, tmp);
+                    quantize_group32_to_bmg_q3_mse(tmp, dst_p + b * 3, dst_s + b);
+                }
+            }
+            break;
+        }
+        case GGMLType::IQ4_NL: {
+            const std::size_t nb = cols / 32;
+            for (std::size_t r = 0; r < rows; ++r) {
+                const std::uint8_t* src = raw + r * nb * 18;
+                std::uint32_t* dst_p = packed_out + r * groups_per_row * 3;
+                std::uint16_t* dst_s = scales_out + r * groups_per_row;
+                for (std::size_t b = 0; b < nb; ++b) {
+                    float tmp[32];
+                    dequantize_gguf_iq4_nl(src + b * 18, tmp);
+                    quantize_group32_to_bmg_q3_mse(tmp, dst_p + b * 3, dst_s + b);
+                }
+            }
+            break;
+        }
+        case GGMLType::Q4_K:
+        case GGMLType::Q5_K:
+        case GGMLType::Q6_K:
+        case GGMLType::IQ4_XS: {
+            const std::size_t block_bytes =
+                (type == GGMLType::Q4_K) ? 144 :
+                (type == GGMLType::Q5_K) ? 176 :
+                (type == GGMLType::Q6_K) ? 210 : 136;
+            const std::size_t nb = cols / 256;
+            for (std::size_t r = 0; r < rows; ++r) {
+                const std::uint8_t* src = raw + r * nb * block_bytes;
+                std::uint32_t* dst_p = packed_out + r * groups_per_row * 3;
+                std::uint16_t* dst_s = scales_out + r * groups_per_row;
+                for (std::size_t b = 0; b < nb; ++b) {
+                    float tmp[256];
+                    dequant_superblock(type, src + b * block_bytes, tmp);
+                    for (int g = 0; g < 8; ++g) {
+                        quantize_group32_to_bmg_q3_mse(tmp + g * 32, dst_p + (b * 8 + static_cast<std::size_t>(g)) * 3,
+                                                       dst_s + (b * 8 + static_cast<std::size_t>(g)));
+                    }
+                }
+            }
+            break;
+        }
+        case GGMLType::F32: {
+            for (std::size_t r = 0; r < rows; ++r) {
+                const float* src = reinterpret_cast<const float*>(raw) + r * cols;
+                for (std::size_t g = 0; g < groups_per_row; ++g) {
+                    quantize_group32_to_bmg_q3_mse(src + g * 32,
+                                                   packed_out + (r * groups_per_row + g) * 3,
+                                                   scales_out + (r * groups_per_row + g));
+                }
+            }
+            break;
+        }
+        case GGMLType::F16:
+        case GGMLType::BF16: {
+            for (std::size_t r = 0; r < rows; ++r) {
+                const auto* src = reinterpret_cast<const std::uint16_t*>(raw) + r * cols;
+                for (std::size_t g = 0; g < groups_per_row; ++g) {
+                    float tmp[32];
+                    for (int i = 0; i < 32; ++i) {
+                        const std::uint16_t bits = src[g * 32 + static_cast<std::size_t>(i)];
+                        tmp[i] = (type == GGMLType::F16) ? fp16_bits_to_f32(bits) : bf16_bits_to_f32(bits);
+                    }
+                    quantize_group32_to_bmg_q3_mse(tmp,
+                                                   packed_out + (r * groups_per_row + g) * 3,
+                                                   scales_out + (r * groups_per_row + g));
+                }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
 // ----- Fused GEMV directly from GGUF-quantized weights (no F32 materialization) -----
 
 namespace {

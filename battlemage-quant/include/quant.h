@@ -119,6 +119,10 @@ struct QuantizedQ3 {
 };
 
 QuantizedQ3 quantize_matrix_bmg_q3(const float* w, std::size_t rows, std::size_t cols);
+// Fused single-pass GGUF -> BMG-Q3 transcoder with 4-point MSE scale grid search per group-32.
+// No intermediate F32 buffer, no internal threading (caller parallelizes over rows).
+void transcode_gguf_to_bmg_q3(GGMLType type, const std::uint8_t* raw, std::size_t rows, std::size_t cols,
+                              std::uint32_t* packed_out, std::uint16_t* scales_out);
 void dequantize_matrix_bmg_q3(const QuantizedQ3& q, float* out);
 
 } // namespace battlemage

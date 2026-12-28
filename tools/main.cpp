@@ -81,6 +81,14 @@ void write_env_flags_json(std::ostream& os) {
         "BATTLEMAGE_BMG_CACHE",
         "BATTLEMAGE_QWEN4_TIMING",
         "BATTLEMAGE_QWEN4_SUBPROFILE",
+        "BATTLEMAGE_DXGI_ARENA",
+        "BATTLEMAGE_VRAM_RESERVE_MB",
+        "BATTLEMAGE_WARMUP_KERNELS",
+        "BATTLEMAGE_EXPERT_Q3",
+        "BATTLEMAGE_EXPERT_Q4_HOT_FRAC",
+        "BATTLEMAGE_PREFILL_WAVE_ORDER",
+        "BATTLEMAGE_PREFILL_ASYNC_H2D",
+        "BATTLEMAGE_PREFILL_CPU_TAIL",
     };
     os << "{";
     bool first = true;

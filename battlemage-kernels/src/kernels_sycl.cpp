@@ -5439,6 +5439,45 @@ inline float bmgq4_row_dot_dev(const std::uint32_t* row_packed, const sycl::half
 
 } // namespace
 
+// BMG-Q3 (group-32 symmetric INT3, zero-point 4, 3 uint32_t + FP16 scale) row dot with fp16 x.
+inline float bmgq3_group32_dot_f16(const std::uint32_t* gp, float sc, const sycl::half* xh_g) {
+    const std::uint32_t a0 = gp[0], a1 = gp[1], a2 = gp[2];
+    const auto* xv = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(xh_g);
+    float d0 = 0.0f, xsum = 0.0f;
+    auto acc4 = [&](int i, std::uint32_t q0, std::uint32_t q1, std::uint32_t q2, std::uint32_t q3) {
+        const auto x4 = xv[i];
+        const float xf0 = static_cast<float>(x4[0]);
+        const float xf1 = static_cast<float>(x4[1]);
+        const float xf2 = static_cast<float>(x4[2]);
+        const float xf3 = static_cast<float>(x4[3]);
+        xsum += xf0 + xf1 + xf2 + xf3;
+        d0 += static_cast<float>(q0) * xf0 + static_cast<float>(q1) * xf1 +
+              static_cast<float>(q2) * xf2 + static_cast<float>(q3) * xf3;
+    };
+    acc4(0, (a0 >> 0) & 7u, (a0 >> 3) & 7u, (a0 >> 6) & 7u, (a0 >> 9) & 7u);
+    acc4(1, (a0 >> 12) & 7u, (a0 >> 15) & 7u, (a0 >> 18) & 7u, (a0 >> 21) & 7u);
+    acc4(2, (a0 >> 24) & 7u, (a0 >> 27) & 7u, (a1 >> 0) & 7u, (a1 >> 3) & 7u);
+    acc4(3, (a1 >> 6) & 7u, (a1 >> 9) & 7u, (a1 >> 12) & 7u, (a1 >> 15) & 7u);
+    acc4(4, (a1 >> 18) & 7u, (a1 >> 21) & 7u, (a1 >> 24) & 7u, (a1 >> 27) & 7u);
+    acc4(5, (a2 >> 0) & 7u, (a2 >> 3) & 7u, (a2 >> 6) & 7u, (a2 >> 9) & 7u);
+    acc4(6, (a2 >> 12) & 7u, (a2 >> 15) & 7u, (a2 >> 18) & 7u, (a2 >> 21) & 7u);
+    acc4(7, (a2 >> 24) & 7u, (a2 >> 27) & 7u,
+            ((a0 >> 30) & 3u) | (((a1 >> 30) & 1u) << 2),
+            ((a1 >> 31) & 1u) | (((a2 >> 30) & 3u) << 1));
+    return (d0 - 4.0f * xsum) * sc;
+}
+
+inline float bmgq3_row_dot_dev(const std::uint32_t* row_packed, const sycl::half* row_scales,
+                               const sycl::half* xh, std::size_t cols, std::size_t lane,
+                               std::size_t SG) {
+    const std::size_t ng = cols / 32;
+    float sum = 0.0f;
+    for (std::size_t g = lane; g < ng; g += SG) {
+        sum += bmgq3_group32_dot_f16(row_packed + g * 3, static_cast<float>(row_scales[g]), xh + g * 32);
+    }
+    return sum;
+}
+
 void kernel_moe_bmg_q4_f16(const std::uint16_t* x_f16,
                            const std::uint8_t* slot_base,
                            const std::uint32_t* desc,
@@ -5469,12 +5508,21 @@ void kernel_moe_bmg_q4_f16(const std::uint16_t* x_f16,
             const std::uint64_t psg = static_cast<std::uint64_t>(d[2]) | (static_cast<std::uint64_t>(d[3]) << 32);
             const std::uint64_t pu = static_cast<std::uint64_t>(d[4]) | (static_cast<std::uint64_t>(d[5]) << 32);
             const std::uint64_t psu = static_cast<std::uint64_t>(d[6]) | (static_cast<std::uint64_t>(d[7]) << 32);
-            const auto* gpack = reinterpret_cast<const std::uint32_t*>(slot_base + pg) + r * ng_e * 4;
+            const bool is_q3 = (d[14] & 1u) != 0;
             const auto* gsc = reinterpret_cast<const sycl::half*>(slot_base + psg) + r * ng_e;
-            const auto* upack = reinterpret_cast<const std::uint32_t*>(slot_base + pu) + r * ng_e * 4;
             const auto* usc = reinterpret_cast<const sycl::half*>(slot_base + psu) + r * ng_e;
-            float g = bmgq4_row_dot_dev(gpack, gsc, xh, embd, lane, SG);
-            float u = bmgq4_row_dot_dev(upack, usc, xh, embd, lane, SG);
+            float g = 0.0f, u = 0.0f;
+            if (is_q3) {
+                const auto* gpack = reinterpret_cast<const std::uint32_t*>(slot_base + pg) + r * ng_e * 3;
+                const auto* upack = reinterpret_cast<const std::uint32_t*>(slot_base + pu) + r * ng_e * 3;
+                g = bmgq3_row_dot_dev(gpack, gsc, xh, embd, lane, SG);
+                u = bmgq3_row_dot_dev(upack, usc, xh, embd, lane, SG);
+            } else {
+                const auto* gpack = reinterpret_cast<const std::uint32_t*>(slot_base + pg) + r * ng_e * 4;
+                const auto* upack = reinterpret_cast<const std::uint32_t*>(slot_base + pu) + r * ng_e * 4;
+                g = bmgq4_row_dot_dev(gpack, gsc, xh, embd, lane, SG);
+                u = bmgq4_row_dot_dev(upack, usc, xh, embd, lane, SG);
+            }
             g = sycl::reduce_over_group(sg, g, sycl::plus<float>());
             u = sycl::reduce_over_group(sg, u, sycl::plus<float>());
             if (lane == 0) {
@@ -5500,33 +5548,61 @@ void kernel_moe_bmg_q4_f16(const std::uint16_t* x_f16,
                 const std::uint64_t pd = static_cast<std::uint64_t>(d[8]) | (static_cast<std::uint64_t>(d[9]) << 32);
                 const std::uint64_t psd = static_cast<std::uint64_t>(d[10]) | (static_cast<std::uint64_t>(d[11]) << 32);
                 const float w = sycl::bit_cast<float>(d[13]);
-                const auto* dpack = reinterpret_cast<const std::uint32_t*>(slot_base + pd) + r * ng_f * 4;
+                const bool is_q3 = (d[14] & 1u) != 0;
                 const auto* dsc = reinterpret_cast<const sycl::half*>(slot_base + psd) + r * ng_f;
                 const float* act_e = act + ei * ffn;
                 float part = 0.0f;
-                for (std::size_t g = lane; g < ng_f; g += SG) {
-                    const float sc = static_cast<float>(dsc[g]);
-                    const auto pw = *reinterpret_cast<const sycl::uint4*>(dpack + g * 4);
-                    const std::uint32_t words[4] = {pw.x(), pw.y(), pw.z(), pw.w()};
-                    float gdot = 0.0f;
-                    float xsum = 0.0f;
-                    #pragma unroll
-                    for (int w = 0; w < 4; ++w) {
-                        const std::uint32_t p = words[w];
-                        const float* ab = act_e + g * 32 + w * 8;
-                        const float a0 = ab[0], a1 = ab[1], a2 = ab[2], a3 = ab[3];
-                        const float a4 = ab[4], a5 = ab[5], a6 = ab[6], a7 = ab[7];
-                        xsum += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
-                        gdot += static_cast<float>((p >> 0) & 0xFu) * a0 +
-                                static_cast<float>((p >> 4) & 0xFu) * a1 +
-                                static_cast<float>((p >> 8) & 0xFu) * a2 +
-                                static_cast<float>((p >> 12) & 0xFu) * a3 +
-                                static_cast<float>((p >> 16) & 0xFu) * a4 +
-                                static_cast<float>((p >> 20) & 0xFu) * a5 +
-                                static_cast<float>((p >> 24) & 0xFu) * a6 +
-                                static_cast<float>((p >> 28) & 0xFu) * a7;
+                if (is_q3) {
+                    const auto* dpack = reinterpret_cast<const std::uint32_t*>(slot_base + pd) + r * ng_f * 3;
+                    for (std::size_t g = lane; g < ng_f; g += SG) {
+                        const float sc = static_cast<float>(dsc[g]);
+                        const std::uint32_t a0 = dpack[g * 3 + 0], a1 = dpack[g * 3 + 1], a2 = dpack[g * 3 + 2];
+                        const float* ab = act_e + g * 32;
+                        float gdot = 0.0f, xsum = 0.0f;
+                        auto acc4 = [&](int i, std::uint32_t q0, std::uint32_t q1, std::uint32_t q2, std::uint32_t q3) {
+                            const float f0 = ab[i * 4 + 0], f1 = ab[i * 4 + 1], f2 = ab[i * 4 + 2], f3 = ab[i * 4 + 3];
+                            xsum += f0 + f1 + f2 + f3;
+                            gdot += static_cast<float>(q0) * f0 + static_cast<float>(q1) * f1 +
+                                    static_cast<float>(q2) * f2 + static_cast<float>(q3) * f3;
+                        };
+                        acc4(0, (a0 >> 0) & 7u, (a0 >> 3) & 7u, (a0 >> 6) & 7u, (a0 >> 9) & 7u);
+                        acc4(1, (a0 >> 12) & 7u, (a0 >> 15) & 7u, (a0 >> 18) & 7u, (a0 >> 21) & 7u);
+                        acc4(2, (a0 >> 24) & 7u, (a0 >> 27) & 7u, (a1 >> 0) & 7u, (a1 >> 3) & 7u);
+                        acc4(3, (a1 >> 6) & 7u, (a1 >> 9) & 7u, (a1 >> 12) & 7u, (a1 >> 15) & 7u);
+                        acc4(4, (a1 >> 18) & 7u, (a1 >> 21) & 7u, (a1 >> 24) & 7u, (a1 >> 27) & 7u);
+                        acc4(5, (a2 >> 0) & 7u, (a2 >> 3) & 7u, (a2 >> 6) & 7u, (a2 >> 9) & 7u);
+                        acc4(6, (a2 >> 12) & 7u, (a2 >> 15) & 7u, (a2 >> 18) & 7u, (a2 >> 21) & 7u);
+                        acc4(7, (a2 >> 24) & 7u, (a2 >> 27) & 7u,
+                                ((a0 >> 30) & 3u) | (((a1 >> 30) & 1u) << 2),
+                                ((a1 >> 31) & 1u) | (((a2 >> 30) & 3u) << 1));
+                        part += (gdot - 4.0f * xsum) * sc;
                     }
-                    part += (gdot - 8.0f * xsum) * sc;
+                } else {
+                    const auto* dpack = reinterpret_cast<const std::uint32_t*>(slot_base + pd) + r * ng_f * 4;
+                    for (std::size_t g = lane; g < ng_f; g += SG) {
+                        const float sc = static_cast<float>(dsc[g]);
+                        const auto pw = *reinterpret_cast<const sycl::uint4*>(dpack + g * 4);
+                        const std::uint32_t words[4] = {pw.x(), pw.y(), pw.z(), pw.w()};
+                        float gdot = 0.0f;
+                        float xsum = 0.0f;
+                        #pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            const std::uint32_t p = words[w];
+                            const float* ab = act_e + g * 32 + w * 8;
+                            const float a0 = ab[0], a1 = ab[1], a2 = ab[2], a3 = ab[3];
+                            const float a4 = ab[4], a5 = ab[5], a6 = ab[6], a7 = ab[7];
+                            xsum += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+                            gdot += static_cast<float>((p >> 0) & 0xFu) * a0 +
+                                    static_cast<float>((p >> 4) & 0xFu) * a1 +
+                                    static_cast<float>((p >> 8) & 0xFu) * a2 +
+                                    static_cast<float>((p >> 12) & 0xFu) * a3 +
+                                    static_cast<float>((p >> 16) & 0xFu) * a4 +
+                                    static_cast<float>((p >> 20) & 0xFu) * a5 +
+                                    static_cast<float>((p >> 24) & 0xFu) * a6 +
+                                    static_cast<float>((p >> 28) & 0xFu) * a7;
+                        }
+                        part += (gdot - 8.0f * xsum) * sc;
+                    }
                 }
                 part = sycl::reduce_over_group(sg, part, sycl::plus<float>());
                 if (lane == 0) acc += w * part;
@@ -6233,7 +6309,11 @@ void kernel_moe_router_topk_desc(const float* logits,
                                  std::uint64_t sh_dp, std::uint64_t sh_ds,
                                  float lam, int prot,
                                  std::uint32_t n_exp, std::uint32_t n_used, int embd,
-                                 std::uint32_t* miss_flag_host, std::uint32_t* meta_host_out) {
+                                 std::uint32_t* miss_flag_host, std::uint32_t* meta_host_out,
+                                 std::uint64_t q3_layer_base_off, std::uint64_t q3_slot_size,
+                                 std::uint64_t q3_g_off, std::uint64_t q3_g_pb,
+                                 std::uint64_t q3_u_off, std::uint64_t q3_u_pb,
+                                 std::uint64_t q3_d_off, std::uint64_t q3_d_pb) {
     if (n_exp == 0 || n_used == 0) return;
     auto& q = get_sycl_queue();
     constexpr std::size_t WG = 256;
@@ -6305,13 +6385,23 @@ void kernel_moe_router_topk_desc(const float* logits,
                 if (sl != 0xFFFFFFFFu) {
                     std::uint32_t* d = desc_out + n_gpu * 16;
                     const bool is_spill = (sl & 0x80000000u) != 0;
-                    const std::uint64_t sbase = is_spill
-                        ? (spill_base + static_cast<std::uint64_t>(sl & 0x7FFFFFFFu) * spill_slot_size)
-                        : (vram_arena_base + layer_base_off + static_cast<std::uint64_t>(sl) * slot_size);
-                    put64(d, 0, sbase + g_off); put64(d, 2, sbase + g_off + g_pb);
-                    put64(d, 4, sbase + u_off); put64(d, 6, sbase + u_off + u_pb);
-                    put64(d, 8, sbase + d_off); put64(d, 10, sbase + d_off + d_pb);
-                    d[12] = e; d[13] = sycl::bit_cast<std::uint32_t>(w); d[14] = 0; d[15] = 0;
+                    const bool is_q3 = !is_spill && ((sl & 0x40000000u) != 0);
+                    if (is_q3) {
+                        const std::uint64_t sbase = vram_arena_base + q3_layer_base_off +
+                            static_cast<std::uint64_t>(sl & 0x3FFFFFFFu) * q3_slot_size;
+                        put64(d, 0, sbase + q3_g_off); put64(d, 2, sbase + q3_g_off + q3_g_pb);
+                        put64(d, 4, sbase + q3_u_off); put64(d, 6, sbase + q3_u_off + q3_u_pb);
+                        put64(d, 8, sbase + q3_d_off); put64(d, 10, sbase + q3_d_off + q3_d_pb);
+                        d[12] = e; d[13] = sycl::bit_cast<std::uint32_t>(w); d[14] = 1u; d[15] = 0;
+                    } else {
+                        const std::uint64_t sbase = is_spill
+                            ? (spill_base + static_cast<std::uint64_t>(sl & 0x7FFFFFFFu) * spill_slot_size)
+                            : (vram_arena_base + layer_base_off + static_cast<std::uint64_t>(sl) * slot_size);
+                        put64(d, 0, sbase + g_off); put64(d, 2, sbase + g_off + g_pb);
+                        put64(d, 4, sbase + u_off); put64(d, 6, sbase + u_off + u_pb);
+                        put64(d, 8, sbase + d_off); put64(d, 10, sbase + d_off + d_pb);
+                        d[12] = e; d[13] = sycl::bit_cast<std::uint32_t>(w); d[14] = 0; d[15] = 0;
+                    }
                     ++n_gpu;
                 } else {
                     out_miss_ids[n_miss] = e;
@@ -6413,15 +6503,27 @@ void kernel_moe_router_topk_desc(const float* logits,
                     if (sl != 0xFFFFFFFFu) {
                         std::uint32_t* d = desc_out + n_gpu * 16;
                         const bool is_spill = (sl & 0x80000000u) != 0;
-                        const std::uint64_t sbase = is_spill
-                            ? (spill_base + static_cast<std::uint64_t>(sl & 0x7FFFFFFFu) * spill_slot_size)
-                            : (vram_arena_base + layer_base_off + static_cast<std::uint64_t>(sl) * slot_size);
-                        put64(d, 0, sbase + g_off); put64(d, 2, sbase + g_off + g_pb);
-                        put64(d, 4, sbase + u_off); put64(d, 6, sbase + u_off + u_pb);
-                        put64(d, 8, sbase + d_off); put64(d, 10, sbase + d_off + d_pb);
-                        d[12] = e;
-                        d[13] = sycl::bit_cast<std::uint32_t>(w);
-                        d[14] = 0; d[15] = 0;
+                        const bool is_q3 = !is_spill && ((sl & 0x40000000u) != 0);
+                        if (is_q3) {
+                            const std::uint64_t sbase = vram_arena_base + q3_layer_base_off +
+                                static_cast<std::uint64_t>(sl & 0x3FFFFFFFu) * q3_slot_size;
+                            put64(d, 0, sbase + q3_g_off); put64(d, 2, sbase + q3_g_off + q3_g_pb);
+                            put64(d, 4, sbase + q3_u_off); put64(d, 6, sbase + q3_u_off + q3_u_pb);
+                            put64(d, 8, sbase + q3_d_off); put64(d, 10, sbase + q3_d_off + q3_d_pb);
+                            d[12] = e;
+                            d[13] = sycl::bit_cast<std::uint32_t>(w);
+                            d[14] = 1u; d[15] = 0;
+                        } else {
+                            const std::uint64_t sbase = is_spill
+                                ? (spill_base + static_cast<std::uint64_t>(sl & 0x7FFFFFFFu) * spill_slot_size)
+                                : (vram_arena_base + layer_base_off + static_cast<std::uint64_t>(sl) * slot_size);
+                            put64(d, 0, sbase + g_off); put64(d, 2, sbase + g_off + g_pb);
+                            put64(d, 4, sbase + u_off); put64(d, 6, sbase + u_off + u_pb);
+                            put64(d, 8, sbase + d_off); put64(d, 10, sbase + d_off + d_pb);
+                            d[12] = e;
+                            d[13] = sycl::bit_cast<std::uint32_t>(w);
+                            d[14] = 0; d[15] = 0;
+                        }
                         ++n_gpu;
                     } else {
                         out_miss_ids[n_miss] = e;
@@ -6515,79 +6617,94 @@ void kernel_moe_bmg_q4_f16_dyn_hc(const std::uint16_t* x_f16,
             const std::uint64_t psg = static_cast<std::uint64_t>(d[2]) | (static_cast<std::uint64_t>(d[3]) << 32);
             const std::uint64_t pu = static_cast<std::uint64_t>(d[4]) | (static_cast<std::uint64_t>(d[5]) << 32);
             const std::uint64_t psu = static_cast<std::uint64_t>(d[6]) | (static_cast<std::uint64_t>(d[7]) << 32);
-            const auto* gpack0 = reinterpret_cast<const std::uint32_t*>(slot_base + pg) + r0 * ng_e * 4;
-            const auto* gpack1 = gpack0 + ng_e * 4;
+            const bool is_q3 = (d[14] & 1u) != 0;
             const auto* gsc0 = reinterpret_cast<const sycl::half*>(slot_base + psg) + r0 * ng_e;
             const auto* gsc1 = gsc0 + ng_e;
-            const auto* upack0 = reinterpret_cast<const std::uint32_t*>(slot_base + pu) + r0 * ng_e * 4;
-            const auto* upack1 = upack0 + ng_e * 4;
             const auto* usc0 = reinterpret_cast<const sycl::half*>(slot_base + psu) + r0 * ng_e;
             const auto* usc1 = usc0 + ng_e;
             float sg0 = 0.0f, sg1 = 0.0f, su0 = 0.0f, su1 = 0.0f;
-            #pragma unroll 2
-            for (std::size_t g = lane; g < ng_e; g += SG) {
-                const float sc_g0 = static_cast<float>(gsc0[g]);
-                const float sc_g1 = static_cast<float>(gsc1[g]);
-                const float sc_u0 = static_cast<float>(usc0[g]);
-                const float sc_u1 = static_cast<float>(usc1[g]);
-                const auto pwg0 = *reinterpret_cast<const sycl::uint4*>(gpack0 + g * 4);
-                const auto pwg1 = *reinterpret_cast<const sycl::uint4*>(gpack1 + g * 4);
-                const auto pwu0 = *reinterpret_cast<const sycl::uint4*>(upack0 + g * 4);
-                const auto pwu1 = *reinterpret_cast<const sycl::uint4*>(upack1 + g * 4);
-                const auto* xv = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(xh + g * 32);
-                const std::uint32_t wg0[4] = {pwg0.x(), pwg0.y(), pwg0.z(), pwg0.w()};
-                const std::uint32_t wg1[4] = {pwg1.x(), pwg1.y(), pwg1.z(), pwg1.w()};
-                const std::uint32_t wu0[4] = {pwu0.x(), pwu0.y(), pwu0.z(), pwu0.w()};
-                const std::uint32_t wu1[4] = {pwu1.x(), pwu1.y(), pwu1.z(), pwu1.w()};
-                float dg0 = 0.0f, dg1 = 0.0f, du0 = 0.0f, du1 = 0.0f, xsum = 0.0f;
-                #pragma unroll
-                for (int ww = 0; ww < 4; ++ww) {
-                    const auto x0 = xv[ww * 2];
-                    const auto x1 = xv[ww * 2 + 1];
-                    const float xf0 = static_cast<float>(x0[0]), xf1 = static_cast<float>(x0[1]);
-                    const float xf2 = static_cast<float>(x0[2]), xf3 = static_cast<float>(x0[3]);
-                    const float xf4 = static_cast<float>(x1[0]), xf5 = static_cast<float>(x1[1]);
-                    const float xf6 = static_cast<float>(x1[2]), xf7 = static_cast<float>(x1[3]);
-                    xsum += xf0 + xf1 + xf2 + xf3 + xf4 + xf5 + xf6 + xf7;
-                    const std::uint32_t a0 = wg0[ww], a1 = wg1[ww], b0 = wu0[ww], b1 = wu1[ww];
-                    dg0 += static_cast<float>((a0 >> 0) & 0xFu) * xf0 +
-                           static_cast<float>((a0 >> 4) & 0xFu) * xf1 +
-                           static_cast<float>((a0 >> 8) & 0xFu) * xf2 +
-                           static_cast<float>((a0 >> 12) & 0xFu) * xf3 +
-                           static_cast<float>((a0 >> 16) & 0xFu) * xf4 +
-                           static_cast<float>((a0 >> 20) & 0xFu) * xf5 +
-                           static_cast<float>((a0 >> 24) & 0xFu) * xf6 +
-                           static_cast<float>((a0 >> 28) & 0xFu) * xf7;
-                    dg1 += static_cast<float>((a1 >> 0) & 0xFu) * xf0 +
-                           static_cast<float>((a1 >> 4) & 0xFu) * xf1 +
-                           static_cast<float>((a1 >> 8) & 0xFu) * xf2 +
-                           static_cast<float>((a1 >> 12) & 0xFu) * xf3 +
-                           static_cast<float>((a1 >> 16) & 0xFu) * xf4 +
-                           static_cast<float>((a1 >> 20) & 0xFu) * xf5 +
-                           static_cast<float>((a1 >> 24) & 0xFu) * xf6 +
-                           static_cast<float>((a1 >> 28) & 0xFu) * xf7;
-                    du0 += static_cast<float>((b0 >> 0) & 0xFu) * xf0 +
-                           static_cast<float>((b0 >> 4) & 0xFu) * xf1 +
-                           static_cast<float>((b0 >> 8) & 0xFu) * xf2 +
-                           static_cast<float>((b0 >> 12) & 0xFu) * xf3 +
-                           static_cast<float>((b0 >> 16) & 0xFu) * xf4 +
-                           static_cast<float>((b0 >> 20) & 0xFu) * xf5 +
-                           static_cast<float>((b0 >> 24) & 0xFu) * xf6 +
-                           static_cast<float>((b0 >> 28) & 0xFu) * xf7;
-                    du1 += static_cast<float>((b1 >> 0) & 0xFu) * xf0 +
-                           static_cast<float>((b1 >> 4) & 0xFu) * xf1 +
-                           static_cast<float>((b1 >> 8) & 0xFu) * xf2 +
-                           static_cast<float>((b1 >> 12) & 0xFu) * xf3 +
-                           static_cast<float>((b1 >> 16) & 0xFu) * xf4 +
-                           static_cast<float>((b1 >> 20) & 0xFu) * xf5 +
-                           static_cast<float>((b1 >> 24) & 0xFu) * xf6 +
-                           static_cast<float>((b1 >> 28) & 0xFu) * xf7;
+            if (is_q3) {
+                const auto* gpack0 = reinterpret_cast<const std::uint32_t*>(slot_base + pg) + r0 * ng_e * 3;
+                const auto* gpack1 = gpack0 + ng_e * 3;
+                const auto* upack0 = reinterpret_cast<const std::uint32_t*>(slot_base + pu) + r0 * ng_e * 3;
+                const auto* upack1 = upack0 + ng_e * 3;
+                for (std::size_t g = lane; g < ng_e; g += SG) {
+                    const sycl::half* xg = xh + g * 32;
+                    sg0 += bmgq3_group32_dot_f16(gpack0 + g * 3, static_cast<float>(gsc0[g]), xg);
+                    sg1 += bmgq3_group32_dot_f16(gpack1 + g * 3, static_cast<float>(gsc1[g]), xg);
+                    su0 += bmgq3_group32_dot_f16(upack0 + g * 3, static_cast<float>(usc0[g]), xg);
+                    su1 += bmgq3_group32_dot_f16(upack1 + g * 3, static_cast<float>(usc1[g]), xg);
                 }
-                const float z = 8.0f * xsum;
-                sg0 += (dg0 - z) * sc_g0;
-                sg1 += (dg1 - z) * sc_g1;
-                su0 += (du0 - z) * sc_u0;
-                su1 += (du1 - z) * sc_u1;
+            } else {
+                const auto* gpack0 = reinterpret_cast<const std::uint32_t*>(slot_base + pg) + r0 * ng_e * 4;
+                const auto* gpack1 = gpack0 + ng_e * 4;
+                const auto* upack0 = reinterpret_cast<const std::uint32_t*>(slot_base + pu) + r0 * ng_e * 4;
+                const auto* upack1 = upack0 + ng_e * 4;
+                #pragma unroll 2
+                for (std::size_t g = lane; g < ng_e; g += SG) {
+                    const float sc_g0 = static_cast<float>(gsc0[g]);
+                    const float sc_g1 = static_cast<float>(gsc1[g]);
+                    const float sc_u0 = static_cast<float>(usc0[g]);
+                    const float sc_u1 = static_cast<float>(usc1[g]);
+                    const auto pwg0 = *reinterpret_cast<const sycl::uint4*>(gpack0 + g * 4);
+                    const auto pwg1 = *reinterpret_cast<const sycl::uint4*>(gpack1 + g * 4);
+                    const auto pwu0 = *reinterpret_cast<const sycl::uint4*>(upack0 + g * 4);
+                    const auto pwu1 = *reinterpret_cast<const sycl::uint4*>(upack1 + g * 4);
+                    const auto* xv = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(xh + g * 32);
+                    const std::uint32_t wg0[4] = {pwg0.x(), pwg0.y(), pwg0.z(), pwg0.w()};
+                    const std::uint32_t wg1[4] = {pwg1.x(), pwg1.y(), pwg1.z(), pwg1.w()};
+                    const std::uint32_t wu0[4] = {pwu0.x(), pwu0.y(), pwu0.z(), pwu0.w()};
+                    const std::uint32_t wu1[4] = {pwu1.x(), pwu1.y(), pwu1.z(), pwu1.w()};
+                    float dg0 = 0.0f, dg1 = 0.0f, du0 = 0.0f, du1 = 0.0f, xsum = 0.0f;
+                    #pragma unroll
+                    for (int ww = 0; ww < 4; ++ww) {
+                        const auto x0 = xv[ww * 2];
+                        const auto x1 = xv[ww * 2 + 1];
+                        const float xf0 = static_cast<float>(x0[0]), xf1 = static_cast<float>(x0[1]);
+                        const float xf2 = static_cast<float>(x0[2]), xf3 = static_cast<float>(x0[3]);
+                        const float xf4 = static_cast<float>(x1[0]), xf5 = static_cast<float>(x1[1]);
+                        const float xf6 = static_cast<float>(x1[2]), xf7 = static_cast<float>(x1[3]);
+                        xsum += xf0 + xf1 + xf2 + xf3 + xf4 + xf5 + xf6 + xf7;
+                        const std::uint32_t a0 = wg0[ww], a1 = wg1[ww], b0 = wu0[ww], b1 = wu1[ww];
+                        dg0 += static_cast<float>((a0 >> 0) & 0xFu) * xf0 +
+                               static_cast<float>((a0 >> 4) & 0xFu) * xf1 +
+                               static_cast<float>((a0 >> 8) & 0xFu) * xf2 +
+                               static_cast<float>((a0 >> 12) & 0xFu) * xf3 +
+                               static_cast<float>((a0 >> 16) & 0xFu) * xf4 +
+                               static_cast<float>((a0 >> 20) & 0xFu) * xf5 +
+                               static_cast<float>((a0 >> 24) & 0xFu) * xf6 +
+                               static_cast<float>((a0 >> 28) & 0xFu) * xf7;
+                        dg1 += static_cast<float>((a1 >> 0) & 0xFu) * xf0 +
+                               static_cast<float>((a1 >> 4) & 0xFu) * xf1 +
+                               static_cast<float>((a1 >> 8) & 0xFu) * xf2 +
+                               static_cast<float>((a1 >> 12) & 0xFu) * xf3 +
+                               static_cast<float>((a1 >> 16) & 0xFu) * xf4 +
+                               static_cast<float>((a1 >> 20) & 0xFu) * xf5 +
+                               static_cast<float>((a1 >> 24) & 0xFu) * xf6 +
+                               static_cast<float>((a1 >> 28) & 0xFu) * xf7;
+                        du0 += static_cast<float>((b0 >> 0) & 0xFu) * xf0 +
+                               static_cast<float>((b0 >> 4) & 0xFu) * xf1 +
+                               static_cast<float>((b0 >> 8) & 0xFu) * xf2 +
+                               static_cast<float>((b0 >> 12) & 0xFu) * xf3 +
+                               static_cast<float>((b0 >> 16) & 0xFu) * xf4 +
+                               static_cast<float>((b0 >> 20) & 0xFu) * xf5 +
+                               static_cast<float>((b0 >> 24) & 0xFu) * xf6 +
+                               static_cast<float>((b0 >> 28) & 0xFu) * xf7;
+                        du1 += static_cast<float>((b1 >> 0) & 0xFu) * xf0 +
+                               static_cast<float>((b1 >> 4) & 0xFu) * xf1 +
+                               static_cast<float>((b1 >> 8) & 0xFu) * xf2 +
+                               static_cast<float>((b1 >> 12) & 0xFu) * xf3 +
+                               static_cast<float>((b1 >> 16) & 0xFu) * xf4 +
+                               static_cast<float>((b1 >> 20) & 0xFu) * xf5 +
+                               static_cast<float>((b1 >> 24) & 0xFu) * xf6 +
+                               static_cast<float>((b1 >> 28) & 0xFu) * xf7;
+                    }
+                    const float z = 8.0f * xsum;
+                    sg0 += (dg0 - z) * sc_g0;
+                    sg1 += (dg1 - z) * sc_g1;
+                    su0 += (du0 - z) * sc_u0;
+                    su1 += (du1 - z) * sc_u1;
+                }
             }
             sg0 = sycl::reduce_over_group(sg, sg0, sycl::plus<float>());
             sg1 = sycl::reduce_over_group(sg, sg1, sycl::plus<float>());
@@ -6618,51 +6735,59 @@ void kernel_moe_bmg_q4_f16_dyn_hc(const std::uint16_t* x_f16,
             const std::uint64_t psg = static_cast<std::uint64_t>(d[2]) | (static_cast<std::uint64_t>(d[3]) << 32);
             const std::uint64_t pu = static_cast<std::uint64_t>(d[4]) | (static_cast<std::uint64_t>(d[5]) << 32);
             const std::uint64_t psu = static_cast<std::uint64_t>(d[6]) | (static_cast<std::uint64_t>(d[7]) << 32);
-            const auto* gpack = reinterpret_cast<const std::uint32_t*>(slot_base + pg) + r * ng_e * 4;
+            const bool is_q3 = (d[14] & 1u) != 0;
             const auto* gsc = reinterpret_cast<const sycl::half*>(slot_base + psg) + r * ng_e;
-            const auto* upack = reinterpret_cast<const std::uint32_t*>(slot_base + pu) + r * ng_e * 4;
             const auto* usc = reinterpret_cast<const sycl::half*>(slot_base + psu) + r * ng_e;
             float sg_sum = 0.0f, su_sum = 0.0f;
-            #pragma unroll 2
-            for (std::size_t g = lane; g < ng_e; g += SG) {
-                const float sc_g = static_cast<float>(gsc[g]);
-                const float sc_u = static_cast<float>(usc[g]);
-                const auto pwg = *reinterpret_cast<const sycl::uint4*>(gpack + g * 4);
-                const auto pwu = *reinterpret_cast<const sycl::uint4*>(upack + g * 4);
-                const auto* xv = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(xh + g * 32);
-                const std::uint32_t wg[4] = {pwg.x(), pwg.y(), pwg.z(), pwg.w()};
-                const std::uint32_t wu[4] = {pwu.x(), pwu.y(), pwu.z(), pwu.w()};
-                float dg = 0.0f, du = 0.0f, xsum = 0.0f;
-                #pragma unroll
-                for (int ww = 0; ww < 4; ++ww) {
-                    const auto x0 = xv[ww * 2];
-                    const auto x1 = xv[ww * 2 + 1];
-                    const float xf0 = static_cast<float>(x0[0]), xf1 = static_cast<float>(x0[1]);
-                    const float xf2 = static_cast<float>(x0[2]), xf3 = static_cast<float>(x0[3]);
-                    const float xf4 = static_cast<float>(x1[0]), xf5 = static_cast<float>(x1[1]);
-                    const float xf6 = static_cast<float>(x1[2]), xf7 = static_cast<float>(x1[3]);
-                    xsum += xf0 + xf1 + xf2 + xf3 + xf4 + xf5 + xf6 + xf7;
-                    const std::uint32_t a = wg[ww], b = wu[ww];
-                    dg += static_cast<float>((a >> 0) & 0xFu) * xf0 +
-                          static_cast<float>((a >> 4) & 0xFu) * xf1 +
-                          static_cast<float>((a >> 8) & 0xFu) * xf2 +
-                          static_cast<float>((a >> 12) & 0xFu) * xf3 +
-                          static_cast<float>((a >> 16) & 0xFu) * xf4 +
-                          static_cast<float>((a >> 20) & 0xFu) * xf5 +
-                          static_cast<float>((a >> 24) & 0xFu) * xf6 +
-                          static_cast<float>((a >> 28) & 0xFu) * xf7;
-                    du += static_cast<float>((b >> 0) & 0xFu) * xf0 +
-                          static_cast<float>((b >> 4) & 0xFu) * xf1 +
-                          static_cast<float>((b >> 8) & 0xFu) * xf2 +
-                          static_cast<float>((b >> 12) & 0xFu) * xf3 +
-                          static_cast<float>((b >> 16) & 0xFu) * xf4 +
-                          static_cast<float>((b >> 20) & 0xFu) * xf5 +
-                          static_cast<float>((b >> 24) & 0xFu) * xf6 +
-                          static_cast<float>((b >> 28) & 0xFu) * xf7;
+            if (is_q3) {
+                const auto* gpack = reinterpret_cast<const std::uint32_t*>(slot_base + pg) + r * ng_e * 3;
+                const auto* upack = reinterpret_cast<const std::uint32_t*>(slot_base + pu) + r * ng_e * 3;
+                sg_sum = bmgq3_row_dot_dev(gpack, gsc, xh, embd, lane, SG);
+                su_sum = bmgq3_row_dot_dev(upack, usc, xh, embd, lane, SG);
+            } else {
+                const auto* gpack = reinterpret_cast<const std::uint32_t*>(slot_base + pg) + r * ng_e * 4;
+                const auto* upack = reinterpret_cast<const std::uint32_t*>(slot_base + pu) + r * ng_e * 4;
+                #pragma unroll 2
+                for (std::size_t g = lane; g < ng_e; g += SG) {
+                    const float sc_g = static_cast<float>(gsc[g]);
+                    const float sc_u = static_cast<float>(usc[g]);
+                    const auto pwg = *reinterpret_cast<const sycl::uint4*>(gpack + g * 4);
+                    const auto pwu = *reinterpret_cast<const sycl::uint4*>(upack + g * 4);
+                    const auto* xv = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(xh + g * 32);
+                    const std::uint32_t wg[4] = {pwg.x(), pwg.y(), pwg.z(), pwg.w()};
+                    const std::uint32_t wu[4] = {pwu.x(), pwu.y(), pwu.z(), pwu.w()};
+                    float dg = 0.0f, du = 0.0f, xsum = 0.0f;
+                    #pragma unroll
+                    for (int ww = 0; ww < 4; ++ww) {
+                        const auto x0 = xv[ww * 2];
+                        const auto x1 = xv[ww * 2 + 1];
+                        const float xf0 = static_cast<float>(x0[0]), xf1 = static_cast<float>(x0[1]);
+                        const float xf2 = static_cast<float>(x0[2]), xf3 = static_cast<float>(x0[3]);
+                        const float xf4 = static_cast<float>(x1[0]), xf5 = static_cast<float>(x1[1]);
+                        const float xf6 = static_cast<float>(x1[2]), xf7 = static_cast<float>(x1[3]);
+                        xsum += xf0 + xf1 + xf2 + xf3 + xf4 + xf5 + xf6 + xf7;
+                        const std::uint32_t a = wg[ww], b = wu[ww];
+                        dg += static_cast<float>((a >> 0) & 0xFu) * xf0 +
+                              static_cast<float>((a >> 4) & 0xFu) * xf1 +
+                              static_cast<float>((a >> 8) & 0xFu) * xf2 +
+                              static_cast<float>((a >> 12) & 0xFu) * xf3 +
+                              static_cast<float>((a >> 16) & 0xFu) * xf4 +
+                              static_cast<float>((a >> 20) & 0xFu) * xf5 +
+                              static_cast<float>((a >> 24) & 0xFu) * xf6 +
+                              static_cast<float>((a >> 28) & 0xFu) * xf7;
+                        du += static_cast<float>((b >> 0) & 0xFu) * xf0 +
+                              static_cast<float>((b >> 4) & 0xFu) * xf1 +
+                              static_cast<float>((b >> 8) & 0xFu) * xf2 +
+                              static_cast<float>((b >> 12) & 0xFu) * xf3 +
+                              static_cast<float>((b >> 16) & 0xFu) * xf4 +
+                              static_cast<float>((b >> 20) & 0xFu) * xf5 +
+                              static_cast<float>((b >> 24) & 0xFu) * xf6 +
+                              static_cast<float>((b >> 28) & 0xFu) * xf7;
+                    }
+                    const float z = 8.0f * xsum;
+                    sg_sum += (dg - z) * sc_g;
+                    su_sum += (du - z) * sc_u;
                 }
-                const float z = 8.0f * xsum;
-                sg_sum += (dg - z) * sc_g;
-                su_sum += (du - z) * sc_u;
             }
             sg_sum = sycl::reduce_over_group(sg, sg_sum, sycl::plus<float>());
             su_sum = sycl::reduce_over_group(sg, su_sum, sycl::plus<float>());
@@ -6695,52 +6820,63 @@ void kernel_moe_bmg_q4_f16_dyn_hc(const std::uint16_t* x_f16,
                 const std::uint64_t pd = static_cast<std::uint64_t>(d[8]) | (static_cast<std::uint64_t>(d[9]) << 32);
                 const std::uint64_t psd = static_cast<std::uint64_t>(d[10]) | (static_cast<std::uint64_t>(d[11]) << 32);
                 const float w = sycl::bit_cast<float>(d[13]);
-                const auto* dp0 = reinterpret_cast<const std::uint32_t*>(slot_base + pd) + r0 * ng_f * 4;
-                const auto* dp1 = dp0 + ng_f * 4;
+                const bool is_q3 = (d[14] & 1u) != 0;
                 const auto* ds0 = reinterpret_cast<const sycl::half*>(slot_base + psd) + r0 * ng_f;
                 const auto* ds1 = ds0 + ng_f;
                 const sycl::half* act_e = act + ei * ffn;
                 float p0 = 0.0f, p1 = 0.0f;
-                #pragma unroll 2
-                for (std::size_t g = lane; g < ng_f; g += SG) {
-                    const float sc0 = static_cast<float>(ds0[g]);
-                    const float sc1 = static_cast<float>(ds1[g]);
-                    const auto pw0 = *reinterpret_cast<const sycl::uint4*>(dp0 + g * 4);
-                    const auto pw1 = *reinterpret_cast<const sycl::uint4*>(dp1 + g * 4);
-                    const auto* av = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(act_e + g * 32);
-                    const std::uint32_t w0[4] = {pw0.x(), pw0.y(), pw0.z(), pw0.w()};
-                    const std::uint32_t w1[4] = {pw1.x(), pw1.y(), pw1.z(), pw1.w()};
-                    float d0 = 0.0f, d1 = 0.0f, xsum = 0.0f;
-                    #pragma unroll
-                    for (int ww = 0; ww < 4; ++ww) {
-                        const auto av0 = av[ww * 2];
-                        const auto av1 = av[ww * 2 + 1];
-                        const float a0 = static_cast<float>(av0[0]), a1 = static_cast<float>(av0[1]);
-                        const float a2 = static_cast<float>(av0[2]), a3 = static_cast<float>(av0[3]);
-                        const float a4 = static_cast<float>(av1[0]), a5 = static_cast<float>(av1[1]);
-                        const float a6 = static_cast<float>(av1[2]), a7 = static_cast<float>(av1[3]);
-                        xsum += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
-                        const std::uint32_t q0 = w0[ww], q1 = w1[ww];
-                        d0 += static_cast<float>((q0 >> 0) & 0xFu) * a0 +
-                              static_cast<float>((q0 >> 4) & 0xFu) * a1 +
-                              static_cast<float>((q0 >> 8) & 0xFu) * a2 +
-                              static_cast<float>((q0 >> 12) & 0xFu) * a3 +
-                              static_cast<float>((q0 >> 16) & 0xFu) * a4 +
-                              static_cast<float>((q0 >> 20) & 0xFu) * a5 +
-                              static_cast<float>((q0 >> 24) & 0xFu) * a6 +
-                              static_cast<float>((q0 >> 28) & 0xFu) * a7;
-                        d1 += static_cast<float>((q1 >> 0) & 0xFu) * a0 +
-                              static_cast<float>((q1 >> 4) & 0xFu) * a1 +
-                              static_cast<float>((q1 >> 8) & 0xFu) * a2 +
-                              static_cast<float>((q1 >> 12) & 0xFu) * a3 +
-                              static_cast<float>((q1 >> 16) & 0xFu) * a4 +
-                              static_cast<float>((q1 >> 20) & 0xFu) * a5 +
-                              static_cast<float>((q1 >> 24) & 0xFu) * a6 +
-                              static_cast<float>((q1 >> 28) & 0xFu) * a7;
+                if (is_q3) {
+                    const auto* dp0 = reinterpret_cast<const std::uint32_t*>(slot_base + pd) + r0 * ng_f * 3;
+                    const auto* dp1 = dp0 + ng_f * 3;
+                    for (std::size_t g = lane; g < ng_f; g += SG) {
+                        const sycl::half* ag = act_e + g * 32;
+                        p0 += bmgq3_group32_dot_f16(dp0 + g * 3, static_cast<float>(ds0[g]), ag);
+                        p1 += bmgq3_group32_dot_f16(dp1 + g * 3, static_cast<float>(ds1[g]), ag);
                     }
-                    const float z = 8.0f * xsum;
-                    p0 += (d0 - z) * sc0;
-                    p1 += (d1 - z) * sc1;
+                } else {
+                    const auto* dp0 = reinterpret_cast<const std::uint32_t*>(slot_base + pd) + r0 * ng_f * 4;
+                    const auto* dp1 = dp0 + ng_f * 4;
+                    #pragma unroll 2
+                    for (std::size_t g = lane; g < ng_f; g += SG) {
+                        const float sc0 = static_cast<float>(ds0[g]);
+                        const float sc1 = static_cast<float>(ds1[g]);
+                        const auto pw0 = *reinterpret_cast<const sycl::uint4*>(dp0 + g * 4);
+                        const auto pw1 = *reinterpret_cast<const sycl::uint4*>(dp1 + g * 4);
+                        const auto* av = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(act_e + g * 32);
+                        const std::uint32_t w0[4] = {pw0.x(), pw0.y(), pw0.z(), pw0.w()};
+                        const std::uint32_t w1[4] = {pw1.x(), pw1.y(), pw1.z(), pw1.w()};
+                        float d0 = 0.0f, d1 = 0.0f, xsum = 0.0f;
+                        #pragma unroll
+                        for (int ww = 0; ww < 4; ++ww) {
+                            const auto av0 = av[ww * 2];
+                            const auto av1 = av[ww * 2 + 1];
+                            const float a0 = static_cast<float>(av0[0]), a1 = static_cast<float>(av0[1]);
+                            const float a2 = static_cast<float>(av0[2]), a3 = static_cast<float>(av0[3]);
+                            const float a4 = static_cast<float>(av1[0]), a5 = static_cast<float>(av1[1]);
+                            const float a6 = static_cast<float>(av1[2]), a7 = static_cast<float>(av1[3]);
+                            xsum += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+                            const std::uint32_t q0 = w0[ww], q1 = w1[ww];
+                            d0 += static_cast<float>((q0 >> 0) & 0xFu) * a0 +
+                                  static_cast<float>((q0 >> 4) & 0xFu) * a1 +
+                                  static_cast<float>((q0 >> 8) & 0xFu) * a2 +
+                                  static_cast<float>((q0 >> 12) & 0xFu) * a3 +
+                                  static_cast<float>((q0 >> 16) & 0xFu) * a4 +
+                                  static_cast<float>((q0 >> 20) & 0xFu) * a5 +
+                                  static_cast<float>((q0 >> 24) & 0xFu) * a6 +
+                                  static_cast<float>((q0 >> 28) & 0xFu) * a7;
+                            d1 += static_cast<float>((q1 >> 0) & 0xFu) * a0 +
+                                  static_cast<float>((q1 >> 4) & 0xFu) * a1 +
+                                  static_cast<float>((q1 >> 8) & 0xFu) * a2 +
+                                  static_cast<float>((q1 >> 12) & 0xFu) * a3 +
+                                  static_cast<float>((q1 >> 16) & 0xFu) * a4 +
+                                  static_cast<float>((q1 >> 20) & 0xFu) * a5 +
+                                  static_cast<float>((q1 >> 24) & 0xFu) * a6 +
+                                  static_cast<float>((q1 >> 28) & 0xFu) * a7;
+                        }
+                        const float z = 8.0f * xsum;
+                        p0 += (d0 - z) * sc0;
+                        p1 += (d1 - z) * sc1;
+                    }
                 }
                 acc0 += w * p0;
                 acc1 += w * p1;
@@ -6771,10 +6907,14 @@ void kernel_moe_bmg_q4_f16_dyn_hc(const std::uint16_t* x_f16,
                 const std::uint64_t pd = static_cast<std::uint64_t>(d[8]) | (static_cast<std::uint64_t>(d[9]) << 32);
                 const std::uint64_t psd = static_cast<std::uint64_t>(d[10]) | (static_cast<std::uint64_t>(d[11]) << 32);
                 const float w = sycl::bit_cast<float>(d[13]);
-                const auto* dpack = reinterpret_cast<const std::uint32_t*>(slot_base + pd) + r * ng_f * 4;
+                const bool is_q3 = (d[14] & 1u) != 0;
                 const auto* dsc = reinterpret_cast<const sycl::half*>(slot_base + psd) + r * ng_f;
                 const sycl::half* act_e = act + ei * ffn;
-                float part = bmgq4_row_dot_dev(dpack, dsc, act_e, ffn, lane, SG);
+                float part = is_q3
+                    ? bmgq3_row_dot_dev(reinterpret_cast<const std::uint32_t*>(slot_base + pd) + r * ng_f * 3,
+                                        dsc, act_e, ffn, lane, SG)
+                    : bmgq4_row_dot_dev(reinterpret_cast<const std::uint32_t*>(slot_base + pd) + r * ng_f * 4,
+                                        dsc, act_e, ffn, lane, SG);
                 acc += w * part;
             }
             acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
@@ -6790,6 +6930,69 @@ void kernel_moe_bmg_q4_f16_dyn_hc(const std::uint16_t* x_f16,
         tp2 = std::chrono::high_resolution_clock::now();
         *g_moe_p2_ms_sink += std::chrono::duration<double, std::milli>(tp2 - tp1).count();
     }
+}
+
+void kernel_unpack_bmg_q3_slots_to_q4(const std::uint8_t* arena_base,
+                                      const std::uint64_t* src_q3_offs_dev,
+                                      std::uint8_t* dst_q4_stage,
+                                      std::size_t n_slots,
+                                      std::size_t q3_g_off, std::size_t q3_g_pb, std::size_t q3_g_sb,
+                                      std::size_t q3_u_off, std::size_t q3_u_pb, std::size_t q3_u_sb,
+                                      std::size_t q3_d_off, std::size_t q3_d_pb, std::size_t q3_d_sb,
+                                      std::size_t q4_slot_size,
+                                      std::size_t q4_g_off, std::size_t q4_g_pb,
+                                      std::size_t q4_u_off, std::size_t q4_u_pb,
+                                      std::size_t q4_d_off, std::size_t q4_d_pb) {
+    if (n_slots == 0 || !arena_base || !src_q3_offs_dev || !dst_q4_stage) return;
+    const std::size_t ng_g = q3_g_sb / 2;
+    const std::size_t ng_u = q3_u_sb / 2;
+    const std::size_t ng_d = q3_d_sb / 2;
+    const std::size_t max_ng = std::max({ng_g, ng_u, ng_d});
+    if (max_ng == 0) return;
+    auto& q = get_sycl_queue();
+    const std::size_t total_work = n_slots * 3 * max_ng;
+    constexpr std::size_t WG = 256;
+    const std::size_t num_wg = ceil_div(total_work, WG);
+    q.parallel_for(sycl::nd_range<1>(num_wg * WG, WG), [=](sycl::nd_item<1> item) {
+        const std::size_t tid = item.get_global_id(0);
+        if (tid >= total_work) return;
+        const std::size_t g = tid % max_ng;
+        const std::size_t rem = tid / max_ng;
+        const std::size_t mat = rem % 3;
+        const std::size_t si = rem / 3;
+        std::size_t q3_off, q3_pb, q3_ng, q4_off, q4_pb;
+        if (mat == 0) { q3_off = q3_g_off; q3_pb = q3_g_pb; q3_ng = ng_g; q4_off = q4_g_off; q4_pb = q4_g_pb; }
+        else if (mat == 1) { q3_off = q3_u_off; q3_pb = q3_u_pb; q3_ng = ng_u; q4_off = q4_u_off; q4_pb = q4_u_pb; }
+        else { q3_off = q3_d_off; q3_pb = q3_d_pb; q3_ng = ng_d; q4_off = q4_d_off; q4_pb = q4_d_pb; }
+        if (g >= q3_ng) return;
+        const std::uint8_t* src_base = arena_base + src_q3_offs_dev[si] + q3_off;
+        std::uint8_t* dst_base = dst_q4_stage + si * q4_slot_size + q4_off;
+        const auto* sp = reinterpret_cast<const std::uint32_t*>(src_base) + g * 3;
+        const auto* ss = reinterpret_cast<const std::uint16_t*>(src_base + q3_pb);
+        auto* dp = reinterpret_cast<std::uint32_t*>(dst_base) + g * 4;
+        auto* ds = reinterpret_cast<std::uint16_t*>(dst_base + q4_pb);
+        const std::uint32_t a0 = sp[0], a1 = sp[1], a2 = sp[2];
+        std::uint32_t v[32];
+        #pragma unroll
+        for (int i = 0; i < 10; ++i) {
+            v[i] = (a0 >> (i * 3)) & 7u;
+            v[i + 10] = (a1 >> (i * 3)) & 7u;
+            v[i + 20] = (a2 >> (i * 3)) & 7u;
+        }
+        v[30] = ((a0 >> 30) & 3u) | (((a1 >> 30) & 1u) << 2);
+        v[31] = ((a1 >> 31) & 1u) | (((a2 >> 30) & 3u) << 1);
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            std::uint32_t packed = 0u;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const std::uint32_t q4 = sycl::min(15u, v[w * 8 + k] + 4u);
+                packed |= (q4 << (k * 4));
+            }
+            dp[w] = packed;
+        }
+        ds[g] = ss[g];
+    });
 }
 
 // GPU PLE post-processing: keeps res_hc on GPU across the PLE layer (zero host round-trip).
