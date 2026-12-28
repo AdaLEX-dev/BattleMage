@@ -109,6 +109,7 @@ target_link_libraries(battlemage-test-qwen4 PRIVATE
     battlemage-runtime
     battlemage-gguf
     battlemage-quant
+    battlemage-kernels
     battlemage-cpu
 )
 target_include_directories(battlemage-test-qwen4 PRIVATE
@@ -116,5 +117,6 @@ target_include_directories(battlemage-test-qwen4 PRIVATE
     ${CMAKE_SOURCE_DIR}/battlemage-cpu/include
     ${CMAKE_SOURCE_DIR}/battlemage-gguf/include
     ${CMAKE_SOURCE_DIR}/battlemage-quant/include
+    ${CMAKE_SOURCE_DIR}/battlemage-kernels/include
 )
 add_test(NAME battlemage-test-qwen4 COMMAND battlemage-test-qwen4)

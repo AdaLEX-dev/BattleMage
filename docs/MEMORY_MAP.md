@@ -1,6 +1,6 @@
 # Battlemage Memory Map & Binary Formats
 
-> **Status:** Verified `v0.9.5` Arc B580 measurements with contiguous FP16 GDN state pool (30.0 MiB, halved from 60.0 MiB FP32), double-buffered `.bmgq4` warm-fill, VRAM 8-slot scratch ring, and 16 GB-safe pinned host spillover pool active.
+> **Status:** Verified `v0.9.7` Arc B580 measurements with contiguous FP16 GDN state pool (30.0 MiB), dual-bank ping-pong state/snapshot pools, double-buffered `.bmgq4` warm-fill, 5,280-slot expert VRAM arena + 8-slot scratch ring, 16 GB-safe pinned host spillover pool, and Stage 2 chunked prefill (`QSA` KV grows 1.5× + 512 aligned; default chunk=512; peak host RAM 3.5–4.4 GiB at 512–4K prefill).
 
 ---
 

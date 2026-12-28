@@ -1971,8 +1971,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
                 bool ok = true;
                 if (step_tokens.size() > 1) {
                     std::vector<std::int32_t> prefix(step_tokens.begin(), step_tokens.end() - 1);
-                    std::vector<float> dummy;
-                    ok = qwen4_engine_->forward(prefix, dummy, seq_id);
+                    ok = qwen4_engine_->forward_prefill_only(seq_id, prefix);
                 }
                 if (ok) {
                     ok = qwen4_engine_->forward_token_argmax(seq_id, step_tokens.back(), std::span<float>(), got);

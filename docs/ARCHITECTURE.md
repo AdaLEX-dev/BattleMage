@@ -1,6 +1,6 @@
 # Battlemage Architecture Reference
 
-> **Status:** `v0.9.5` is verified on Arc B580 (`experimental`). Adds zero-sync `SYCL command_graph` replay with adaptive miss hysteresis, GPU-side MoE routing + `dyn_hc` (`ROWS_PER_SG=2`, FP16 `act`), lean 3-kernel HC mix (`HC3=1`), contiguous FP16 GDN state pool, fused QSA prep/mask, 2-stage multi-WG GPU argmax, `PrefetchVirtualMemory` zero-wakeup PLE gather, and double-buffered warm-fill. See [`HANDOFF.MD`](../HANDOFF.MD) for verified benchmarks.
+> **Status:** `v0.9.7` (Stage 2 Chunked W4A8 XMX Prefill) is verified on Arc B580 (`experimental`). Builds on `v0.9.6` Phase A (split-graph PLE overlap, ping-pong dual-bank GDN/PLE state, `K_SPLITS=8` HC `wd`, structured JSON bench + subprofile) with 128–1024-token chunked prefill (`BATTLEMAGE_PREFILL_CHUNK`, default 512), token-sorted grouped XMX MoE, WY GDN prefill parity-tested to `< 1e-8`, and 4K needle-in-haystack exact retrieval (`382.3 tok/s`, `9.94 s` TTFT, `4,449 MiB` peak host RAM). See [`HANDOFF.MD`](../HANDOFF.MD) for verified benchmarks.
 
 Battlemage is a from-scratch C++20 LLM inference engine targeting **Intel Arc Battlemage (`bmg-g21`, Xe2-HPG)** discrete GPUs via oneAPI Level Zero / SYCL and ESIMD XMX kernels.
 
@@ -74,6 +74,16 @@ All public kernel entry points live in [`battlemage-kernels/include/kernels.h`](
 | `kernel_moe_shexp_swiglu_f16` | Shared expert SwiGLU activation → FP16. |
 | `kernel_moe_combine_share_f32` / `kernel_moe_combine_f32` | Combines routed MoE output with sigmoid-gated shared expert (null-safe for CPU-only misses). |
 | `kernel_add_inplace_f32` | In-place vector add (`moe_out_dev += moe_cpu_dev` for hybrid GPU+CPU miss overlap). |
+
+### 2.6 Stage 2 Chunked Prefill Batch Kernels (`v0.9.7`)
+| Kernel | Description |
+|---|---|
+| `kernel_hc_{broadcast,xn,down_post,mix_final,combine}_batch_*` | Batched 4-stream HC projections & residual combines over `M` chunk tokens via W4A8 XMX. |
+| `kernel_gdn_prep_batch_f32` / `kernel_gdn_wy_state_update_f32` | Causal conv1d + SiLU + L2 norms over `M` tokens, and chunked WY Gated DeltaNet state update (coalesced subgroup Gram matrix + SLM `K/Q`, `WG=256`, FP32 state). |
+| `kernel_qsa_{copy_idx_raw,pool,norm_rope,index_topk_mask,attention}_batch_*` | Batched QSA indexer pooling, IMROPE, top-k mask, and tiled online-softmax GQA attention (`Bq=8`, `native::exp2`, unrolled). |
+| `kernel_ple_post_batch_f32` | Batched PLE gating, RMSNorm, dilated depthwise causal conv, residual add and history shift. |
+| `kernel_moe_router_batch_f32` / `kernel_moe_grouped_{gate_up_swiglu,down,tail_gemv}_*` | Batched MoE top-k router, token-sorted grouped ESIMD W4A8 gate+up+SwiGLU and down kernels for `m_b >= 3`, and 2-launch batched GEMV tail for 1–2 token buckets. |
+| `kernel_moe_{gather_pad_f16,down_reduce_f32,chunk_combine_hc_f32}` | Group token gather/pad, deterministic per-token weighted reduce, and shared-expert + HC residual combine. |
 
 ### 2.5 Core Utility & Embedding Kernels
 `kernel_f32_to_f16`, `kernel_f16_to_f32`, `kernel_rms_norm_f32`, `kernel_rms_norm_to_f16`, `kernel_add_rms_norm_to_f16`, `kernel_swiglu_f32`, `kernel_swiglu_split_to_f16`, `kernel_split_qkv_f32`, `kernel_add_f32`, `kernel_embedding_{f32,f16,q4,q3,fp8}_to_f32`, `kernel_gather_rows_f32`, `kernel_argmax_f32`.

@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -59,6 +60,9 @@ void write_env_flags_json(std::ostream& os) {
         "BATTLEMAGE_V095_QSA",
         "BATTLEMAGE_V095_PLE",
         "BATTLEMAGE_V095_PLE_OVERLAP",
+        "BATTLEMAGE_V095_PINGPONG",
+        "BATTLEMAGE_V095_PREFILL",
+        "BATTLEMAGE_PREFILL_CHUNK",
         "BATTLEMAGE_V095_ARGMAX",
         "BATTLEMAGE_GDN_FP32_STATE",
         "BATTLEMAGE_MOE_CBIAS",
@@ -82,10 +86,41 @@ void write_env_flags_json(std::ostream& os) {
     os << "}";
 }
 
+#ifdef _WIN32
+double query_peak_host_ram_mb() {
+    struct BmProcessMemoryCounters {
+        DWORD cb;
+        DWORD PageFaultCount;
+        SIZE_T PeakWorkingSetSize;
+        SIZE_T WorkingSetSize;
+        SIZE_T QuotaPeakPagedPoolUsage;
+        SIZE_T QuotaPagedPoolUsage;
+        SIZE_T QuotaPeakNonPagedPoolUsage;
+        SIZE_T QuotaNonPagedPoolUsage;
+        SIZE_T PagefileUsage;
+        SIZE_T PeakPagefileUsage;
+    };
+    using GetPmiFn = BOOL (WINAPI*)(HANDLE, BmProcessMemoryCounters*, DWORD);
+    static const GetPmiFn fn = []() -> GetPmiFn {
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (!k32) return nullptr;
+        return reinterpret_cast<GetPmiFn>(
+            reinterpret_cast<void*>(GetProcAddress(k32, "K32GetProcessMemoryInfo")));
+    }();
+    if (!fn) return 0.0;
+    BmProcessMemoryCounters pmc{};
+    pmc.cb = sizeof(pmc);
+    if (!fn(GetCurrentProcess(), &pmc, sizeof(pmc))) return 0.0;
+    return static_cast<double>(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0);
+}
+#else
+double query_peak_host_ram_mb() { return 0.0; }
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
-    std::cout << "Battlemage LLM Inference Engine v0.9.5 (Intel Arc Battlemage Xe2-HPG)\n";
+    std::cout << "Battlemage LLM Inference Engine v0.9.7 (Intel Arc Battlemage Xe2-HPG)\n";
     std::cout << "--------------------------------------------------------\n";
 
     std::string model_path = "models/example.gguf";
@@ -113,6 +148,15 @@ int main(int argc, char** argv) {
         if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (arg == "--tokenizer" && i + 1 < argc) tokenizer_path = argv[++i];
         else if (arg == "--prompt" && i + 1 < argc) prompt = argv[++i];
+        else if (arg == "--prompt-file" && i + 1 < argc) {
+            std::string pf_path = argv[++i];
+            std::ifstream pf(pf_path, std::ios::binary);
+            if (!pf) {
+                std::cerr << "Failed to open --prompt-file: " << pf_path << "\n";
+                return 1;
+            }
+            prompt.assign(std::istreambuf_iterator<char>(pf), std::istreambuf_iterator<char>());
+        }
         else if (arg == "--bench-json" && i + 1 < argc) bench_json_path = argv[++i];
         else if (arg == "--chat" && i + 1 < argc) { chat_mode = true; chat_message = argv[++i]; }
         else if (arg == "--system" && i + 1 < argc) system_prompt = argv[++i];
@@ -220,11 +264,15 @@ int main(int argc, char** argv) {
     }
     if (rt.last_decode_tokens() > 0 && rt.last_decode_ms() > 0.0) {
         const double tps = static_cast<double>(rt.last_decode_tokens()) / (rt.last_decode_ms() / 1000.0);
+        const double pp_tps = (rt.last_prompt_tokens() > 0 && rt.last_prefill_ms() > 0.0)
+            ? static_cast<double>(rt.last_prompt_tokens()) / (rt.last_prefill_ms() / 1000.0) : 0.0;
         std::cout << std::fixed << std::setprecision(1)
                   << "[Stats] prefill/ttft: " << rt.last_prefill_ms()
-                  << " ms | decode: " << rt.last_decode_tokens()
+                  << " ms (" << pp_tps << " tok/s, " << rt.last_prompt_tokens() << " tok)"
+                  << " | decode: " << rt.last_decode_tokens()
                   << " tokens in " << rt.last_decode_ms()
-                  << " ms (" << tps << " tok/s)\n";
+                  << " ms (" << tps << " tok/s)"
+                  << " | peak_ram: " << query_peak_host_ram_mb() << " MiB\n";
     }
 
     if (!bench_json_path.empty()) {
@@ -250,6 +298,9 @@ int main(int argc, char** argv) {
             battlemage::Qwen4Subprofile sp;
             const bool has_sp = rt.get_qwen4_subprofile(sp) && sp.tokens_profiled > 0;
 
+            const double pp_tps = (rt.last_prompt_tokens() > 0 && rt.last_prefill_ms() > 0.0)
+                ? static_cast<double>(rt.last_prompt_tokens()) / (rt.last_prefill_ms() / 1000.0) : 0.0;
+            const double peak_ram_mb = query_peak_host_ram_mb();
             jf << std::fixed << std::setprecision(4);
             jf << "{\n";
             jf << "  \"git_sha\": \"" << json_escape(git_sha) << "\",\n";
@@ -258,6 +309,8 @@ int main(int argc, char** argv) {
             jf << "  \"prompt_tokens\": " << rt.last_prompt_tokens() << ",\n";
             jf << "  \"decode_tokens\": " << rt.last_decode_tokens() << ",\n";
             jf << "  \"ttft_ms\": " << rt.last_prefill_ms() << ",\n";
+            jf << "  \"prefill_tok_s\": " << pp_tps << ",\n";
+            jf << "  \"peak_host_ram_mb\": " << peak_ram_mb << ",\n";
             jf << "  \"total_decode_ms\": " << rt.last_decode_ms() << ",\n";
             jf << "  \"mean_tok_s\": " << mean_tps << ",\n";
             jf << "  \"median_tok_s\": " << med_tps << ",\n";

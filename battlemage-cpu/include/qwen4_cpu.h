@@ -245,6 +245,35 @@ public:
     virtual const float* graph_last_logits(std::size_t* /*n*/) const { return nullptr; }
     virtual std::int32_t graph_last_argmax() const { return -1; }
 
+    // v0.9.7 chunked prefill hooks (batch of M tokens at once on GPU).
+    virtual bool prefill_chunk_begin(const std::vector<std::int32_t>& /*tokens*/, std::int64_t /*pos0*/,
+                                     int /*M*/, int /*hc*/, int /*embd*/) { return false; }
+    virtual bool prefill_chunk_ple(int /*il*/, int /*M*/,
+                                   const std::vector<std::int64_t>& /*ple_rows_all*/,
+                                   int /*n_heads*/, int /*head_dim*/,
+                                   const float* /*norm_k*/, const float* /*norm_q*/,
+                                   const float* /*norm_c*/, const float* /*conv_w*/,
+                                   int /*hc*/, int /*embd*/, int /*ngram*/, int /*kern*/,
+                                   float /*eps*/, bool /*first_token*/) { return false; }
+    virtual bool prefill_chunk_gdn(int /*il*/, std::int64_t /*pos0*/, int /*M*/,
+                                   const float* /*hc_norm*/, const float* /*conv_w*/,
+                                   const float* /*dt*/, const float* /*a*/,
+                                   const float* /*ssm_norm*/, int /*hc*/, int /*embd*/,
+                                   int /*hc_lr*/, int /*n_k*/, int /*n_v*/, int /*S*/,
+                                   int /*d_conv*/, float /*eps*/) { return false; }
+    virtual bool prefill_chunk_qsa(int /*il*/, std::int64_t /*pos0*/, int /*M*/,
+                                   const float* /*hc_norm*/, const float* /*idx_k_norm*/,
+                                   const float* /*idx_q_norm*/, const float* /*attn_q_norm*/,
+                                   const float* /*attn_k_norm*/, int /*hc*/, int /*embd*/,
+                                   int /*hc_lr*/, int /*n_heads*/, int /*n_kv*/, int /*hd*/,
+                                   int /*idx_h*/, int /*idx_dim*/, int /*kpool*/, int /*top_k*/,
+                                   int /*rope_dim*/, float /*rope_theta*/, float /*eps*/) { return false; }
+    virtual bool prefill_chunk_moe(int /*il*/, int /*M*/, const float* /*hc_ffn_norm*/,
+                                   float /*lam*/, int /*prot*/) { return false; }
+    virtual bool prefill_chunk_end(int /*M*/, int /*hc*/, int /*embd*/, int /*hc_lr*/,
+                                   float /*eps*/, int /*vocab*/,
+                                   std::vector<float>& /*last_logits*/) { return false; }
+
     // Telemetry & internal sub-profiling (zero overhead when subprofile_enabled() == false).
     virtual void get_stats(Qwen4BackendStats& /*out*/) const {}
     virtual bool subprofile_enabled() const { return false; }
@@ -290,6 +319,13 @@ public:
     // attempts GPU argmax LM head to avoid downloading all vocab logits.
     bool forward_token_impl(int seq_id, std::int32_t token, std::vector<float>& logits,
                             bool verbose, std::int32_t* argmax_out);
+
+    // v0.9.7 chunked GPU prefill path: processes tokens in chunks via W4A8 XMX.
+    // If chunk_size <= 0, reads BATTLEMAGE_PREFILL_CHUNK (default 512).
+    bool forward_prefill_chunked(int seq_id, const std::vector<std::int32_t>& tokens,
+                                 std::vector<float>& last_logits, int chunk_size = 0,
+                                 bool compute_logits = true);
+    bool forward_prefill_only(int seq_id, const std::vector<std::int32_t>& tokens);
 
     const Qwen4Config& config() const { return cfg_; }
     void set_linear_backend(Qwen4LinearBackend* backend);

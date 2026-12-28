@@ -140,6 +140,33 @@ public:
     void add_ple_rows_ms(double ms) override;
     void drain_promotions() override;
 
+    bool prefill_chunk_begin(const std::vector<std::int32_t>& tokens, std::int64_t pos0,
+                             int M, int hc, int embd) override;
+    bool prefill_chunk_ple(int il, int M,
+                           const std::vector<std::int64_t>& ple_rows_all,
+                           int n_heads, int head_dim,
+                           const float* norm_k, const float* norm_q,
+                           const float* norm_c, const float* conv_w,
+                           int hc, int embd, int ngram, int kern,
+                           float eps, bool first_token) override;
+    bool prefill_chunk_gdn(int il, std::int64_t pos0, int M,
+                           const float* hc_norm, const float* conv_w,
+                           const float* dt, const float* a,
+                           const float* ssm_norm, int hc, int embd,
+                           int hc_lr, int n_k, int n_v, int S,
+                           int d_conv, float eps) override;
+    bool prefill_chunk_qsa(int il, std::int64_t pos0, int M,
+                           const float* hc_norm, const float* idx_k_norm,
+                           const float* idx_q_norm, const float* attn_q_norm,
+                           const float* attn_k_norm, int hc, int embd,
+                           int hc_lr, int n_heads, int n_kv, int hd,
+                           int idx_h, int idx_dim, int kpool, int top_k,
+                           int rope_dim, float rope_theta, float eps) override;
+    bool prefill_chunk_moe(int il, int M, const float* hc_ffn_norm, float lam, int prot) override;
+    bool prefill_chunk_end(int M, int hc, int embd, int hc_lr,
+                           float eps, int vocab,
+                           std::vector<float>& last_logits) override;
+
     std::size_t resident_bytes() const;
     std::size_t expert_cache_bytes() const;
     std::size_t expert_misses() const;

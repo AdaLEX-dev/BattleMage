@@ -516,4 +516,116 @@ void kernel_ple_post_f32(const float* key, const float* value,
 // GPU greedy argmax: reads logits[vocab], writes 1 int32 token id to `out_id_dev`.
 void kernel_argmax_f32_single(const float* logits, std::int32_t* out_id_dev, std::size_t vocab);
 
+// ----- v0.9.7 Stage 2: Chunked Prefill batch kernels -----
+void kernel_hc_broadcast_batch_f32(const float* emb, float* res_hc, int M, int hc, int embd);
+void kernel_hc_xn_batch_f32_f16(const float* res_hc, const float* w_norm,
+                                float* xn_f32, std::uint16_t* xn_f16,
+                                int M, int hc, int embd, float eps);
+void kernel_hc_down_post_batch_f32(const float* down_out, std::uint16_t* lo_f16,
+                                   float* inject, int M, int hc, int hc_lr, bool has_inject);
+void kernel_hc_mix_final_batch_f32(const float* xn_f32, const float* gate,
+                                   float* mixed, std::uint16_t* mixed_f16,
+                                   int M, int hc, int embd);
+void kernel_hc_combine_batch_f32(float* res_hc, const float* block_out,
+                                 const float* inject, int M, int hc, int embd);
+
+void kernel_gdn_prep_batch_f32(const float* qkvz, const float* ba, const float* conv_w,
+                               const float* hist_in, float* hist_out,
+                               const float* dt, const float* a,
+                               float* qn, float* kn, float* v_conv,
+                               float* beta, float* gate,
+                               int M, int qkv_stride, int qkv_dim, int z_dim, int conv_channels,
+                               int n_k, int n_v, int S, int d_conv, float eps,
+                               bool reset_hist = false);
+void kernel_gdn_wy_state_update_f32(float* state, const float* qn, const float* kn,
+                                    const float* v_conv, const float* gate, const float* beta,
+                                    float* attn_out, int M, int n_v, int n_k, int S,
+                                    bool reset_state);
+void kernel_gdn_wy_state_update_f16_state(std::uint16_t* state_f16, const float* qn, const float* kn,
+                                          const float* v_conv, const float* gate, const float* beta,
+                                          float* attn_out, int M, int n_v, int n_k, int S,
+                                          bool reset_state);
+void kernel_gdn_norm_gate_batch_f16(const float* oh, const float* z_base, int z_stride,
+                                    const float* norm, std::uint16_t* out_f16,
+                                    int M, int n_v, int S, float eps);
+
+void kernel_qsa_copy_idx_raw(const float* idx_kraw, float* idx_raw_cache,
+                             int M, std::size_t pos0, int idx_dim);
+void kernel_qsa_pool_batch_f32(const float* idx_raw_cache, float* idx_pool_cache,
+                               const float* idx_k_norm,
+                               std::size_t pos0, int M, int idx_dim, int kpool,
+                               int rope_dim, float rope_theta, float rms_eps);
+void kernel_qsa_norm_rope_batch_f32(const float* idx_q_raw, float* idx_q_norm_out,
+                                    const float* qgate, float* qnorm_q, float* gate_q,
+                                    const float* kcur, float* knorm_k,
+                                    const float* idx_q_norm_w,
+                                    const float* attn_q_norm, const float* attn_k_norm,
+                                    int M, std::size_t pos0,
+                                    int n_heads, int n_kv, int hd,
+                                    int idx_h, int idx_dim, int rope_dim,
+                                    float rope_theta, float rms_eps);
+void kernel_qsa_index_topk_mask_batch_f32(const float* idx_q_norm, const float* idx_pool_cache,
+                                          std::uint8_t* keep_mask_out, float* scores_scratch,
+                                          int M, std::size_t pos0,
+                                          std::size_t max_tok, std::size_t max_pool,
+                                          int idx_h, int idx_dim, int kpool, int top_k);
+void kernel_qsa_attention_batch_f32(float* kcache, float* vcache, std::size_t max_tok,
+                                    const float* q_norm, const float* k_new, const float* v_new,
+                                    const float* gate_q, const std::uint8_t* keep_mask,
+                                    std::uint16_t* out_gated_f16,
+                                    int M, std::size_t pos0,
+                                    int n_heads, int n_kv, int hd);
+
+void kernel_ple_post_batch_f32(const float* key, const float* value,
+                               const float* hist_in, float* hist_out,
+                               const float* norm_key, const float* norm_query,
+                               const float* norm_conv, const float* conv_w,
+                               float* res_hc, float* gated_scratch, float* normed_scratch,
+                               int M, int hc, int embd, float eps,
+                               int ngram, int kern, bool reset_hist = false);
+
+void kernel_swiglu_f32_to_f16(const float* gate, const float* up, std::uint16_t* out_f16, std::size_t n);
+void kernel_moe_shexp_share_batch_f32(const float* x_f32, const float* gate_inp,
+                                      float* share, int M, int embd);
+void kernel_moe_router_batch_f32(const float* logits, const std::uint32_t* slot_table,
+                                 float lam, int prot,
+                                 std::uint32_t* out_ids, float* out_w,
+                                 int M, int n_exp, int n_used);
+void kernel_moe_gather_pad_f16(const std::uint16_t* x_f16, const std::int32_t* grp_tok_ids,
+                               std::uint16_t* dst_f16, int n_pad_rows, int embd);
+void kernel_moe_grouped_gate_up_swiglu_f16(const std::int32_t* x_q8_tile,
+                                           const float* x_q8_scales,
+                                           const std::uint32_t* grp_desc,
+                                           const std::int32_t* grp_tok_ids,
+                                           const std::uint32_t* tile_to_grp,
+                                           std::uint16_t* act_f16,
+                                           int total_tiles, int embd, int ffn);
+void kernel_moe_grouped_down_f32(const std::int32_t* act_q8_tile,
+                                 const float* act_q8_scales,
+                                 const std::uint32_t* grp_desc,
+                                 const std::int32_t* grp_tok_ids,
+                                 const std::uint32_t* tile_to_grp,
+                                 float* down_rows,
+                                 int total_tiles, int embd, int ffn);
+// Tail GEMV for 1-2 token buckets (or small dims < 128) in 2 launches.
+// tail_meta: [n_items * 4] u32 = {tok_id, out_row, desc_idx, 0}.
+void kernel_moe_grouped_tail_gemv_f16(const std::uint16_t* x_f16,
+                                      const std::uint32_t* grp_desc,
+                                      const std::uint32_t* tail_meta,
+                                      std::uint16_t* act_f16,
+                                      float* down_rows,
+                                      int n_items, int embd, int ffn);
+void kernel_moe_down_reduce_f32(const float* down_rows, const std::int32_t* tok_slot_rows,
+                                const float* sel_w, float* moe_out,
+                                int M, int n_used, int embd);
+void kernel_moe_scatter_weighted_f32(const float* down_f32, const std::int32_t* tok_ids,
+                                     const float* tok_w, float* moe_out,
+                                     int n_rows, int embd);
+void kernel_moe_chunk_combine_hc_f32(const float* moe_out, const float* sh_down,
+                                     const float* share, const float* inject,
+                                     float* res_hc, int M, int hc, int embd);
+
+void kernel_cast_f32_to_f16(const float* src, std::uint16_t* dst, std::size_t n);
+void kernel_cast_f16_to_f32(const std::uint16_t* src, float* dst, std::size_t n);
+
 } // namespace battlemage

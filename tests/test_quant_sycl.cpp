@@ -448,6 +448,12 @@ void test_and_bench_w4a8_prefill(std::mt19937& rng) {
         {16, 64, 128},
         {25, 64, 128},
         {128, 256, 256},
+        {7, 260, 128},
+        {11, 260, 256},
+        {25, 260, 128},
+        {31, 64, 128},
+        {16, 64, 32},
+        {16, 64, 64},
     };
     for (const auto& s : verify_shapes) {
         std::vector<float> w(s.n * s.k), x_f(s.m * s.k), y_ref(s.m * s.n, 0.0f), y_gpu(s.m * s.n, 0.0f);

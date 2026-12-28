@@ -1176,6 +1176,185 @@ void kernel_ple_post_f32(const float* key, const float* value,
     (void)first_tok_dev; (void)ple_hist_out;
 }
 
+void kernel_hc_broadcast_batch_f32(const float* emb, float* res_hc, int M, int hc, int embd) {
+    (void)emb; (void)res_hc; (void)M; (void)hc; (void)embd;
+}
+void kernel_hc_xn_batch_f32_f16(const float* res_hc, const float* w_norm,
+                                float* xn_f32, std::uint16_t* xn_f16,
+                                int M, int hc, int embd, float eps) {
+    (void)res_hc; (void)w_norm; (void)xn_f32; (void)xn_f16; (void)M; (void)hc; (void)embd; (void)eps;
+}
+void kernel_hc_down_post_batch_f32(const float* down_out, std::uint16_t* lo_f16,
+                                   float* inject, int M, int hc, int hc_lr, bool has_inject) {
+    (void)down_out; (void)lo_f16; (void)inject; (void)M; (void)hc; (void)hc_lr; (void)has_inject;
+}
+void kernel_hc_mix_final_batch_f32(const float* xn_f32, const float* gate,
+                                   float* mixed, std::uint16_t* mixed_f16,
+                                   int M, int hc, int embd) {
+    (void)xn_f32; (void)gate; (void)mixed; (void)mixed_f16; (void)M; (void)hc; (void)embd;
+}
+void kernel_hc_combine_batch_f32(float* res_hc, const float* block_out,
+                                 const float* inject, int M, int hc, int embd) {
+    (void)res_hc; (void)block_out; (void)inject; (void)M; (void)hc; (void)embd;
+}
+void kernel_gdn_prep_batch_f32(const float* qkvz, const float* ba, const float* conv_w,
+                               const float* hist_in, float* hist_out,
+                               const float* dt, const float* a,
+                               float* qn, float* kn, float* v_conv,
+                               float* beta, float* gate,
+                               int M, int qkv_stride, int qkv_dim, int z_dim, int conv_channels,
+                               int n_k, int n_v, int S, int d_conv, float eps,
+                               bool reset_hist) {
+    (void)qkvz; (void)ba; (void)conv_w; (void)hist_in; (void)hist_out; (void)dt; (void)a;
+    (void)qn; (void)kn; (void)v_conv; (void)beta; (void)gate;
+    (void)M; (void)qkv_stride; (void)qkv_dim; (void)z_dim; (void)conv_channels;
+    (void)n_k; (void)n_v; (void)S; (void)d_conv; (void)eps; (void)reset_hist;
+}
+void kernel_gdn_wy_state_update_f32(float* state, const float* qn, const float* kn,
+                                    const float* v_conv, const float* gate, const float* beta,
+                                    float* attn_out, int M, int n_v, int n_k, int S,
+                                    bool reset_state) {
+    (void)state; (void)qn; (void)kn; (void)v_conv; (void)gate; (void)beta;
+    (void)attn_out; (void)M; (void)n_v; (void)n_k; (void)S; (void)reset_state;
+}
+void kernel_gdn_wy_state_update_f16_state(std::uint16_t* state_f16, const float* qn, const float* kn,
+                                          const float* v_conv, const float* gate, const float* beta,
+                                          float* attn_out, int M, int n_v, int n_k, int S,
+                                          bool reset_state) {
+    (void)state_f16; (void)qn; (void)kn; (void)v_conv; (void)gate; (void)beta;
+    (void)attn_out; (void)M; (void)n_v; (void)n_k; (void)S; (void)reset_state;
+}
+void kernel_gdn_norm_gate_batch_f16(const float* oh, const float* z_base, int z_stride,
+                                    const float* norm, std::uint16_t* out_f16,
+                                    int M, int n_v, int S, float eps) {
+    (void)oh; (void)z_base; (void)z_stride; (void)norm; (void)out_f16;
+    (void)M; (void)n_v; (void)S; (void)eps;
+}
+void kernel_qsa_copy_idx_raw(const float* idx_kraw, float* idx_raw_cache,
+                             int M, std::size_t pos0, int idx_dim) {
+    (void)idx_kraw; (void)idx_raw_cache; (void)M; (void)pos0; (void)idx_dim;
+}
+void kernel_qsa_pool_batch_f32(const float* idx_raw_cache, float* idx_pool_cache,
+                               const float* idx_k_norm,
+                               std::size_t pos0, int M, int idx_dim, int kpool,
+                               int rope_dim, float rope_theta, float rms_eps) {
+    (void)idx_raw_cache; (void)idx_pool_cache; (void)idx_k_norm; (void)pos0; (void)M;
+    (void)idx_dim; (void)kpool; (void)rope_dim; (void)rope_theta; (void)rms_eps;
+}
+void kernel_qsa_norm_rope_batch_f32(const float* idx_q_raw, float* idx_q_norm_out,
+                                    const float* qgate, float* qnorm_q, float* gate_q,
+                                    const float* kcur, float* knorm_k,
+                                    const float* idx_q_norm_w,
+                                    const float* attn_q_norm, const float* attn_k_norm,
+                                    int M, std::size_t pos0,
+                                    int n_heads, int n_kv, int hd,
+                                    int idx_h, int idx_dim, int rope_dim,
+                                    float rope_theta, float rms_eps) {
+    (void)idx_q_raw; (void)idx_q_norm_out; (void)qgate; (void)qnorm_q; (void)gate_q;
+    (void)kcur; (void)knorm_k; (void)idx_q_norm_w; (void)attn_q_norm; (void)attn_k_norm;
+    (void)M; (void)pos0; (void)n_heads; (void)n_kv; (void)hd; (void)idx_h; (void)idx_dim;
+    (void)rope_dim; (void)rope_theta; (void)rms_eps;
+}
+void kernel_qsa_index_topk_mask_batch_f32(const float* idx_q_norm, const float* idx_pool_cache,
+                                          std::uint8_t* keep_mask_out, float* scores_scratch,
+                                          int M, std::size_t pos0,
+                                          std::size_t max_tok, std::size_t max_pool,
+                                          int idx_h, int idx_dim, int kpool, int top_k) {
+    (void)idx_q_norm; (void)idx_pool_cache; (void)keep_mask_out; (void)scores_scratch;
+    (void)M; (void)pos0; (void)max_tok; (void)max_pool; (void)idx_h; (void)idx_dim;
+    (void)kpool; (void)top_k;
+}
+void kernel_qsa_attention_batch_f32(float* kcache, float* vcache, std::size_t max_tok,
+                                    const float* q_norm, const float* k_new, const float* v_new,
+                                    const float* gate_q, const std::uint8_t* keep_mask,
+                                    std::uint16_t* out_gated_f16,
+                                    int M, std::size_t pos0,
+                                    int n_heads, int n_kv, int hd) {
+    (void)kcache; (void)vcache; (void)max_tok; (void)q_norm; (void)k_new; (void)v_new;
+    (void)gate_q; (void)keep_mask; (void)out_gated_f16; (void)M; (void)pos0;
+    (void)n_heads; (void)n_kv; (void)hd;
+}
+void kernel_ple_post_batch_f32(const float* key, const float* value,
+                               const float* hist_in, float* hist_out,
+                               const float* norm_key, const float* norm_query,
+                               const float* norm_conv, const float* conv_w,
+                               float* res_hc, float* gated_scratch, float* normed_scratch,
+                               int M, int hc, int embd, float eps, int ngram, int kern,
+                               bool reset_hist) {
+    (void)key; (void)value; (void)hist_in; (void)hist_out; (void)norm_key; (void)norm_query;
+    (void)norm_conv; (void)conv_w; (void)res_hc; (void)gated_scratch; (void)normed_scratch;
+    (void)M; (void)hc; (void)embd; (void)eps; (void)ngram; (void)kern; (void)reset_hist;
+}
+void kernel_swiglu_f32_to_f16(const float* gate, const float* up, std::uint16_t* out_f16, std::size_t n) {
+    (void)gate; (void)up; (void)out_f16; (void)n;
+}
+void kernel_moe_shexp_share_batch_f32(const float* x_f32, const float* gate_inp,
+                                      float* share, int M, int embd) {
+    (void)x_f32; (void)gate_inp; (void)share; (void)M; (void)embd;
+}
+void kernel_moe_router_batch_f32(const float* logits, const std::uint32_t* slot_table,
+                                 float lam, int prot,
+                                 std::uint32_t* out_ids, float* out_w,
+                                 int M, int n_exp, int n_used) {
+    (void)logits; (void)slot_table; (void)lam; (void)prot; (void)out_ids; (void)out_w;
+    (void)M; (void)n_exp; (void)n_used;
+}
+void kernel_moe_gather_pad_f16(const std::uint16_t* x_f16, const std::int32_t* grp_tok_ids,
+                               std::uint16_t* dst_f16, int n_pad_rows, int embd) {
+    (void)x_f16; (void)grp_tok_ids; (void)dst_f16; (void)n_pad_rows; (void)embd;
+}
+void kernel_moe_grouped_gate_up_swiglu_f16(const std::int32_t* x_q8_tile,
+                                           const float* x_q8_scales,
+                                           const std::uint32_t* grp_desc,
+                                           const std::int32_t* grp_tok_ids,
+                                           const std::uint32_t* tile_to_grp,
+                                           std::uint16_t* act_f16,
+                                           int total_tiles, int embd, int ffn) {
+    (void)x_q8_tile; (void)x_q8_scales; (void)grp_desc; (void)grp_tok_ids;
+    (void)tile_to_grp; (void)act_f16; (void)total_tiles; (void)embd; (void)ffn;
+}
+void kernel_moe_grouped_down_f32(const std::int32_t* act_q8_tile,
+                                 const float* act_q8_scales,
+                                 const std::uint32_t* grp_desc,
+                                 const std::int32_t* grp_tok_ids,
+                                 const std::uint32_t* tile_to_grp,
+                                 float* down_rows,
+                                 int total_tiles, int embd, int ffn) {
+    (void)act_q8_tile; (void)act_q8_scales; (void)grp_desc; (void)grp_tok_ids;
+    (void)tile_to_grp; (void)down_rows; (void)total_tiles; (void)embd; (void)ffn;
+}
+void kernel_moe_grouped_tail_gemv_f16(const std::uint16_t* x_f16,
+                                      const std::uint32_t* grp_desc,
+                                      const std::uint32_t* tail_meta,
+                                      std::uint16_t* act_f16,
+                                      float* down_rows,
+                                      int n_items, int embd, int ffn) {
+    (void)x_f16; (void)grp_desc; (void)tail_meta; (void)act_f16; (void)down_rows;
+    (void)n_items; (void)embd; (void)ffn;
+}
+void kernel_moe_down_reduce_f32(const float* down_rows, const std::int32_t* tok_slot_rows,
+                                const float* sel_w, float* moe_out,
+                                int M, int n_used, int embd) {
+    (void)down_rows; (void)tok_slot_rows; (void)sel_w; (void)moe_out;
+    (void)M; (void)n_used; (void)embd;
+}
+void kernel_moe_scatter_weighted_f32(const float* down_f32, const std::int32_t* tok_ids,
+                                     const float* tok_w, float* moe_out,
+                                     int n_rows, int embd) {
+    (void)down_f32; (void)tok_ids; (void)tok_w; (void)moe_out; (void)n_rows; (void)embd;
+}
+void kernel_moe_chunk_combine_hc_f32(const float* moe_out, const float* sh_down,
+                                     const float* share, const float* inject,
+                                     float* res_hc, int M, int hc, int embd) {
+    (void)moe_out; (void)sh_down; (void)share; (void)inject; (void)res_hc; (void)M; (void)hc; (void)embd;
+}
+void kernel_cast_f32_to_f16(const float* src, std::uint16_t* dst, std::size_t n) {
+    (void)src; (void)dst; (void)n;
+}
+void kernel_cast_f16_to_f32(const std::uint16_t* src, float* dst, std::size_t n) {
+    (void)src; (void)dst; (void)n;
+}
+
 void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max_tok,
                                    const float* q_norm, const float* k_new, const float* v_new,
                                    const float* gate_q, const std::uint8_t* keep_mask,

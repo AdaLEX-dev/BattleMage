@@ -1,6 +1,6 @@
 # Battlemage Master Roadmap: `v0.9.0 → v1.2.0` (Qwen4-35B-A3B Focus)
 
-> **Status:** `v0.9.5` (Phase 2 — Zero-Sync + Command-Graph Decode Pipeline) is verified on Arc B580 (`experimental`). Phase 3 (`v1.0.0`) is next.
+> **Status:** `v0.9.7` (Stage 2 Chunked W4A8 XMX Prefill) is verified on Arc B580 (`experimental`), following `v0.9.6` Phase A (`123.26 tok/s` warm decode). 4K needle-in-haystack prefill reached `382.3 tok/s` (`9.94 s` TTFT, exact retrieval, `4.45 GiB` peak host RAM). XMX GDN WY, XMX/FP16 QSA FlashAttention, and copy-free MoE spillover DMA are next to reach 1,000+ tok/s prefill. Phase C (`v1.0.0`) follows.
 
 ---
 
@@ -25,6 +25,8 @@
 | **LocalMaxxer** *(user target benchmark)* | ~41 tok/s *(surpassed!)* | — | Usage-weighted residency bias inspired `BATTLEMAGE_MOE_CBIAS` |
 | **Battlemage `v0.9.0`** *(verified, Arc B580)* | **96.2 tok/s peak / 54.2 warm 40t / 47.0 long 96t** | **10.8–33.0 tok/s** | Startup `~42 s → ~7.3–10.8 s` (cache); TTFT `12 s → 188–209 ms`; `-5 GB RAM`; 4-tier spillover + `.bmgq4` caches; 8/8 CPU & 10/10 SYCL tests |
 | **Battlemage `v0.9.5`** *(verified, Arc B580)* | **113.1–113.3 tok/s warm 16t / 88.4 tok/s 40t / 67.9 tok/s chat** | **35.3 tok/s (96t, 297 misses)** | Zero-sync `SYCL command_graph`, lean HC3 (+8.8 tok/s), GPU router + `dyn_hc` `ROWS_PER_SG=2`, FP16 GDN, 2-stage GPU argmax, cached `PrefetchVirtualMemory` PLE, double-buffered warm-fill (4.50–4.77 s); 8/8 CPU & 10/10 SYCL tests |
+| **Battlemage `v0.9.6`** *(verified, Arc B580)* | **123.26 tok/s warm 16t (peak 128.32)** | — | Split-graph PLE overlap (+4.24 tok/s), ping-pong dual-bank GDN/PLE state, `K_SPLITS=8` HC `wd` (-26%), JSON bench + subprofile; 8/8 CPU & 10/10 SYCL tests |
+| **Battlemage `v0.9.7`** *(verified, Arc B580)* | **123+ tok/s warm 16t** | **382.3 tok/s 4K** (9.94 s TTFT) / **281.5** 2K / **194.3** 512 | Stage 2 chunked W4A8 prefill, grouped XMX MoE, WY GDN parity `< 7e-9`, 4K needle exact retrieval (`COBALT-HERON-4827.`), <= 4.45 GiB RAM; 8/8 CPU & 10/10 SYCL tests |
 | **Battlemage `v1.0.0`** *(planned)* | target **150–185 tok/s** | — | `BMG-Q3` SOA expert arena (~6,700+ VRAM slots) + entropy-aware `LocalMaxxer++` |
 | **Battlemage `v1.0.5`** *(planned)* | target **200–300+ tok/s** | — | Native `blk.40` MTP + suffix n-gram + W4A8 verify |
 
@@ -67,9 +69,9 @@ Plan:
 - [ ] Multi-token **low-M (`m=2..8`) W4A8 `s4×s8` XMX verify** kernel (reads weights once across draft tokens).
 - [ ] **Zero-copy GDN verify commit** (snapshot/rollback delta state on partial rejection without copying 60 MB).
 
-### Phase 5 — `v1.1.0`: Chunked XMX Prefill & Long Context *(Target: 2,500–5,000+ tok/s pp; 128K–1M ctx)*
-- [ ] **Chunked WY-representation GDN prefill** on Xe2 XMX.
-- [ ] **Token-sorted grouped MoE XMX prefill** (batches all tokens routing to the same expert into one GEMM).
+### Phase 5 — `v1.1.0`: Chunked XMX Prefill & Long Context *(Target: 1,000–2,000+ tok/s pp; 128K–1M ctx)*
+- [x] Chunked W4A8 XMX dense prefill pipeline + WY GDN parity (`out_err < 7e-9`, `state_err < 7e-8`), token-sorted grouped ESIMD W4A8 MoE + batched tail GEMV, 4K needle exact retrieval (`v0.9.7`).
+- [ ] XMX-accelerated WY GDN matmuls, XMX/FP16 FlashAttention QSA, copy-free spillover DMA into MoE staging.
 - [ ] **Quantized paged QSA KV (`KV-Q8` / `KV-K8V4`)** + pinned RAM overflow for **128K VRAM / 1M RAM context**.
 
 ### Phase 6 — `v1.2.0`: Serving, `.bmg` Native Bundle & Ecosystem
