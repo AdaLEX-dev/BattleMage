@@ -391,6 +391,24 @@ void Qwen4CpuEngine::set_linear_backend(Qwen4LinearBackend* backend) {
     }
 }
 
+void Qwen4CpuEngine::get_backend_stats(Qwen4BackendStats& out) const {
+    out = Qwen4BackendStats{};
+    if (backend_) backend_->get_stats(out);
+}
+
+void Qwen4CpuEngine::get_backend_subprofile(Qwen4Subprofile& out) const {
+    out = Qwen4Subprofile{};
+    if (backend_) backend_->get_subprofile(out);
+}
+
+void Qwen4CpuEngine::reset_backend_subprofile() {
+    if (backend_) backend_->reset_subprofile();
+}
+
+void Qwen4CpuEngine::drain_backend_promotions() {
+    if (backend_) backend_->drain_promotions();
+}
+
 bool Qwen4CpuEngine::load_layer(int il, LayerWeights& lw, bool verbose) const {
     const std::string p = "blk." + std::to_string(il) + ".";
     auto need_vec = [&](const std::string& name, std::vector<float>& out) -> bool {
@@ -1617,28 +1635,29 @@ bool Qwen4CpuEngine::forward_token_impl(int seq_id, std::int32_t token,
             }
         }
         if (can_replay || (can_capture && layers_ready)) {
-            bool ple_ok = true;
-            if (backend_->ple_gpu_enabled() && !cfg_.ple_layers.empty()) {
-                const int n_heads_ple = static_cast<int>(cfg_.ple_n_heads);
-                const int hd_ple = static_cast<int>(cfg_.ple_head_dim);
-                std::vector<std::int64_t> rows;
-                compute_ple_rows(st, token, rows);
-                std::vector<float> ple_emb(static_cast<std::size_t>(n_heads_ple) * static_cast<std::size_t>(hd_ple));
-                if (!backend_->ple_gather_emb(rows.data(), n_heads_ple, hd_ple, ple_emb.data())) {
-                    ple_ok = false;
-                } else {
+            if (can_replay && backend_->ple_overlap_enabled() && backend_->ple_gpu_enabled() &&
+                !cfg_.ple_layers.empty() && backend_->graph_has_ple_split(want_argmax)) {
+                if (backend_->graph_prepare_token(emb.data(), hc, embd, pos) &&
+                    backend_->graph_launch_pre_ple(want_argmax)) {
+                    // CPU gathers PLE n-gram rows straight into pinned staging WHILE GPU executes Layer 0.
+                    bool ple_ok = true;
+                    const int n_heads_ple = static_cast<int>(cfg_.ple_n_heads);
+                    const int hd_ple = static_cast<int>(cfg_.ple_head_dim);
+                    compute_ple_rows(st, token, ple_rows_scratch_);
                     for (std::int64_t pl : cfg_.ple_layers) {
-                        if (!backend_->graph_set_ple_input(static_cast<int>(pl), ple_emb.data(), ple_emb.size())) {
+                        if (!backend_->ple_gather_emb_to_pinned(
+                                static_cast<int>(pl), ple_rows_scratch_.data(), n_heads_ple, hd_ple)) {
                             ple_ok = false;
                             break;
                         }
                     }
-                }
-            }
-            if (ple_ok && backend_->graph_prepare_token(emb.data(), hc, embd, pos)) {
-                if (can_replay) {
+                    if (!ple_ok) {
+                        backend_->restore_recurrent_state();
+                        graph_cooldown_ = 3;
+                        goto run_eager;
+                    }
                     bool had_miss = false;
-                    if (backend_->graph_launch_and_wait(want_argmax, had_miss)) {
+                    if (backend_->graph_launch_post_ple_and_wait(want_argmax, had_miss)) {
                         if (!had_miss) {
                             finish_graph_output();
                             return true;
@@ -1647,9 +1666,37 @@ bool Qwen4CpuEngine::forward_token_impl(int seq_id, std::int32_t token,
                         graph_cooldown_ = 3;
                         goto run_eager;
                     }
-                } else if (backend_->graph_begin_capture(want_argmax, moe_lam, moe_prot,
-                                                         hc, embd, hc_lr, vocab, pos)) {
-                    recording_this_token = true;
+                }
+            } else {
+                bool ple_ok = true;
+                if (backend_->ple_gpu_enabled() && !cfg_.ple_layers.empty()) {
+                    const int n_heads_ple = static_cast<int>(cfg_.ple_n_heads);
+                    const int hd_ple = static_cast<int>(cfg_.ple_head_dim);
+                    compute_ple_rows(st, token, ple_rows_scratch_);
+                    for (std::int64_t pl : cfg_.ple_layers) {
+                        if (!backend_->ple_gather_emb_to_pinned(
+                                static_cast<int>(pl), ple_rows_scratch_.data(), n_heads_ple, hd_ple)) {
+                            ple_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (ple_ok && backend_->graph_prepare_token(emb.data(), hc, embd, pos)) {
+                    if (can_replay) {
+                        bool had_miss = false;
+                        if (backend_->graph_launch_and_wait(want_argmax, had_miss)) {
+                            if (!had_miss) {
+                                finish_graph_output();
+                                return true;
+                            }
+                            backend_->restore_recurrent_state();
+                            graph_cooldown_ = 3;
+                            goto run_eager;
+                        }
+                    } else if (backend_->graph_begin_capture(want_argmax, moe_lam, moe_prot,
+                                                             hc, embd, hc_lr, vocab, pos)) {
+                        recording_this_token = true;
+                    }
                 }
             }
         }
@@ -1712,6 +1759,13 @@ run_eager:
 
         const std::string lpfx = "blk." + std::to_string(il) + ".";
         if (lw.is_ple) {
+            if (recording_this_token && il > 0 && backend_ && backend_->ple_overlap_enabled()) {
+                if (!backend_->graph_split_before_ple(il) && !backend_->graph_is_recording()) {
+                    recording_this_token = false;
+                    backend_->graph_invalidate();
+                    return false;
+                }
+            }
             const double t0 = timing ? now_ms() : 0.0;
             bool ple_done = false;
             if (backend_ && backend_->ple_gpu_enabled()) {
@@ -1720,7 +1774,9 @@ run_eager:
                 const int ngram = static_cast<int>(cfg_.ple_ngram_size);
                 bool have_emb = recording_this_token;
                 if (!have_emb) {
+                    const double tr0 = (backend_ && backend_->subprofile_enabled() && pos >= 4) ? now_ms() : 0.0;
                     compute_ple_rows(st, token, ple_rows_buf);
+                    if (tr0 > 0.0) backend_->add_ple_rows_ms(now_ms() - tr0);
                     ple_emb_buf.resize(static_cast<std::size_t>(n_heads_ple) * static_cast<std::size_t>(hd_ple));
                     have_emb = backend_->ple_gather_emb(ple_rows_buf.data(), n_heads_ple, hd_ple, ple_emb_buf.data());
                 }
@@ -2027,6 +2083,13 @@ run_eager:
         if (!backend_->graph_end_capture()) {
             if (force_safe) backend_->set_force_safe_moe(false);
             return false;
+        }
+        if (backend_->graph_needs_second_bank_capture(want_argmax)) {
+            if (backend_->graph_begin_second_bank_capture(want_argmax, moe_lam, moe_prot,
+                                                          hc, embd, hc_lr, vocab, pos)) {
+                recording_this_token = true;
+                goto run_eager;
+            }
         }
         recording_this_token = false;
         bool had_miss = false;

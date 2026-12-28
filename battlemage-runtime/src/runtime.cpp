@@ -1951,6 +1951,10 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
     last_prefill_ms_ = 0.0;
     last_decode_ms_ = 0.0;
     last_decode_tokens_ = 0;
+    last_prompt_tokens_ = tokens.size();
+    last_decode_step_ms_.clear();
+    last_decode_step_ms_.reserve(static_cast<std::size_t>(max_new_tokens));
+    if (qwen4_engine_) qwen4_engine_->reset_backend_subprofile();
 
     const std::size_t shared = reuse_prefix_cache(seq_id, tokens);
     std::string full_output;
@@ -2007,6 +2011,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
             last_prefill_ms_ = step_ms;
         } else {
             last_decode_ms_ += step_ms;
+            last_decode_step_ms_.push_back(step_ms);
             ++last_decode_tokens_;
         }
 
@@ -2042,6 +2047,22 @@ std::string Runtime::chat(const std::string& user_prompt, const std::string& sys
     }
     std::string formatted = tokenizer_->format_chat_prompt(system_prompt, user_prompt);
     return generate_stream(formatted, max_new_tokens, params, nullptr);
+}
+
+bool Runtime::get_qwen4_stats(Qwen4BackendStats& out) const {
+    if (!qwen4_engine_ || !qwen4_engine_->has_backend()) return false;
+    qwen4_engine_->get_backend_stats(out);
+    return true;
+}
+
+bool Runtime::get_qwen4_subprofile(Qwen4Subprofile& out) const {
+    if (!qwen4_engine_ || !qwen4_engine_->has_backend()) return false;
+    qwen4_engine_->get_backend_subprofile(out);
+    return true;
+}
+
+void Runtime::drain_backend_promotions() {
+    if (qwen4_engine_) qwen4_engine_->drain_backend_promotions();
 }
 
 } // namespace battlemage

@@ -12,6 +12,32 @@
 
 namespace battlemage {
 
+struct Qwen4BackendStats {
+    std::size_t vram_hits = 0, spill_hits = 0, disk_hits = 0;
+    std::size_t cpu_misses = 0, promotes = 0, swaps = 0;
+    double free_vram_mb = 0.0, vram_usage_mb = 0.0, vram_budget_mb = 0.0;
+};
+
+struct Qwen4Subprofile {
+    std::size_t tokens_profiled = 0; // decode tokens with pos >= 4
+    // PLE (Layer 1)
+    double ple_rows_ms = 0.0, ple_prefetch_ms = 0.0, ple_dequant_ms = 0.0;
+    double ple_h2d_f16_ms = 0.0, ple_key_val_ms = 0.0, ple_post_ms = 0.0;
+    // FFN (40 layers summed)
+    double ffn_hc_mix_ms = 0.0, ffn_hc_xn_ms = 0.0, ffn_hc_wd_ms = 0.0, ffn_hc_wu_ms = 0.0;
+    double ffn_router_gemv_ms = 0.0, ffn_router_topk_ms = 0.0;
+    double ffn_moe_p1_ms = 0.0, ffn_moe_p2_ms = 0.0, ffn_moe_miss_ms = 0.0;
+    // QSA (10 layers summed)
+    double qsa_hc_mix_ms = 0.0, qsa_proj_idx_ms = 0.0, qsa_proj_qkv_ms = 0.0;
+    double qsa_prep_norm_ms = 0.0, qsa_indexer_topk_ms = 0.0;
+    double qsa_attn_ms = 0.0, qsa_wo_combine_ms = 0.0;
+    // GDN (30 layers summed)
+    double gdn_hc_mix_ms = 0.0, gdn_proj_ms = 0.0, gdn_prep_ms = 0.0;
+    double gdn_state_ms = 0.0, gdn_norm_gate_ms = 0.0, gdn_out_combine_ms = 0.0;
+    // LM + graph snapshot
+    double lm_hc_mix_ms = 0.0, lm_head_ms = 0.0, lm_argmax_ms = 0.0, graph_snap_ms = 0.0;
+};
+
 // Optional GPU (or other) acceleration backend for Qwen4 linear projections.
 // Weights are identified either by GGUF tensor name (non-expert matrices) or by
 // (layer, expert, kind) for routed experts (kind: 0=gate, 1=up, 2=down).
@@ -197,11 +223,35 @@ public:
         had_miss = false;
         return false;
     }
+    // Split-graph PLE overlap hooks: execute Layer 0..pl-1 on GPU while CPU gathers PLE rows.
+    virtual bool ple_overlap_enabled() const { return false; }
+    virtual bool graph_split_before_ple(int /*il*/) { return false; }
+    virtual bool graph_has_ple_split(bool /*argmax_mode*/) const { return false; }
+    virtual bool graph_launch_pre_ple(bool /*argmax_mode*/) { return false; }
+    virtual bool graph_launch_post_ple_and_wait(bool /*argmax_mode*/, bool& had_miss) {
+        had_miss = false;
+        return false;
+    }
+    virtual bool ple_gather_emb_to_pinned(int /*il*/, const std::int64_t* /*rows*/,
+                                          int /*n_heads*/, int /*head_dim*/) { return false; }
+    // Ping-pong dual-bank capture hooks (pre-captures opposite bank before first replay).
+    virtual bool graph_needs_second_bank_capture(bool /*argmax_mode*/) const { return false; }
+    virtual bool graph_begin_second_bank_capture(bool /*argmax_mode*/, float /*lam*/, int /*prot*/,
+                                                 int /*hc*/, int /*embd*/, int /*hc_lr*/, int /*vocab*/,
+                                                 std::int64_t /*pos*/) { return false; }
     virtual void graph_commit_usage() {}
     virtual void graph_invalidate() {}
     virtual void mark_graph_buffers_warmed() {}
     virtual const float* graph_last_logits(std::size_t* /*n*/) const { return nullptr; }
     virtual std::int32_t graph_last_argmax() const { return -1; }
+
+    // Telemetry & internal sub-profiling (zero overhead when subprofile_enabled() == false).
+    virtual void get_stats(Qwen4BackendStats& /*out*/) const {}
+    virtual bool subprofile_enabled() const { return false; }
+    virtual void get_subprofile(Qwen4Subprofile& /*out*/) const {}
+    virtual void reset_subprofile() {}
+    virtual void add_ple_rows_ms(double /*ms*/) {}
+    virtual void drain_promotions() {}
 };
 
 // Complete CPU reference implementation for Qwen4 (qwen4exp) inference:
@@ -244,6 +294,10 @@ public:
     const Qwen4Config& config() const { return cfg_; }
     void set_linear_backend(Qwen4LinearBackend* backend);
     bool has_backend() const { return backend_ != nullptr; }
+    void get_backend_stats(Qwen4BackendStats& out) const;
+    void get_backend_subprofile(Qwen4Subprofile& out) const;
+    void reset_backend_subprofile();
+    void drain_backend_promotions();
 
 private:
     struct LayerWeights;
@@ -306,6 +360,7 @@ private:
     bool timing_enabled_ = false;
     bool use_gpu_argmax_ = true;
     int graph_cooldown_ = 0; // adaptive hysteresis: eager tokens left after a graph miss
+    std::vector<std::int64_t> ple_rows_scratch_;
 };
 
 } // namespace battlemage

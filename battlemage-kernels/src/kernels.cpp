@@ -940,18 +940,20 @@ void kernel_moe_native_f16(const std::uint16_t* x_f16,
 void kernel_gdn_state_update_f32(float* state, const float* q, const float* k, const float* v,
                                  const float* gate, const float* beta, float* out_rows,
                                  std::size_t n_v, std::size_t n_k, std::size_t S,
-                                 bool reset_state, const std::int32_t* reset_flag_dev) {
+                                 bool reset_state, const std::int32_t* reset_flag_dev,
+                                 float* state_out) {
     (void)state; (void)q; (void)k; (void)v; (void)gate; (void)beta; (void)out_rows;
-    (void)n_v; (void)n_k; (void)S; (void)reset_state; (void)reset_flag_dev;
+    (void)n_v; (void)n_k; (void)S; (void)reset_state; (void)reset_flag_dev; (void)state_out;
 }
 
 void kernel_gdn_state_update_f16_state(std::uint16_t* state_f16, const float* q, const float* k,
                                        const float* v, const float* gate, const float* beta,
                                        float* out_rows, std::size_t n_v, std::size_t n_k,
                                        std::size_t S, bool reset_state,
-                                       const std::int32_t* reset_flag_dev) {
+                                       const std::int32_t* reset_flag_dev,
+                                       std::uint16_t* state_f16_out) {
     (void)state_f16; (void)q; (void)k; (void)v; (void)gate; (void)beta; (void)out_rows;
-    (void)n_v; (void)n_k; (void)S; (void)reset_state; (void)reset_flag_dev;
+    (void)n_v; (void)n_k; (void)S; (void)reset_state; (void)reset_flag_dev; (void)state_f16_out;
 }
 
 void kernel_gdn_norm_gate_f16(const float* oh, const float* z, const float* norm,
@@ -997,10 +999,11 @@ void kernel_gdn_prep_f32(const float* qkvz, const float* ba, const float* conv_w
                          float* qn, float* kn, float* v_conv, float* beta, float* gate,
                          int qkv_dim, int z_dim, int conv_channels, int n_k, int n_v,
                          int S, int d_conv, float eps, bool reset_hist,
-                         const std::int32_t* reset_flag_dev) {
+                         const std::int32_t* reset_flag_dev, float* hist_out) {
     (void)qkvz; (void)ba; (void)conv_w; (void)hist; (void)dt; (void)a; (void)qn; (void)kn;
     (void)v_conv; (void)beta; (void)gate; (void)qkv_dim; (void)z_dim; (void)conv_channels;
     (void)n_k; (void)n_v; (void)S; (void)d_conv; (void)eps; (void)reset_hist; (void)reset_flag_dev;
+    (void)hist_out;
 }
 
 void kernel_moe_bmg_q4_f16(const std::uint16_t* x_f16,
@@ -1126,6 +1129,10 @@ void kernel_moe_bmg_q4_f16_dyn_hc(const std::uint16_t* x_f16,
     (void)res_hc; (void)inject; (void)max_exp; (void)embd; (void)ffn; (void)hc;
 }
 
+void set_moe_dyn_hc_subprofile_sinks(double* p1_ms_acc, double* p2_ms_acc) {
+    (void)p1_ms_acc; (void)p2_ms_acc;
+}
+
 void kernel_qsa_prep_norm_f32(const float* idx_kraw, float* idx_raw_cache,
                               const float* idx_q_raw, float* idx_q_norm_out,
                               const float* qgate, float* qnorm_q, float* gate_q,
@@ -1161,11 +1168,12 @@ void kernel_ple_post_f32(const float* key, const float* value,
                          float* res_hc, float* gated_scratch, float* normed_scratch,
                          int hc, int embd, float eps,
                          int ngram, int kern, int first_token,
-                         const std::int32_t* first_tok_dev) {
+                         const std::int32_t* first_tok_dev,
+                         float* ple_hist_out) {
     (void)key; (void)value; (void)ple_hist; (void)norm_key; (void)norm_query;
     (void)norm_conv; (void)conv_w; (void)res_hc; (void)gated_scratch; (void)normed_scratch;
     (void)hc; (void)embd; (void)eps; (void)ngram; (void)kern; (void)first_token;
-    (void)first_tok_dev;
+    (void)first_tok_dev; (void)ple_hist_out;
 }
 
 void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max_tok,

@@ -130,6 +130,11 @@ public:
     double last_prefill_ms() const { return last_prefill_ms_; }
     double last_decode_ms() const { return last_decode_ms_; }
     std::size_t last_decode_tokens() const { return last_decode_tokens_; }
+    std::size_t last_prompt_tokens() const { return last_prompt_tokens_; }
+    const std::vector<double>& last_decode_step_ms() const { return last_decode_step_ms_; }
+    bool get_qwen4_stats(Qwen4BackendStats& out) const;
+    bool get_qwen4_subprofile(Qwen4Subprofile& out) const;
+    void drain_backend_promotions();
 
 private:
     struct GPUModelWeights;
@@ -173,6 +178,8 @@ private:
     double last_prefill_ms_ = 0.0;
     double last_decode_ms_ = 0.0;
     std::size_t last_decode_tokens_ = 0;
+    std::size_t last_prompt_tokens_ = 0;
+    std::vector<double> last_decode_step_ms_;
 
     bool ensure_gpu_weights();
     bool ensure_kv_cache();

@@ -91,6 +91,16 @@ public:
     bool graph_prepare_token(const float* emb, int hc, int embd, std::int64_t pos) override;
     bool graph_set_ple_input(int il, const float* emb, std::size_t n_floats) override;
     bool graph_launch_and_wait(bool argmax_mode, bool& had_miss) override;
+    bool ple_overlap_enabled() const override;
+    bool graph_split_before_ple(int il) override;
+    bool graph_has_ple_split(bool argmax_mode) const override;
+    bool graph_launch_pre_ple(bool argmax_mode) override;
+    bool graph_launch_post_ple_and_wait(bool argmax_mode, bool& had_miss) override;
+    bool ple_gather_emb_to_pinned(int il, const std::int64_t* rows,
+                                  int n_heads, int head_dim) override;
+    bool graph_needs_second_bank_capture(bool argmax_mode) const override;
+    bool graph_begin_second_bank_capture(bool argmax_mode, float lam, int prot, int hc, int embd,
+                                         int hc_lr, int vocab, std::int64_t pos) override;
     void graph_commit_usage() override;
     void graph_invalidate() override;
     void mark_graph_buffers_warmed() override;
@@ -122,6 +132,13 @@ public:
     bool expert_ffn_layer(int il, const std::vector<int>& experts,
                           const std::vector<float>& weights, const float* x,
                           float* acc_out, int embd, int n_ff) override;
+
+    void get_stats(Qwen4BackendStats& out) const override;
+    bool subprofile_enabled() const override;
+    void get_subprofile(Qwen4Subprofile& out) const override;
+    void reset_subprofile() override;
+    void add_ple_rows_ms(double ms) override;
+    void drain_promotions() override;
 
     std::size_t resident_bytes() const;
     std::size_t expert_cache_bytes() const;

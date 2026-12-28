@@ -336,20 +336,23 @@ void kernel_gdn_prep_f32(const float* qkvz, const float* ba, const float* conv_w
                          float* qn, float* kn, float* v_conv, float* beta, float* gate,
                          int qkv_dim, int z_dim, int conv_channels, int n_k, int n_v,
                          int S, int d_conv, float eps, bool reset_hist = false,
-                         const std::int32_t* reset_flag_dev = nullptr);
+                         const std::int32_t* reset_flag_dev = nullptr,
+                         float* hist_out = nullptr);
 
-// Gated DeltaNet recurrent state update (fused single-pass, in-place on device fp32 state).
+// Gated DeltaNet recurrent state update (fused single-pass; out-of-place when state_out != nullptr).
 void kernel_gdn_state_update_f32(float* state, const float* q, const float* k, const float* v,
                                  const float* gate, const float* beta, float* out_rows,
                                  std::size_t n_v, std::size_t n_k, std::size_t S,
-                                 bool reset_state, const std::int32_t* reset_flag_dev = nullptr);
+                                 bool reset_state, const std::int32_t* reset_flag_dev = nullptr,
+                                 float* state_out = nullptr);
 
 // Gated DeltaNet recurrent state update with FP16 storage + FP32 delta-rule math (halves VRAM & bandwidth).
 void kernel_gdn_state_update_f16_state(std::uint16_t* state_f16, const float* q, const float* k,
                                        const float* v, const float* gate, const float* beta,
                                        float* out_rows, std::size_t n_v, std::size_t n_k,
                                        std::size_t S, bool reset_state,
-                                       const std::int32_t* reset_flag_dev = nullptr);
+                                       const std::int32_t* reset_flag_dev = nullptr,
+                                       std::uint16_t* state_f16_out = nullptr);
 
 // BMG-Q4 MoE expert FFN on device (fast packed INT4 group-32 layout):
 // `desc` has 16 u32 per selected expert:
@@ -472,6 +475,8 @@ void kernel_moe_bmg_q4_f16_dyn_hc(const std::uint16_t* x_f16,
                                   const float* inject,
                                   std::size_t max_exp, std::size_t embd, std::size_t ffn,
                                   int hc);
+// Optional internal sub-profiling sinks (zero overhead when nullptr).
+void set_moe_dyn_hc_subprofile_sinks(double* p1_ms_acc, double* p2_ms_acc);
 
 // GPU QSA prep: RMSNorm + IMROPE on qgate->(qnorm, gate_q), kcur->knorm, idx_q; writes
 // idx_kraw into idx_raw_cache[pos]; if (pos+1)%kpool==0, pools + norms + ropes new block.
@@ -505,7 +510,8 @@ void kernel_ple_post_f32(const float* key, const float* value,
                          float* res_hc, float* gated_scratch, float* normed_scratch,
                          int hc, int embd, float eps,
                          int ngram, int kern, int first_token,
-                         const std::int32_t* first_tok_dev = nullptr);
+                         const std::int32_t* first_tok_dev = nullptr,
+                         float* ple_hist_out = nullptr);
 
 // GPU greedy argmax: reads logits[vocab], writes 1 int32 token id to `out_id_dev`.
 void kernel_argmax_f32_single(const float* logits, std::int32_t* out_id_dev, std::size_t vocab);

@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iomanip>
 #include <iostream>
 #include <list>
 #include <map>
@@ -37,11 +38,57 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <dxgi1_4.h>
 #endif
 
 namespace battlemage {
 
 namespace {
+
+inline double subprof_now_ms() {
+    return std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now().time_since_epoch()).count();
+}
+
+void query_dxgi_vram_mb(double& free_mb, double& usage_mb, double& budget_mb) {
+    free_mb = 0.0; usage_mb = 0.0; budget_mb = 0.0;
+#ifdef _WIN32
+    using CreateFactoryFn = HRESULT (WINAPI*)(REFIID, void**);
+    static const CreateFactoryFn create_fn = []() -> CreateFactoryFn {
+        HMODULE mod = LoadLibraryA("dxgi.dll");
+        if (!mod) return nullptr;
+        return reinterpret_cast<CreateFactoryFn>(
+            reinterpret_cast<void*>(GetProcAddress(mod, "CreateDXGIFactory1")));
+    }();
+    if (!create_fn) return;
+    IDXGIFactory1* fac = nullptr;
+    if (FAILED(create_fn(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&fac))) || !fac) return;
+    for (UINT i = 0; ; ++i) {
+        IDXGIAdapter1* ad1 = nullptr;
+        if (fac->EnumAdapters1(i, &ad1) == DXGI_ERROR_NOT_FOUND) break;
+        if (!ad1) continue;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(ad1->GetDesc1(&desc)) && desc.VendorId == 0x8086u &&
+            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+            IDXGIAdapter3* ad3 = nullptr;
+            if (SUCCEEDED(ad1->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&ad3))) && ad3) {
+                DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                if (SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+                    const double scale = 1.0 / (1024.0 * 1024.0);
+                    usage_mb = static_cast<double>(info.CurrentUsage) * scale;
+                    budget_mb = static_cast<double>(info.Budget) * scale;
+                    free_mb = (budget_mb > usage_mb) ? (budget_mb - usage_mb) : 0.0;
+                }
+                ad3->Release();
+                ad1->Release();
+                break;
+            }
+        }
+        ad1->Release();
+    }
+    fac->Release();
+#endif
+}
 
 // RAII pinned host USM buffer (sycl::malloc_host) for fast async H2D/D2H transfers.
 // Always store as a member of Impl (never static) so it is freed before SYCLContext teardown.
@@ -1164,7 +1211,12 @@ struct Qwen4GpuBackend::Impl {
     std::int64_t current_pos = -1;
 
     // Contiguous GDN recurrent state & conv-hist pools (30 MiB FP16 state + ~2.8 MiB hist).
+    // Two banks (primary = bank 0, snap = bank 1) double as zero-copy ping-pong buffers in graphs.
     bool gdn_fp16_state = true;
+    bool use_pingpong = true;
+    int state_bank = 0;
+    int recording_src_bank = 0;
+    bool last_graph_was_pingpong = false;
     int n_gdn_layers = 0;
     std::vector<int> gdn_layer_slot; // [n_layers] -> 0..n_gdn_layers-1, or -1 if QSA
     Buffer gdn_state_pool;
@@ -1201,22 +1253,40 @@ struct Qwen4GpuBackend::Impl {
         }
     }
 
-    void* gdn_state_ptr(int il) {
+    void* gdn_state_ptr_bank(int il, int bank) {
         if (il < 0 || il >= static_cast<int>(gdn_layer_slot.size())) return nullptr;
         const int slot = gdn_layer_slot[static_cast<std::size_t>(il)];
-        if (slot < 0 || !gdn_state_pool.data()) return nullptr;
-        return static_cast<std::uint8_t*>(gdn_state_pool.data()) +
+        Buffer& pool = (bank == 1) ? gdn_state_snap_pool : gdn_state_pool;
+        if (slot < 0 || !pool.data()) return nullptr;
+        return static_cast<std::uint8_t*>(pool.data()) +
                static_cast<std::size_t>(slot) * gdn_state_layer_bytes;
     }
 
-    float* gdn_hist_ptr(int il) {
+    float* gdn_hist_ptr_bank(int il, int bank) {
         if (il < 0 || il >= static_cast<int>(gdn_layer_slot.size())) return nullptr;
         const int slot = gdn_layer_slot[static_cast<std::size_t>(il)];
-        if (slot < 0 || !gdn_hist_pool.data()) return nullptr;
+        Buffer& pool = (bank == 1) ? gdn_hist_snap_pool : gdn_hist_pool;
+        if (slot < 0 || !pool.data()) return nullptr;
         return reinterpret_cast<float*>(
-            static_cast<std::uint8_t*>(gdn_hist_pool.data()) +
+            static_cast<std::uint8_t*>(pool.data()) +
             static_cast<std::size_t>(slot) * gdn_hist_layer_bytes);
     }
+
+    float* ple_hist_ptr_bank(int il, int bank) {
+        if (il < 0 || il >= static_cast<int>(ple_dev.size())) return nullptr;
+        if (bank == 1) {
+            if (il >= static_cast<int>(ple_hist_snap.size()) || !ple_hist_snap[static_cast<std::size_t>(il)]) {
+                return nullptr;
+            }
+            return static_cast<float*>(ple_hist_snap[static_cast<std::size_t>(il)]->data());
+        }
+        return ple_dev[static_cast<std::size_t>(il)].hist_dev
+            ? static_cast<float*>(ple_dev[static_cast<std::size_t>(il)].hist_dev->data())
+            : nullptr;
+    }
+
+    void* gdn_state_ptr(int il) { return gdn_state_ptr_bank(il, state_bank); }
+    float* gdn_hist_ptr(int il) { return gdn_hist_ptr_bank(il, state_bank); }
 
     void ensure_snapshot_pools() {
         if (gdn_state_pool.size() > 0 && gdn_state_snap_pool.size() < gdn_state_pool.size()) {
@@ -1268,6 +1338,8 @@ struct Qwen4GpuBackend::Impl {
     struct CapturedGraph {
         bool valid = false;
         std::optional<SyclGraphExec> exec;
+        std::optional<SyclGraphExec> pre_ple_exec;
+        int split_before_layer = -1;
         bool argmax_mode = false;
         std::size_t min_qsa_kv_cap = 0;
         std::size_t min_qsa_mask_cap = 0;
@@ -1278,23 +1350,33 @@ struct Qwen4GpuBackend::Impl {
         int hc_lr = 0;
         int vocab = 0;
         bool has_snap_in_graph = false;
+        bool is_pingpong = false;
     };
-    CapturedGraph graph_slots[2];
+    CapturedGraph graph_slots[2][2]; // [argmax_mode][src_bank]
     std::optional<SyclGraphMod> active_mod_graph;
+    std::optional<SyclGraphExec> pending_pre_ple_exec;
     CapturedGraph pending_graph_meta;
     int pending_graph_slot = 0;
     bool use_command_graph = true;
+    bool use_ple_overlap = true;
     bool graph_recording = false;
     bool graph_buffers_warmed = false;
     bool graph_warned_disabled = false;
 
     void clear_graphs() {
         for (int i = 0; i < 2; ++i) {
-            graph_slots[i].valid = false;
-            graph_slots[i].exec.reset();
+            for (int b = 0; b < 2; ++b) {
+                graph_slots[i][b].valid = false;
+                graph_slots[i][b].exec.reset();
+                graph_slots[i][b].pre_ple_exec.reset();
+                graph_slots[i][b].split_before_layer = -1;
+                graph_slots[i][b].is_pingpong = false;
+            }
         }
+        pending_pre_ple_exec.reset();
         active_mod_graph.reset();
         graph_recording = false;
+        recording_src_bank = state_bank;
     }
 
     bool dbg_disable_moe_gpu = false;
@@ -1303,6 +1385,9 @@ struct Qwen4GpuBackend::Impl {
     bool dbg_hcfuse = false;
     bool use_hc3 = true;
     bool dbg_timing = false;
+    bool subprofile = false;
+    mutable Qwen4Subprofile subprof{};
+    bool prof_active() const { return subprofile && current_pos >= 4 && !graph_recording; }
 
     // Cached PLE embedding table metadata (avoids 16x linear find_tensor scans/token).
     const std::uint8_t* ple_table_base = nullptr;
@@ -1495,7 +1580,9 @@ struct Qwen4GpuBackend::Impl {
     // and `out_f16` (fp16) on device with zero waits.
     bool enqueue_hc_mix_dev(const std::string& prefix, const float* w_norm, bool has_inject,
                             int hc, int embd, int hc_lr, float eps,
-                            bool write_f32, std::uint16_t* out_f16) {
+                            bool write_f32, std::uint16_t* out_f16,
+                            double* hc_total_sink = nullptr,
+                            bool prof_hc_parts = false) {
         auto hc_it = hc_cache.find(prefix);
         const ResidentW* wd_p = nullptr;
         const ResidentW* wu_p = nullptr;
@@ -1532,6 +1619,9 @@ struct Qwen4GpuBackend::Impl {
             nit = hc_norm_dev.find(prefix);
         }
         const float* w_norm_dev = static_cast<const float*>(nit->second->data());
+        const bool do_prof = (hc_total_sink != nullptr && prof_active());
+        double tp0 = 0.0;
+        if (do_prof) { get_sycl_queue().wait(); tp0 = subprof_now_ms(); }
         if (dbg_hcfuse) {
             kernel_hc_xn_wd_q4_f32(static_cast<const float*>(hc_res_dev.data()), w_norm_dev,
                                    static_cast<float*>(hc_x_f32.data()),
@@ -1550,18 +1640,35 @@ struct Qwen4GpuBackend::Impl {
             kernel_hc_xn_f32_f16(static_cast<const float*>(hc_res_dev.data()), w_norm_dev,
                                  static_cast<float*>(hc_x_f32.data()),
                                  static_cast<std::uint16_t*>(hc_x_f16.data()), hc, embd, eps);
+            double tp1 = 0.0;
+            if (do_prof && prof_hc_parts) {
+                get_sycl_queue().wait();
+                tp1 = subprof_now_ms();
+                subprof.ffn_hc_xn_ms += tp1 - tp0;
+            }
             kernel_hc_wd_post_q4_f16(static_cast<const std::uint16_t*>(hc_x_f16.data()),
                                      static_cast<const std::uint32_t*>(wd.packed.data()),
                                      static_cast<const std::uint16_t*>(wd.scales.data()),
                                      static_cast<std::uint16_t*>(hc_lo_f16.data()),
                                      static_cast<float*>(hc_inject.data()),
                                      hc, embd, hc_lr, has_inject);
+            double tp2 = 0.0;
+            if (do_prof && prof_hc_parts) {
+                get_sycl_queue().wait();
+                tp2 = subprof_now_ms();
+                subprof.ffn_hc_wd_ms += tp2 - tp1;
+            }
             kernel_hc_wu_mix_q4_f16(static_cast<const std::uint16_t*>(hc_lo_f16.data()),
                                     static_cast<const float*>(hc_x_f32.data()),
                                     static_cast<const std::uint32_t*>(wu.packed.data()),
                                     static_cast<const std::uint16_t*>(wu.scales.data()),
                                     write_f32 ? static_cast<float*>(hc_mixed.data()) : nullptr,
                                     out_f16, hc, embd, hc_lr);
+            if (do_prof && prof_hc_parts) {
+                get_sycl_queue().wait();
+                const double tp3 = subprof_now_ms();
+                subprof.ffn_hc_wu_ms += tp3 - tp2;
+            }
         } else {
             kernel_hc_xn_f32_f16(static_cast<const float*>(hc_res_dev.data()), w_norm_dev,
                                  static_cast<float*>(hc_x_f32.data()),
@@ -1583,6 +1690,10 @@ struct Qwen4GpuBackend::Impl {
                                         static_cast<const float*>(hc_gate_out.data()),
                                         write_f32 ? static_cast<float*>(hc_mixed.data()) : nullptr,
                                         out_f16, hc, embd);
+        }
+        if (do_prof) {
+            get_sycl_queue().wait();
+            *hc_total_sink += subprof_now_ms() - tp0;
         }
         return true;
     }
@@ -2487,6 +2598,44 @@ Qwen4GpuBackend::~Qwen4GpuBackend() {
                   << " promotes=" << im.promotes
                   << " swaps=" << im.swaps << "\n";
     }
+    if (im.verbose && im.subprofile && im.subprof.tokens_profiled > 0) {
+        const auto& sp = im.subprof;
+        const double inv = 1.0 / static_cast<double>(sp.tokens_profiled);
+        std::cout << std::fixed << std::setprecision(3)
+                  << "[Qwen4Subprofile avg over " << sp.tokens_profiled << " tok (pos>=4)]\n"
+                  << "  PLE (1L):  rows=" << sp.ple_rows_ms * inv
+                  << " prefetch=" << sp.ple_prefetch_ms * inv
+                  << " dequant=" << sp.ple_dequant_ms * inv
+                  << " h2d_f16=" << sp.ple_h2d_f16_ms * inv
+                  << " kv_lin=" << sp.ple_key_val_ms * inv
+                  << " post=" << sp.ple_post_ms * inv << " ms\n"
+                  << "  FFN (40L): hc=" << sp.ffn_hc_mix_ms * inv
+                  << " (xn=" << sp.ffn_hc_xn_ms * inv
+                  << " wd=" << sp.ffn_hc_wd_ms * inv
+                  << " wu=" << sp.ffn_hc_wu_ms * inv << ")"
+                  << " router_gemv=" << sp.ffn_router_gemv_ms * inv
+                  << " router_topk=" << sp.ffn_router_topk_ms * inv
+                  << " moe_p1=" << sp.ffn_moe_p1_ms * inv
+                  << " moe_p2=" << sp.ffn_moe_p2_ms * inv
+                  << " miss=" << sp.ffn_moe_miss_ms * inv << " ms\n"
+                  << "  QSA (10L): hc=" << sp.qsa_hc_mix_ms * inv
+                  << " proj_idx=" << sp.qsa_proj_idx_ms * inv
+                  << " proj_qkv=" << sp.qsa_proj_qkv_ms * inv
+                  << " prep_norm=" << sp.qsa_prep_norm_ms * inv
+                  << " idx_topk=" << sp.qsa_indexer_topk_ms * inv
+                  << " attn=" << sp.qsa_attn_ms * inv
+                  << " wo_comb=" << sp.qsa_wo_combine_ms * inv << " ms\n"
+                  << "  GDN (30L): hc=" << sp.gdn_hc_mix_ms * inv
+                  << " proj=" << sp.gdn_proj_ms * inv
+                  << " prep=" << sp.gdn_prep_ms * inv
+                  << " state=" << sp.gdn_state_ms * inv
+                  << " norm_gate=" << sp.gdn_norm_gate_ms * inv
+                  << " out_comb=" << sp.gdn_out_combine_ms * inv << " ms\n"
+                  << "  LM+SNAP:   hc=" << sp.lm_hc_mix_ms * inv
+                  << " head=" << sp.lm_head_ms * inv
+                  << " argmax=" << sp.lm_argmax_ms * inv
+                  << " graph_snap=" << sp.graph_snap_ms * inv << " ms\n";
+    }
 }
 
 bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool verbose) {
@@ -2521,6 +2670,9 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
     im.ple_hist_snap.clear();
     im.ple_emb_host_by_layer.clear();
     im.has_snapshot = false;
+    im.state_bank = 0;
+    im.recording_src_bank = 0;
+    im.last_graph_was_pingpong = false;
     im.resident.clear();
     im.hc_cache.clear();
     im.hc_norm_dev.clear();
@@ -2793,16 +2945,24 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
     im.dbg_hcfuse = false;
     im.use_hc3 = true;
     im.dbg_timing = false;
+    im.subprofile = false;
+    im.subprof = Qwen4Subprofile{};
     im.use_command_graph = true;
+    im.use_ple_overlap = true;
+    im.use_pingpong = true;
     im.gdn_fp16_state = true;
     if (const char* e = std::getenv("BATTLEMAGE_V095_MOE")) im.dbg_disable_moe_gpu = (e[0] == '0');
     if (const char* e = std::getenv("BATTLEMAGE_V095_PLE")) im.dbg_disable_ple_gpu = (e[0] == '0');
+    if (const char* e = std::getenv("BATTLEMAGE_V095_PLE_OVERLAP")) im.use_ple_overlap = (e[0] != '0');
+    if (const char* e = std::getenv("BATTLEMAGE_V095_PINGPONG")) im.use_pingpong = (e[0] != '0');
     if (const char* e = std::getenv("BATTLEMAGE_V095_QSA")) im.dbg_disable_qsa_gpu = (e[0] == '0');
     if (const char* e = std::getenv("BATTLEMAGE_V095_HCFUSE")) im.dbg_hcfuse = (e[0] == '1');
     if (const char* e = std::getenv("BATTLEMAGE_V095_HC3")) im.use_hc3 = (e[0] != '0');
     if (const char* e = std::getenv("BATTLEMAGE_QWEN4_TIMING")) im.dbg_timing = (e[0] == '1');
+    if (const char* e = std::getenv("BATTLEMAGE_QWEN4_SUBPROFILE")) im.subprofile = (e[0] == '1');
     if (const char* e = std::getenv("BATTLEMAGE_V095_GRAPH")) im.use_command_graph = (e[0] != '0');
     if (const char* e = std::getenv("BATTLEMAGE_GDN_FP32_STATE")) im.gdn_fp16_state = (e[0] != '1');
+    if (im.subprofile) im.use_command_graph = false;
     im.start_promoter();
     return !im.resident.empty();
 }
@@ -2826,8 +2986,10 @@ bool Qwen4GpuBackend::qsa_full_dev_step(int il, std::int64_t pos, const float* h
     const std::size_t hc_n_total = static_cast<std::size_t>(hc_lr) + static_cast<std::size_t>(hc);
     im.ensure_hc_buffers(hc, embd, hc_lr, hc_n_total);
     const std::string hc_prefix = "blk." + std::to_string(il) + ".hc_attn_";
+    const bool do_prof = im.prof_active();
     if (!im.enqueue_hc_mix_dev(hc_prefix, hc_norm, true, hc, embd, hc_lr, eps,
-                               false, static_cast<std::uint16_t*>(im.hc_mixed_f16.data()))) {
+                               false, static_cast<std::uint16_t*>(im.hc_mixed_f16.data()),
+                               do_prof ? &im.subprof.qsa_hc_mix_ms : nullptr)) {
         return false;
     }
 
@@ -2950,17 +3112,27 @@ bool Qwen4GpuBackend::qsa_full_dev_step(int il, std::int64_t pos, const float* h
                                  nullptr, pd + off, 1, w->cols, w->rows);
     };
     if (do_idx) {
+        double t0 = 0.0;
+        if (do_prof) { get_sycl_queue().wait(); t0 = subprof_now_ms(); }
         launch(qs->w_idx_k, off_ik);
         launch(qs->w_idx_q, off_iq);
+        if (do_prof) { get_sycl_queue().wait(); im.subprof.qsa_proj_idx_ms += subprof_now_ms() - t0; }
     }
-    launch(qs->wq, off_q);
-    launch(qs->wk, off_k);
-    launch(qs->wv, off_v);
+    {
+        double t0 = 0.0;
+        if (do_prof) { get_sycl_queue().wait(); t0 = subprof_now_ms(); }
+        launch(qs->wq, off_q);
+        launch(qs->wk, off_k);
+        launch(qs->wv, off_v);
+        if (do_prof) { get_sycl_queue().wait(); im.subprof.qsa_proj_qkv_ms += subprof_now_ms() - t0; }
+    }
 
     // QSA prep/norm/imrope + indexer/top-k + attention + wo + HC combine, all on GPU.
     const std::int64_t* pdev = im.graph_recording ? im.pos_pinned.data() : nullptr;
     const std::size_t pos_arg = im.graph_recording ? 0u : static_cast<std::size_t>(pos);
     if (do_idx) {
+        double t0 = 0.0;
+        if (do_prof) { get_sycl_queue().wait(); t0 = subprof_now_ms(); }
         kernel_qsa_prep_norm_f32(
             pd + off_ik, static_cast<float*>(mut_qs.idx_raw->data()),
             pd + off_iq, static_cast<float*>(mut_qs.idx_q_norm_dev.data()),
@@ -2974,6 +3146,7 @@ bool Qwen4GpuBackend::qsa_full_dev_step(int il, std::int64_t pos, const float* h
             static_cast<float*>(mut_qs.idx_pool->data()),
             pos_arg, n_heads, n_kv, hd,
             idx_h, idx_dim, kpool, rope_dim, rope_theta, eps, pdev);
+        if (do_prof) { get_sycl_queue().wait(); im.subprof.qsa_prep_norm_ms += subprof_now_ms() - t0; t0 = subprof_now_ms(); }
         kernel_qsa_index_topk_mask_f32(
             static_cast<const float*>(mut_qs.idx_q_norm_dev.data()),
             static_cast<const float*>(mut_qs.idx_pool->data()),
@@ -2982,7 +3155,10 @@ bool Qwen4GpuBackend::qsa_full_dev_step(int il, std::int64_t pos, const float* h
             pos_arg,
             pdev ? mut_qs.mask_cap : total_tok,
             idx_h, idx_dim, kpool, top_k, pdev);
+        if (do_prof) { get_sycl_queue().wait(); im.subprof.qsa_indexer_topk_ms += subprof_now_ms() - t0; }
     } else {
+        double t0 = 0.0;
+        if (do_prof) { get_sycl_queue().wait(); t0 = subprof_now_ms(); }
         kernel_qsa_prep_norm_f32(
             nullptr, nullptr, nullptr, nullptr,
             pd + off_q, static_cast<float*>(mut_qs.qnorm_dev.data()),
@@ -2993,30 +3169,37 @@ bool Qwen4GpuBackend::qsa_full_dev_step(int il, std::int64_t pos, const float* h
             static_cast<const float*>(mut_qs.attn_k_norm_dev->data()),
             nullptr, pos_arg, n_heads, n_kv, hd,
             0, 0, 0, rope_dim, rope_theta, eps, pdev);
+        if (do_prof) { get_sycl_queue().wait(); im.subprof.qsa_prep_norm_ms += subprof_now_ms() - t0; }
     }
 
-    kernel_qsa_attention_step_f32(
-        static_cast<float*>(mut_qs.k_cache->data()),
-        static_cast<float*>(mut_qs.v_cache->data()),
-        mut_qs.kv_cap_tok,
-        static_cast<const float*>(mut_qs.qnorm_dev.data()),
-        static_cast<const float*>(mut_qs.knorm_dev.data()),
-        pd + off_v,
-        static_cast<const float*>(mut_qs.gate_q_dev.data()),
-        do_idx ? static_cast<const std::uint8_t*>(mut_qs.keep_mask_dev.data()) : nullptr,
-        nullptr,
-        pos_arg,
-        static_cast<std::size_t>(n_heads), static_cast<std::size_t>(n_kv), static_cast<std::size_t>(hd),
-        static_cast<std::uint16_t*>(im.qsa_gated_f16.data()), pdev);
-    const ResidentW& wo = *qs->wo;
-    kernel_linear_q4_f16_f32(
-        static_cast<const std::uint16_t*>(im.qsa_gated_f16.data()),
-        static_cast<const std::uint32_t*>(wo.packed.data()),
-        static_cast<const std::uint16_t*>(wo.scales.data()),
-        nullptr, static_cast<float*>(im.qsa_out_dev.data()), 1, wo.cols, wo.rows);
-    kernel_hc_combine_f32(static_cast<float*>(im.hc_res_dev.data()),
-                          static_cast<const float*>(im.qsa_out_dev.data()),
-                          static_cast<const float*>(im.hc_inject.data()), hc, embd);
+    {
+        double t0 = 0.0;
+        if (do_prof) { get_sycl_queue().wait(); t0 = subprof_now_ms(); }
+        kernel_qsa_attention_step_f32(
+            static_cast<float*>(mut_qs.k_cache->data()),
+            static_cast<float*>(mut_qs.v_cache->data()),
+            mut_qs.kv_cap_tok,
+            static_cast<const float*>(mut_qs.qnorm_dev.data()),
+            static_cast<const float*>(mut_qs.knorm_dev.data()),
+            pd + off_v,
+            static_cast<const float*>(mut_qs.gate_q_dev.data()),
+            do_idx ? static_cast<const std::uint8_t*>(mut_qs.keep_mask_dev.data()) : nullptr,
+            nullptr,
+            pos_arg,
+            static_cast<std::size_t>(n_heads), static_cast<std::size_t>(n_kv), static_cast<std::size_t>(hd),
+            static_cast<std::uint16_t*>(im.qsa_gated_f16.data()), pdev);
+        if (do_prof) { get_sycl_queue().wait(); im.subprof.qsa_attn_ms += subprof_now_ms() - t0; t0 = subprof_now_ms(); }
+        const ResidentW& wo = *qs->wo;
+        kernel_linear_q4_f16_f32(
+            static_cast<const std::uint16_t*>(im.qsa_gated_f16.data()),
+            static_cast<const std::uint32_t*>(wo.packed.data()),
+            static_cast<const std::uint16_t*>(wo.scales.data()),
+            nullptr, static_cast<float*>(im.qsa_out_dev.data()), 1, wo.cols, wo.rows);
+        kernel_hc_combine_f32(static_cast<float*>(im.hc_res_dev.data()),
+                              static_cast<const float*>(im.qsa_out_dev.data()),
+                              static_cast<const float*>(im.hc_inject.data()), hc, embd);
+        if (do_prof) { get_sycl_queue().wait(); im.subprof.qsa_wo_combine_ms += subprof_now_ms() - t0; }
+    }
     return true;
 }
 
@@ -3075,11 +3258,15 @@ bool Qwen4GpuBackend::ple_full_dev_step(int il, const float* emb,
     im.x_host_f16.ensure(ple_in);
     auto& ple_host = im.ple_emb_host_by_layer[static_cast<std::size_t>(il)];
     ple_host.ensure(ple_in);
+    const bool do_prof = im.prof_active();
+    double tp0 = 0.0;
+    if (do_prof) { get_sycl_queue().wait(); tp0 = subprof_now_ms(); }
     if (!im.graph_recording) {
         std::memcpy(ple_host.data(), emb, ple_in * sizeof(float));
     }
     kernel_f32_to_f16_from_host(ple_host.data(),
                                 static_cast<std::uint16_t*>(im.x_dev_f16.data()), ple_in);
+    if (do_prof) { get_sycl_queue().wait(); im.subprof.ple_h2d_f16_ms += subprof_now_ms() - tp0; tp0 = subprof_now_ms(); }
     const auto* x16 = static_cast<const std::uint16_t*>(im.x_dev_f16.data());
     kernel_linear_q4_f16_f32(x16, static_cast<const std::uint32_t*>(p->w_key->packed.data()),
                              static_cast<const std::uint16_t*>(p->w_key->scales.data()),
@@ -3089,12 +3276,18 @@ bool Qwen4GpuBackend::ple_full_dev_step(int il, const float* emb,
                              static_cast<const std::uint16_t*>(p->w_value->scales.data()),
                              nullptr, static_cast<float*>(mut.value_dev.data()),
                              1, p->w_value->cols, p->w_value->rows);
+    if (do_prof) { get_sycl_queue().wait(); im.subprof.ple_key_val_ms += subprof_now_ms() - tp0; tp0 = subprof_now_ms(); }
     const bool fk_arg = im.graph_recording ? false : first_token;
     const std::int32_t* fdev = im.graph_recording ? im.reset_flag_pinned.data() : nullptr;
+    const int src_b = (im.graph_recording && im.use_pingpong) ? im.recording_src_bank : im.state_bank;
+    const int dst_b = (im.graph_recording && im.use_pingpong) ? (src_b ^ 1) : src_b;
+    float* hist_in = im.ple_hist_ptr_bank(il, src_b);
+    float* hist_out = (dst_b != src_b) ? im.ple_hist_ptr_bank(il, dst_b) : nullptr;
+    if (!hist_in) return false;
     kernel_ple_post_f32(
         static_cast<const float*>(mut.key_dev.data()),
         static_cast<const float*>(mut.value_dev.data()),
-        static_cast<float*>(mut.hist_dev->data()),
+        hist_in,
         static_cast<const float*>(mut.norm_key_dev->data()),
         static_cast<const float*>(mut.norm_query_dev->data()),
         static_cast<const float*>(mut.norm_conv_dev->data()),
@@ -3102,7 +3295,8 @@ bool Qwen4GpuBackend::ple_full_dev_step(int il, const float* emb,
         static_cast<float*>(im.hc_res_dev.data()),
         static_cast<float*>(mut.gated_scratch.data()),
         static_cast<float*>(mut.normed_scratch.data()),
-        hc, embd, eps, ngram, kern, fk_arg ? 1 : 0, fdev);
+        hc, embd, eps, ngram, kern, fk_arg ? 1 : 0, fdev, hist_out);
+    if (do_prof) { get_sycl_queue().wait(); im.subprof.ple_post_ms += subprof_now_ms() - tp0; }
     return true;
 }
 
@@ -3173,8 +3367,10 @@ bool Qwen4GpuBackend::gdn_hc_dev_step(int il, std::int64_t pos, const float* hc_
     const std::size_t hc_n_total = static_cast<std::size_t>(hc_lr) + static_cast<std::size_t>(hc);
     im.ensure_hc_buffers(hc, embd, hc_lr, hc_n_total);
     const std::string hc_prefix = "blk." + std::to_string(il) + ".hc_attn_";
+    const bool do_prof = im.prof_active();
     if (!im.enqueue_hc_mix_dev(hc_prefix, hc_norm, true, hc, embd, hc_lr, eps,
-                               false, static_cast<std::uint16_t*>(im.hc_mixed_f16.data()))) {
+                               false, static_cast<std::uint16_t*>(im.hc_mixed_f16.data()),
+                               do_prof ? &im.subprof.gdn_hc_mix_ms : nullptr)) {
         return false;
     }
 
@@ -3196,8 +3392,12 @@ bool Qwen4GpuBackend::gdn_hc_dev_step(int il, std::int64_t pos, const float* hc_
         im.gdn_gate_dev = Buffer(n_dt * sizeof(float));
     }
     im.ensure_gdn_pools(n_v, S, conv_channels, hist_rows);
-    void* state_ptr = im.gdn_state_ptr(il);
-    float* hist_ptr = im.gdn_hist_ptr(il);
+    const int src_b = (im.graph_recording && im.use_pingpong) ? im.recording_src_bank : im.state_bank;
+    const int dst_b = (im.graph_recording && im.use_pingpong) ? (src_b ^ 1) : src_b;
+    void* state_ptr = im.gdn_state_ptr_bank(il, src_b);
+    void* state_out_ptr = (dst_b != src_b) ? im.gdn_state_ptr_bank(il, dst_b) : nullptr;
+    float* hist_ptr = im.gdn_hist_ptr_bank(il, src_b);
+    float* hist_out_ptr = (dst_b != src_b) ? im.gdn_hist_ptr_bank(il, dst_b) : nullptr;
     if (!state_ptr || !hist_ptr) return false;
     if (im.gdn_out_cap < val_f) { im.gdn_out_dev = Buffer(val_f * sizeof(float)); im.gdn_out_cap = val_f; }
     if (im.gdn_norm_cap < val_f) { im.gdn_norm_f16 = Buffer(val_f * sizeof(std::uint16_t)); im.gdn_norm_cap = val_f; }
@@ -3215,12 +3415,15 @@ bool Qwen4GpuBackend::gdn_hc_dev_step(int il, std::int64_t pos, const float* hc_
     const bool do_rst = im.graph_recording ? false : (pos == 0);
     const std::int32_t* rflag = im.graph_recording ? im.reset_flag_pinned.data() : nullptr;
 
+    double tp0 = 0.0;
+    if (do_prof) { get_sycl_queue().wait(); tp0 = subprof_now_ms(); }
     kernel_linear_q4_f16_f32(x16, static_cast<const std::uint32_t*>(wqkv.packed.data()),
                              static_cast<const std::uint16_t*>(wqkv.scales.data()),
                              nullptr, static_cast<float*>(im.gdn_qkvz_dev.data()), 1, wqkv.cols, wqkv.rows);
     kernel_linear_q4_f16_f32(x16, static_cast<const std::uint32_t*>(wba.packed.data()),
                              static_cast<const std::uint16_t*>(wba.scales.data()),
                              nullptr, static_cast<float*>(im.gdn_ba_dev.data()), 1, wba.cols, wba.rows);
+    if (do_prof) { get_sycl_queue().wait(); im.subprof.gdn_proj_ms += subprof_now_ms() - tp0; tp0 = subprof_now_ms(); }
     kernel_gdn_prep_f32(
         static_cast<const float*>(im.gdn_qkvz_dev.data()),
         static_cast<const float*>(im.gdn_ba_dev.data()),
@@ -3230,7 +3433,8 @@ bool Qwen4GpuBackend::gdn_hc_dev_step(int il, std::int64_t pos, const float* hc_
         static_cast<float*>(im.gdn_vc_dev.data()),
         static_cast<float*>(im.gdn_beta_dev.data()),
         static_cast<float*>(im.gdn_gate_dev.data()),
-        qkv_dim, z_dim, conv_channels, n_k, n_v, S, d_conv, eps, do_rst, rflag);
+        qkv_dim, z_dim, conv_channels, n_k, n_v, S, d_conv, eps, do_rst, rflag, hist_out_ptr);
+    if (do_prof) { get_sycl_queue().wait(); im.subprof.gdn_prep_ms += subprof_now_ms() - tp0; tp0 = subprof_now_ms(); }
     if (im.gdn_fp16_state) {
         kernel_gdn_state_update_f16_state(
             static_cast<std::uint16_t*>(state_ptr),
@@ -3241,7 +3445,8 @@ bool Qwen4GpuBackend::gdn_hc_dev_step(int il, std::int64_t pos, const float* hc_
             static_cast<const float*>(im.gdn_beta_dev.data()),
             static_cast<float*>(im.gdn_out_dev.data()),
             static_cast<std::size_t>(n_v), static_cast<std::size_t>(n_k),
-            static_cast<std::size_t>(S), do_rst, rflag);
+            static_cast<std::size_t>(S), do_rst, rflag,
+            static_cast<std::uint16_t*>(state_out_ptr));
     } else {
         kernel_gdn_state_update_f32(
             static_cast<float*>(state_ptr),
@@ -3252,13 +3457,16 @@ bool Qwen4GpuBackend::gdn_hc_dev_step(int il, std::int64_t pos, const float* hc_
             static_cast<const float*>(im.gdn_beta_dev.data()),
             static_cast<float*>(im.gdn_out_dev.data()),
             static_cast<std::size_t>(n_v), static_cast<std::size_t>(n_k),
-            static_cast<std::size_t>(S), do_rst, rflag);
+            static_cast<std::size_t>(S), do_rst, rflag,
+            static_cast<float*>(state_out_ptr));
     }
+    if (do_prof) { get_sycl_queue().wait(); im.subprof.gdn_state_ms += subprof_now_ms() - tp0; tp0 = subprof_now_ms(); }
     const float* z_d = static_cast<const float*>(im.gdn_qkvz_dev.data()) + qkv_dim;
     kernel_gdn_norm_gate_f16(
         static_cast<const float*>(im.gdn_out_dev.data()), z_d, norm_d,
         static_cast<std::uint16_t*>(im.gdn_norm_f16.data()),
         static_cast<std::size_t>(n_v), static_cast<std::size_t>(S), eps);
+    if (do_prof) { get_sycl_queue().wait(); im.subprof.gdn_norm_gate_ms += subprof_now_ms() - tp0; tp0 = subprof_now_ms(); }
     kernel_linear_q4_f16_f32(
         static_cast<const std::uint16_t*>(im.gdn_norm_f16.data()),
         static_cast<const std::uint32_t*>(wout.packed.data()),
@@ -3267,6 +3475,7 @@ bool Qwen4GpuBackend::gdn_hc_dev_step(int il, std::int64_t pos, const float* hc_
     kernel_hc_combine_f32(static_cast<float*>(im.hc_res_dev.data()),
                           static_cast<const float*>(im.gdn_final_out.data()),
                           static_cast<const float*>(im.hc_inject.data()), hc, embd);
+    if (do_prof) { get_sycl_queue().wait(); im.subprof.gdn_out_combine_ms += subprof_now_ms() - tp0; }
     return true;
 }
 
@@ -3450,8 +3659,11 @@ bool Qwen4GpuBackend::moe_hc_dev_step(int il, const float* hc_norm, int hc, int 
     }
 
     const std::string hc_prefix = "blk." + std::to_string(il) + ".hc_ffn_";
+    const bool do_prof = im.prof_active();
     if (!im.enqueue_hc_mix_dev(hc_prefix, hc_norm, true, hc, embd, hc_lr, eps,
-                               true, static_cast<std::uint16_t*>(im.moe_cur_f16.data()))) {
+                               true, static_cast<std::uint16_t*>(im.moe_cur_f16.data()),
+                               do_prof ? &im.subprof.ffn_hc_mix_ms : nullptr,
+                               do_prof)) {
         return false;
     }
 
@@ -3487,9 +3699,12 @@ bool Qwen4GpuBackend::moe_hc_dev_step(int il, const float* hc_norm, int hc, int 
 
         auto* router_dev = static_cast<float*>(im.moe_router_dev.data());
         const auto* x_mixed_f32 = static_cast<const float*>(im.hc_mixed.data());
+        double tp0 = 0.0;
+        if (do_prof) { get_sycl_queue().wait(); tp0 = subprof_now_ms(); }
         kernel_linear_q4_f16_f32(cur16, static_cast<const std::uint32_t*>(wr.packed.data()),
                                  static_cast<const std::uint16_t*>(wr.scales.data()),
                                  nullptr, router_dev, 1, wr.cols, wr.rows);
+        if (do_prof) { get_sycl_queue().wait(); im.subprof.ffn_router_gemv_ms += subprof_now_ms() - tp0; tp0 = subprof_now_ms(); }
         const std::uint64_t vram_base = reinterpret_cast<std::uint64_t>(im.raw_arena->data());
         const std::uint64_t spill_base = im.spill_pool.data()
             ? reinterpret_cast<std::uint64_t>(im.spill_pool.data()) : 0ull;
@@ -3527,6 +3742,7 @@ bool Qwen4GpuBackend::moe_hc_dev_step(int il, const float* hc_norm, int hc, int 
         }
 
         q.wait();
+        if (do_prof) { im.subprof.ffn_router_topk_ms += subprof_now_ms() - tp0; }
         const int n_miss = static_cast<int>(meta_layer[1]);
         const int n_gpu = static_cast<int>(meta_layer[2]);
         const int n_used_picked = static_cast<int>(meta_layer[3]);
@@ -3543,6 +3759,7 @@ bool Qwen4GpuBackend::moe_hc_dev_step(int il, const float* hc_norm, int hc, int 
         }
         im.vram_ex_hits += static_cast<std::size_t>(n_vram_used);
         im.spill_ex_hits += static_cast<std::size_t>(n_spill_used);
+        if (do_prof) set_moe_dyn_hc_subprofile_sinks(&im.subprof.ffn_moe_p1_ms, &im.subprof.ffn_moe_p2_ms);
         kernel_moe_bmg_q4_f16_dyn_hc(
             cur16, nullptr, static_cast<const std::uint32_t*>(im.desc_dev.data()),
             static_cast<const std::uint32_t*>(im.moe_meta_dev.data()),
@@ -3550,11 +3767,13 @@ bool Qwen4GpuBackend::moe_hc_dev_step(int il, const float* hc_norm, int hc, int 
             static_cast<const float*>(im.hc_inject.data()),
             static_cast<std::size_t>(n_used + 1),
             embd_z, ffn_z, hc);
+        if (do_prof) set_moe_dyn_hc_subprofile_sinks(nullptr, nullptr);
         if (n_miss == 0) {
             im.hits += static_cast<std::size_t>(n_gpu) * 3;
             return true;
         }
         // Rare miss path: fetch hc_mixed for CPU microbatch; GPU dyn_hc runs concurrently.
+        const double tm0 = do_prof ? subprof_now_ms() : 0.0;
         q.memcpy(im.hc_mixed_host.data(), im.hc_mixed.data(), embd_z * sizeof(float)).wait();
         std::vector<int> m_cpu(static_cast<std::size_t>(n_miss));
         std::vector<float> m_w(static_cast<std::size_t>(n_miss));
@@ -3577,6 +3796,7 @@ bool Qwen4GpuBackend::moe_hc_dev_step(int il, const float* hc_norm, int hc, int 
                                         static_cast<float*>(im.hc_res_dev.data()),
                                         static_cast<const float*>(im.hc_inject.data()),
                                         embd_z, hc);
+        if (do_prof) { q.wait(); im.subprof.ffn_moe_miss_ms += subprof_now_ms() - tm0; }
         im.hits += static_cast<std::size_t>(n_gpu) * 3;
         im.misses += static_cast<std::size_t>(n_miss) * 3;
         im.cpu_ex_misses += static_cast<std::size_t>(n_miss);
@@ -3817,8 +4037,10 @@ bool Qwen4GpuBackend::output_hc_lm_dev_step(const float* hc_norm, int hc, int em
     if (w.cols != static_cast<std::size_t>(embd) || w.rows != static_cast<std::size_t>(vocab))
         return false;
     im.ensure_hc_buffers(hc, embd, hc_lr, static_cast<std::size_t>(hc_lr));
+    const bool do_prof = im.prof_active();
     if (!im.enqueue_hc_mix_dev("output_hc_", hc_norm, false, hc, embd, hc_lr, eps,
-                               false, static_cast<std::uint16_t*>(im.hc_mixed_f16.data()))) {
+                               false, static_cast<std::uint16_t*>(im.hc_mixed_f16.data()),
+                               do_prof ? &im.subprof.lm_hc_mix_ms : nullptr)) {
         return false;
     }
     if (im.lm_out_cap < static_cast<std::size_t>(vocab)) {
@@ -3829,15 +4051,28 @@ bool Qwen4GpuBackend::output_hc_lm_dev_step(const float* hc_norm, int hc, int em
         im.lm_argmax_host.ensure(1);
         im.lm_out_cap = static_cast<std::size_t>(vocab);
     }
+    auto& q = get_sycl_queue();
+    double tp0 = 0.0;
+    if (do_prof) { q.wait(); tp0 = subprof_now_ms(); }
     kernel_linear_q4_f16_f32(static_cast<const std::uint16_t*>(im.hc_mixed_f16.data()),
                              static_cast<const std::uint32_t*>(w.packed.data()),
                              static_cast<const std::uint16_t*>(w.scales.data()),
                              nullptr, static_cast<float*>(im.lm_out_dev.data()), 1, w.cols, w.rows);
-    auto& q = get_sycl_queue();
+    if (do_prof) { q.wait(); im.subprof.lm_head_ms += subprof_now_ms() - tp0; }
     q.memcpy(im.lm_out_host.data(), im.lm_out_dev.data(),
              static_cast<std::size_t>(vocab) * sizeof(float));
     if (im.graph_recording) return true;
     q.wait();
+    if (do_prof) {
+        if (!im.all_experts_covered()) {
+            im.ensure_snapshot_pools();
+            const double ts0 = subprof_now_ms();
+            im.enqueue_snapshot_recurrent_state_async();
+            q.wait();
+            im.subprof.graph_snap_ms += subprof_now_ms() - ts0;
+        }
+        ++im.subprof.tokens_profiled;
+    }
     std::memcpy(logits_out, im.lm_out_host.data(), static_cast<std::size_t>(vocab) * sizeof(float));
     return true;
 }
@@ -3856,8 +4091,10 @@ bool Qwen4GpuBackend::output_hc_lm_argmax_dev_step(const float* hc_norm, int hc,
     if (w.cols != static_cast<std::size_t>(embd) || w.rows != static_cast<std::size_t>(vocab))
         return false;
     im.ensure_hc_buffers(hc, embd, hc_lr, static_cast<std::size_t>(hc_lr));
+    const bool do_prof = im.prof_active();
     if (!im.enqueue_hc_mix_dev("output_hc_", hc_norm, false, hc, embd, hc_lr, eps,
-                               false, static_cast<std::uint16_t*>(im.hc_mixed_f16.data()))) {
+                               false, static_cast<std::uint16_t*>(im.hc_mixed_f16.data()),
+                               do_prof ? &im.subprof.lm_hc_mix_ms : nullptr)) {
         return false;
     }
     if (im.lm_out_cap < static_cast<std::size_t>(vocab)) {
@@ -3868,17 +4105,31 @@ bool Qwen4GpuBackend::output_hc_lm_argmax_dev_step(const float* hc_norm, int hc,
         im.lm_argmax_host.ensure(1);
         im.lm_out_cap = static_cast<std::size_t>(vocab);
     }
+    auto& q = get_sycl_queue();
+    double tp0 = 0.0;
+    if (do_prof) { q.wait(); tp0 = subprof_now_ms(); }
     kernel_linear_q4_f16_f32(static_cast<const std::uint16_t*>(im.hc_mixed_f16.data()),
                              static_cast<const std::uint32_t*>(w.packed.data()),
                              static_cast<const std::uint16_t*>(w.scales.data()),
                              nullptr, static_cast<float*>(im.lm_out_dev.data()), 1, w.cols, w.rows);
+    if (do_prof) { q.wait(); im.subprof.lm_head_ms += subprof_now_ms() - tp0; tp0 = subprof_now_ms(); }
     kernel_argmax_f32_single(static_cast<const float*>(im.lm_out_dev.data()),
                              static_cast<std::int32_t*>(im.lm_argmax_dev.data()),
                              static_cast<std::size_t>(vocab));
-    auto& q = get_sycl_queue();
     q.memcpy(im.lm_argmax_host.data(), im.lm_argmax_dev.data(), sizeof(std::int32_t));
     if (im.graph_recording) return true;
     q.wait();
+    if (do_prof) {
+        im.subprof.lm_argmax_ms += subprof_now_ms() - tp0;
+        if (!im.all_experts_covered()) {
+            im.ensure_snapshot_pools();
+            const double ts0 = subprof_now_ms();
+            im.enqueue_snapshot_recurrent_state_async();
+            q.wait();
+            im.subprof.graph_snap_ms += subprof_now_ms() - ts0;
+        }
+        ++im.subprof.tokens_profiled;
+    }
     *out_token = im.lm_argmax_host[0];
     return true;
 }
@@ -3898,14 +4149,21 @@ void Qwen4GpuBackend::set_token_pos(std::int64_t pos) {
 void Qwen4GpuBackend::reset_backend_state() {
     Impl& im = *impl_;
     im.current_pos = -1;
+    im.state_bank = 0;
+    im.recording_src_bank = 0;
+    im.last_graph_was_pingpong = false;
     im.reset_flag_pinned.ensure(1);
     im.reset_flag_pinned[0] = 1;
     im.pos_pinned.ensure(1);
     im.pos_pinned[0] = 0;
     auto& q = get_sycl_queue();
-    for (auto& pl : im.ple_dev) {
+    for (std::size_t i = 0; i < im.ple_dev.size(); ++i) {
+        auto& pl = im.ple_dev[i];
         if (pl.hist_dev && pl.hist_cap > 0) {
             q.memset(pl.hist_dev->data(), 0, static_cast<std::size_t>(pl.hist_cap) * sizeof(float));
+        }
+        if (i < im.ple_hist_snap.size() && im.ple_hist_snap[i] && pl.hist_cap > 0) {
+            q.memset(im.ple_hist_snap[i]->data(), 0, static_cast<std::size_t>(pl.hist_cap) * sizeof(float));
         }
     }
     q.wait();
@@ -3921,18 +4179,37 @@ bool Qwen4GpuBackend::snapshot_recurrent_state() {
 
 bool Qwen4GpuBackend::restore_recurrent_state() {
     Impl& im = *impl_;
-    if (!im.has_snapshot) return false;
     auto& q = get_sycl_queue();
-    if (im.gdn_state_pool.size() > 0 && im.gdn_state_snap_pool.size() >= im.gdn_state_pool.size()) {
-        q.memcpy(im.gdn_state_pool.data(), im.gdn_state_snap_pool.data(), im.gdn_state_pool.size());
+    if (im.last_graph_was_pingpong) {
+        q.wait();
+        im.last_graph_was_pingpong = false;
+        return true; // zero-copy rollback: state_bank was not flipped on miss
     }
-    if (im.gdn_hist_pool.size() > 0 && im.gdn_hist_snap_pool.size() >= im.gdn_hist_pool.size()) {
-        q.memcpy(im.gdn_hist_pool.data(), im.gdn_hist_snap_pool.data(), im.gdn_hist_pool.size());
-    }
-    for (std::size_t i = 0; i < im.ple_dev.size() && i < im.ple_hist_snap.size(); ++i) {
-        if (!im.ple_dev[i].hist_dev || !im.ple_hist_snap[i] || im.ple_dev[i].hist_cap <= 0) continue;
-        q.memcpy(im.ple_dev[i].hist_dev->data(), im.ple_hist_snap[i]->data(),
-                 static_cast<std::size_t>(im.ple_dev[i].hist_cap) * sizeof(float));
+    if (!im.has_snapshot) return false;
+    if (im.state_bank == 0) {
+        if (im.gdn_state_pool.size() > 0 && im.gdn_state_snap_pool.size() >= im.gdn_state_pool.size()) {
+            q.memcpy(im.gdn_state_pool.data(), im.gdn_state_snap_pool.data(), im.gdn_state_pool.size());
+        }
+        if (im.gdn_hist_pool.size() > 0 && im.gdn_hist_snap_pool.size() >= im.gdn_hist_pool.size()) {
+            q.memcpy(im.gdn_hist_pool.data(), im.gdn_hist_snap_pool.data(), im.gdn_hist_pool.size());
+        }
+        for (std::size_t i = 0; i < im.ple_dev.size() && i < im.ple_hist_snap.size(); ++i) {
+            if (!im.ple_dev[i].hist_dev || !im.ple_hist_snap[i] || im.ple_dev[i].hist_cap <= 0) continue;
+            q.memcpy(im.ple_dev[i].hist_dev->data(), im.ple_hist_snap[i]->data(),
+                     static_cast<std::size_t>(im.ple_dev[i].hist_cap) * sizeof(float));
+        }
+    } else {
+        if (im.gdn_state_pool.size() > 0 && im.gdn_state_snap_pool.size() >= im.gdn_state_pool.size()) {
+            q.memcpy(im.gdn_state_snap_pool.data(), im.gdn_state_pool.data(), im.gdn_state_pool.size());
+        }
+        if (im.gdn_hist_pool.size() > 0 && im.gdn_hist_snap_pool.size() >= im.gdn_hist_pool.size()) {
+            q.memcpy(im.gdn_hist_snap_pool.data(), im.gdn_hist_pool.data(), im.gdn_hist_pool.size());
+        }
+        for (std::size_t i = 0; i < im.ple_dev.size() && i < im.ple_hist_snap.size(); ++i) {
+            if (!im.ple_dev[i].hist_dev || !im.ple_hist_snap[i] || im.ple_dev[i].hist_cap <= 0) continue;
+            q.memcpy(im.ple_hist_snap[i]->data(), im.ple_dev[i].hist_dev->data(),
+                     static_cast<std::size_t>(im.ple_dev[i].hist_cap) * sizeof(float));
+        }
     }
     q.wait();
     return true;
@@ -3990,7 +4267,8 @@ bool Qwen4GpuBackend::graph_can_replay(bool argmax_mode, std::int64_t pos, float
                                        int hc, int embd, int hc_lr, int vocab) const {
     const Impl& im = *impl_;
     if (!graph_enabled()) return false;
-    const auto& slot = im.graph_slots[argmax_mode ? 1 : 0];
+    const int bank = im.use_pingpong ? im.state_bank : 0;
+    const auto& slot = im.graph_slots[argmax_mode ? 1 : 0][bank];
     if (!slot.valid || !slot.exec.has_value()) return false;
     const std::size_t need_tok = static_cast<std::size_t>(pos) + 1;
     return slot.min_qsa_kv_cap >= need_tok &&
@@ -4026,8 +4304,9 @@ bool Qwen4GpuBackend::graph_begin_capture(bool argmax_mode, float lam, int prot,
         const std::size_t need_scratch = std::max<std::size_t>(4ull << 20, max_qsa_scores + 65536ull);
         ensure_sycl_scratch_capacity(need_scratch);
 
-        const bool need_snap = !im.all_experts_covered();
-        if (need_snap) im.ensure_snapshot_pools();
+        const bool pp = im.use_pingpong;
+        const bool need_snap = !pp && !im.all_experts_covered();
+        if (pp || need_snap) im.ensure_snapshot_pools();
         // Ensure per-layer pinned host meta/sel/miss buffers exist before recording.
         im.ensure_moe_device_tables();
         for (int il = 0; il < im.n_layers; ++il) {
@@ -4050,8 +4329,11 @@ bool Qwen4GpuBackend::graph_begin_capture(bool argmax_mode, float lam, int prot,
         if (need_snap) {
             im.enqueue_snapshot_recurrent_state_async();
         }
+        im.recording_src_bank = pp ? im.state_bank : 0;
         im.pending_graph_slot = argmax_mode ? 1 : 0;
+        im.pending_pre_ple_exec.reset();
         im.pending_graph_meta = {};
+        im.pending_graph_meta.split_before_layer = -1;
         im.pending_graph_meta.argmax_mode = argmax_mode;
         im.pending_graph_meta.min_qsa_kv_cap = min_kv_cap;
         im.pending_graph_meta.min_qsa_mask_cap = min_mask_cap;
@@ -4062,13 +4344,75 @@ bool Qwen4GpuBackend::graph_begin_capture(bool argmax_mode, float lam, int prot,
         im.pending_graph_meta.hc_lr = hc_lr;
         im.pending_graph_meta.vocab = vocab;
         im.pending_graph_meta.has_snap_in_graph = need_snap;
+        im.pending_graph_meta.is_pingpong = pp;
         im.graph_recording = true;
         return true;
     } catch (const std::exception& e) {
         im.graph_recording = false;
+        im.recording_src_bank = im.state_bank;
         im.active_mod_graph.reset();
         if (!im.graph_warned_disabled) {
             std::cerr << "Qwen4GpuBackend: command_graph capture failed (" << e.what()
+                      << "); falling back to eager mode.\n";
+            im.graph_warned_disabled = true;
+        }
+        im.use_command_graph = false;
+        return false;
+    }
+}
+
+bool Qwen4GpuBackend::graph_needs_second_bank_capture(bool argmax_mode) const {
+    const Impl& im = *impl_;
+    if (!im.use_pingpong || !graph_enabled()) return false;
+    const int other_bank = im.state_bank ^ 1;
+    return !im.graph_slots[argmax_mode ? 1 : 0][other_bank].valid;
+}
+
+bool Qwen4GpuBackend::graph_begin_second_bank_capture(bool argmax_mode, float lam, int prot, int hc,
+                                                      int embd, int hc_lr, int vocab,
+                                                      std::int64_t pos) {
+    Impl& im = *impl_;
+    if (!im.use_pingpong || !graph_can_capture(pos, vocab)) return false;
+    try {
+        std::size_t min_kv_cap = SIZE_MAX;
+        std::size_t min_mask_cap = SIZE_MAX;
+        for (const auto& qs : im.qsa_full) {
+            if (!qs.resolved) continue;
+            min_kv_cap = std::min(min_kv_cap, qs.kv_cap_tok);
+            min_mask_cap = std::min(min_mask_cap, qs.mask_cap);
+        }
+        if (min_kv_cap == SIZE_MAX) min_kv_cap = 0;
+        if (min_mask_cap == SIZE_MAX) min_mask_cap = 0;
+        auto& q = get_sycl_queue();
+        namespace syclexp = sycl::ext::oneapi::experimental;
+        im.active_mod_graph.emplace(
+            q.get_context(), q.get_device(),
+            sycl::property_list{syclexp::property::graph::assume_buffer_outlives_graph{}});
+        im.active_mod_graph->begin_recording(q);
+        im.recording_src_bank = im.state_bank ^ 1;
+        im.pending_graph_slot = argmax_mode ? 1 : 0;
+        im.pending_pre_ple_exec.reset();
+        im.pending_graph_meta = {};
+        im.pending_graph_meta.split_before_layer = -1;
+        im.pending_graph_meta.argmax_mode = argmax_mode;
+        im.pending_graph_meta.min_qsa_kv_cap = min_kv_cap;
+        im.pending_graph_meta.min_qsa_mask_cap = min_mask_cap;
+        im.pending_graph_meta.lam = lam;
+        im.pending_graph_meta.prot = prot;
+        im.pending_graph_meta.hc = hc;
+        im.pending_graph_meta.embd = embd;
+        im.pending_graph_meta.hc_lr = hc_lr;
+        im.pending_graph_meta.vocab = vocab;
+        im.pending_graph_meta.has_snap_in_graph = false;
+        im.pending_graph_meta.is_pingpong = true;
+        im.graph_recording = true;
+        return true;
+    } catch (const std::exception& e) {
+        im.graph_recording = false;
+        im.recording_src_bank = im.state_bank;
+        im.active_mod_graph.reset();
+        if (!im.graph_warned_disabled) {
+            std::cerr << "Qwen4GpuBackend: second-bank capture failed (" << e.what()
                       << "); falling back to eager mode.\n";
             im.graph_warned_disabled = true;
         }
@@ -4085,10 +4429,16 @@ bool Qwen4GpuBackend::graph_end_capture() {
         im.graph_recording = false;
         auto exec = im.active_mod_graph->finalize();
         im.active_mod_graph.reset();
-        auto& slot = im.graph_slots[im.pending_graph_slot];
+        const int bank = im.pending_graph_meta.is_pingpong ? im.recording_src_bank : 0;
+        auto& slot = im.graph_slots[im.pending_graph_slot][bank];
         slot = {};
         slot.valid = true;
         slot.exec.emplace(std::move(exec));
+        if (im.pending_pre_ple_exec.has_value()) {
+            slot.pre_ple_exec.emplace(std::move(*im.pending_pre_ple_exec));
+            im.pending_pre_ple_exec.reset();
+        }
+        slot.split_before_layer = im.pending_graph_meta.split_before_layer;
         slot.argmax_mode = im.pending_graph_meta.argmax_mode;
         slot.min_qsa_kv_cap = im.pending_graph_meta.min_qsa_kv_cap;
         slot.min_qsa_mask_cap = im.pending_graph_meta.min_qsa_mask_cap;
@@ -4099,9 +4449,12 @@ bool Qwen4GpuBackend::graph_end_capture() {
         slot.hc_lr = im.pending_graph_meta.hc_lr;
         slot.vocab = im.pending_graph_meta.vocab;
         slot.has_snap_in_graph = im.pending_graph_meta.has_snap_in_graph;
+        slot.is_pingpong = im.pending_graph_meta.is_pingpong;
+        im.recording_src_bank = im.state_bank;
         return true;
     } catch (const std::exception& e) {
         im.graph_recording = false;
+        im.recording_src_bank = im.state_bank;
         im.active_mod_graph.reset();
         if (!im.graph_warned_disabled) {
             std::cerr << "Qwen4GpuBackend: command_graph finalize failed (" << e.what()
@@ -4119,7 +4472,9 @@ void Qwen4GpuBackend::graph_abort_capture() {
         try { im.active_mod_graph->end_recording(); } catch (...) {}
         im.active_mod_graph.reset();
     }
+    im.pending_pre_ple_exec.reset();
     im.graph_recording = false;
+    im.recording_src_bank = im.state_bank;
 }
 
 bool Qwen4GpuBackend::graph_prepare_token(const float* emb, int hc, int embd, std::int64_t pos) {
@@ -4152,16 +4507,22 @@ bool Qwen4GpuBackend::graph_set_ple_input(int il, const float* emb, std::size_t 
 bool Qwen4GpuBackend::graph_launch_and_wait(bool argmax_mode, bool& had_miss) {
     Impl& im = *impl_;
     had_miss = false;
-    auto& slot = im.graph_slots[argmax_mode ? 1 : 0];
+    const int bank = im.use_pingpong ? im.state_bank : 0;
+    auto& slot = im.graph_slots[argmax_mode ? 1 : 0][bank];
     if (!slot.valid || !slot.exec.has_value()) return false;
     try {
         im.poll_promotions();
         im.flush_slot_table_if_dirty();
         im.moe_miss_flag_pinned[0] = 0;
         auto& q = get_sycl_queue();
+        if (slot.pre_ple_exec.has_value()) {
+            q.ext_oneapi_graph(*slot.pre_ple_exec);
+        }
         q.ext_oneapi_graph(*slot.exec);
         q.wait();
         had_miss = (im.moe_miss_flag_pinned[0] != 0);
+        im.last_graph_was_pingpong = slot.is_pingpong;
+        if (!had_miss && slot.is_pingpong) im.state_bank ^= 1;
         if (slot.has_snap_in_graph) im.has_snapshot = true;
         return true;
     } catch (const std::exception& e) {
@@ -4174,6 +4535,113 @@ bool Qwen4GpuBackend::graph_launch_and_wait(bool argmax_mode, bool& had_miss) {
         im.use_command_graph = false;
         return false;
     }
+}
+
+bool Qwen4GpuBackend::ple_overlap_enabled() const {
+    return impl_ && impl_->use_ple_overlap && impl_->use_command_graph && !impl_->dbg_disable_ple_gpu;
+}
+
+bool Qwen4GpuBackend::graph_split_before_ple(int il) {
+    Impl& im = *impl_;
+    if (!im.graph_recording || !im.active_mod_graph.has_value() || im.pending_pre_ple_exec.has_value() || il <= 0) {
+        return false;
+    }
+    try {
+        im.active_mod_graph->end_recording();
+        auto pre_exec = im.active_mod_graph->finalize();
+        im.active_mod_graph.reset();
+        auto& q = get_sycl_queue();
+        namespace syclexp = sycl::ext::oneapi::experimental;
+        im.active_mod_graph.emplace(
+            q.get_context(), q.get_device(),
+            sycl::property_list{syclexp::property::graph::assume_buffer_outlives_graph{}});
+        im.active_mod_graph->begin_recording(q);
+        im.pending_pre_ple_exec.emplace(std::move(pre_exec));
+        im.pending_graph_meta.split_before_layer = il;
+        return true;
+    } catch (const std::exception& e) {
+        im.graph_recording = false;
+        im.recording_src_bank = im.state_bank;
+        im.active_mod_graph.reset();
+        im.pending_pre_ple_exec.reset();
+        if (!im.graph_warned_disabled) {
+            std::cerr << "Qwen4GpuBackend: split-graph capture failed (" << e.what()
+                      << "); falling back to unsplit mode.\n";
+            im.graph_warned_disabled = true;
+        }
+        im.use_ple_overlap = false;
+        return false;
+    }
+}
+
+bool Qwen4GpuBackend::graph_has_ple_split(bool argmax_mode) const {
+    const Impl& im = *impl_;
+    const int bank = im.use_pingpong ? im.state_bank : 0;
+    const auto& slot = im.graph_slots[argmax_mode ? 1 : 0][bank];
+    return slot.valid && slot.pre_ple_exec.has_value() && slot.exec.has_value() && slot.split_before_layer > 0;
+}
+
+bool Qwen4GpuBackend::graph_launch_pre_ple(bool argmax_mode) {
+    Impl& im = *impl_;
+    const int bank = im.use_pingpong ? im.state_bank : 0;
+    auto& slot = im.graph_slots[argmax_mode ? 1 : 0][bank];
+    if (!slot.valid || !slot.pre_ple_exec.has_value()) return false;
+    try {
+        im.poll_promotions();
+        im.flush_slot_table_if_dirty();
+        im.moe_miss_flag_pinned[0] = 0;
+        get_sycl_queue().ext_oneapi_graph(*slot.pre_ple_exec);
+        return true;
+    } catch (const std::exception& e) {
+        if (!im.graph_warned_disabled) {
+            std::cerr << "Qwen4GpuBackend: pre-PLE graph launch failed (" << e.what()
+                      << "); falling back to eager mode.\n";
+            im.graph_warned_disabled = true;
+        }
+        im.clear_graphs();
+        im.use_command_graph = false;
+        return false;
+    }
+}
+
+bool Qwen4GpuBackend::graph_launch_post_ple_and_wait(bool argmax_mode, bool& had_miss) {
+    Impl& im = *impl_;
+    had_miss = false;
+    const int bank = im.use_pingpong ? im.state_bank : 0;
+    auto& slot = im.graph_slots[argmax_mode ? 1 : 0][bank];
+    if (!slot.valid || !slot.exec.has_value()) return false;
+    try {
+        auto& q = get_sycl_queue();
+        q.ext_oneapi_graph(*slot.exec);
+        q.wait();
+        had_miss = (im.moe_miss_flag_pinned[0] != 0);
+        im.last_graph_was_pingpong = slot.is_pingpong;
+        if (!had_miss && slot.is_pingpong) im.state_bank ^= 1;
+        if (slot.has_snap_in_graph) im.has_snapshot = true;
+        return true;
+    } catch (const std::exception& e) {
+        if (!im.graph_warned_disabled) {
+            std::cerr << "Qwen4GpuBackend: post-PLE graph launch failed (" << e.what()
+                      << "); falling back to eager mode.\n";
+            im.graph_warned_disabled = true;
+        }
+        im.clear_graphs();
+        im.use_command_graph = false;
+        return false;
+    }
+}
+
+bool Qwen4GpuBackend::ple_gather_emb_to_pinned(int il, const std::int64_t* rows,
+                                               int n_heads, int head_dim) {
+    Impl& im = *impl_;
+    if (il < 0 || il >= im.n_layers || !rows || n_heads <= 0 || head_dim <= 0) return false;
+    if (static_cast<int>(im.ple_emb_host_by_layer.size()) < im.n_layers) {
+        im.ple_emb_host_by_layer.resize(static_cast<std::size_t>(im.n_layers));
+    }
+    const std::size_t n_floats = static_cast<std::size_t>(n_heads) * static_cast<std::size_t>(head_dim);
+    auto& buf = im.ple_emb_host_by_layer[static_cast<std::size_t>(il)];
+    buf.ensure(n_floats);
+    return ple_gather_emb(rows, n_heads, head_dim, buf.data());
 }
 
 void Qwen4GpuBackend::graph_commit_usage() {
@@ -4236,6 +4704,8 @@ bool Qwen4GpuBackend::ple_gather_emb(const std::int64_t* rows, int n_heads, int 
         const std::size_t max_rows = im.ple_table_rows;
         const bool is_iq4 = (im.ple_table_type == GGMLType::IQ4_NL);
         const std::size_t n_blocks = cols / 32;
+        const bool do_prof = im.prof_active();
+        const double t_pf0 = do_prof ? subprof_now_ms() : 0.0;
 #ifdef _WIN32
         struct BmMemRange {
             void* VirtualAddress;
@@ -4269,6 +4739,8 @@ bool Qwen4GpuBackend::ple_gather_emb(const std::int64_t* rows, int n_heads, int 
             }
         }
 #endif
+        const double t_dq0 = do_prof ? subprof_now_ms() : 0.0;
+        if (do_prof) im.subprof.ple_prefetch_ms += t_dq0 - t_pf0;
         for (int h = 0; h < n_heads; ++h) {
             float* dst = emb_out + static_cast<std::size_t>(h) * cols;
             const std::int64_t r = rows[h];
@@ -4288,6 +4760,7 @@ bool Qwen4GpuBackend::ple_gather_emb(const std::int64_t* rows, int n_heads, int 
                 std::memcpy(dst, p, cols * sizeof(float));
             }
         }
+        if (do_prof) im.subprof.ple_dequant_ms += subprof_now_ms() - t_dq0;
         return true;
     }
 
@@ -4408,8 +4881,12 @@ bool Qwen4GpuBackend::gdn_layer_step(int il, std::int64_t pos, const float* cur,
     }
 
     im.ensure_gdn_pools(n_v, S, conv_channels, hist_rows);
-    void* state_ptr = im.gdn_state_ptr(il);
-    float* hist_ptr = im.gdn_hist_ptr(il);
+    const int src_b = (im.graph_recording && im.use_pingpong) ? im.recording_src_bank : im.state_bank;
+    const int dst_b = (im.graph_recording && im.use_pingpong) ? (src_b ^ 1) : src_b;
+    void* state_ptr = im.gdn_state_ptr_bank(il, src_b);
+    void* state_out_ptr = (dst_b != src_b) ? im.gdn_state_ptr_bank(il, dst_b) : nullptr;
+    float* hist_ptr = im.gdn_hist_ptr_bank(il, src_b);
+    float* hist_out_ptr = (dst_b != src_b) ? im.gdn_hist_ptr_bank(il, dst_b) : nullptr;
     if (!state_ptr || !hist_ptr) return false;
     if (im.gdn_out_cap < static_cast<std::size_t>(val_dim)) {
         im.gdn_out_dev = Buffer(static_cast<std::size_t>(val_dim) * sizeof(float));
@@ -4980,6 +5457,48 @@ bool Qwen4GpuBackend::moe_layer_step(int il, const float* cur, int embd, int n_f
     std::memcpy(out, im.moe_out_host.data(), embd_z * sizeof(float));
     im.hits += static_cast<std::size_t>(n_used) * 3;
     return true;
+}
+
+void Qwen4GpuBackend::get_stats(Qwen4BackendStats& out) const {
+    const Impl& im = *impl_;
+    out.vram_hits = im.vram_ex_hits;
+    out.spill_hits = im.spill_ex_hits;
+    out.disk_hits = im.disk_ex_hits;
+    out.cpu_misses = im.cpu_ex_misses;
+    out.promotes = im.promotes;
+    out.swaps = im.swaps;
+    query_dxgi_vram_mb(out.free_vram_mb, out.vram_usage_mb, out.vram_budget_mb);
+}
+
+bool Qwen4GpuBackend::subprofile_enabled() const {
+    return impl_ && impl_->subprofile;
+}
+
+void Qwen4GpuBackend::get_subprofile(Qwen4Subprofile& out) const {
+    out = impl_ ? impl_->subprof : Qwen4Subprofile{};
+}
+
+void Qwen4GpuBackend::reset_subprofile() {
+    if (impl_) impl_->subprof = Qwen4Subprofile{};
+}
+
+void Qwen4GpuBackend::add_ple_rows_ms(double ms) {
+    if (impl_ && impl_->prof_active()) impl_->subprof.ple_rows_ms += ms;
+}
+
+void Qwen4GpuBackend::drain_promotions() {
+    Impl& im = *impl_;
+    for (;;) {
+        bool busy = false;
+        {
+            std::lock_guard<std::mutex> lk(im.promo_mu);
+            busy = !im.promo_queue.empty() || im.promo_pending.load() > 0;
+        }
+        if (!busy) break;
+        std::this_thread::yield();
+    }
+    im.poll_promotions();
+    im.flush_slot_table_if_dirty();
 }
 
 std::size_t Qwen4GpuBackend::resident_bytes() const { return impl_->resident_total; }

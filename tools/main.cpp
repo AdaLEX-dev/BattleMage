@@ -1,9 +1,88 @@
 #include <battlemage/device.h>
 #include <battlemage/scheduler.h>
 #include "runtime.h"
+#include <algorithm>
+#include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+namespace {
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+double percentile_sorted(const std::vector<double>& sorted, double p) {
+    if (sorted.empty()) return 0.0;
+    const double idx = p * static_cast<double>(sorted.size() - 1);
+    const std::size_t lo = static_cast<std::size_t>(idx);
+    const std::size_t hi = std::min(lo + 1, sorted.size() - 1);
+    const double frac = idx - static_cast<double>(lo);
+    return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+
+void write_env_flags_json(std::ostream& os) {
+    const char* keys[] = {
+        "BATTLEMAGE_V095_GRAPH",
+        "BATTLEMAGE_V095_HC3",
+        "BATTLEMAGE_V095_HCFUSE",
+        "BATTLEMAGE_V095_MOE",
+        "BATTLEMAGE_V095_QSA",
+        "BATTLEMAGE_V095_PLE",
+        "BATTLEMAGE_V095_PLE_OVERLAP",
+        "BATTLEMAGE_V095_ARGMAX",
+        "BATTLEMAGE_GDN_FP32_STATE",
+        "BATTLEMAGE_MOE_CBIAS",
+        "BATTLEMAGE_MOE_CPROT",
+        "BATTLEMAGE_EXPERT_CACHE_MB",
+        "BATTLEMAGE_PINNED_EXPERT_MB",
+        "BATTLEMAGE_RAM_CACHE_MB",
+        "BATTLEMAGE_BMG_CACHE",
+        "BATTLEMAGE_QWEN4_TIMING",
+        "BATTLEMAGE_QWEN4_SUBPROFILE",
+    };
+    os << "{";
+    bool first = true;
+    for (const char* k : keys) {
+        if (const char* v = std::getenv(k)) {
+            if (!first) os << ", ";
+            first = false;
+            os << "\"" << k << "\": \"" << json_escape(v) << "\"";
+        }
+    }
+    os << "}";
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
     std::cout << "Battlemage LLM Inference Engine v0.9.5 (Intel Arc Battlemage Xe2-HPG)\n";
@@ -14,6 +93,10 @@ int main(int argc, char** argv) {
     std::string prompt = "Hello, Battlemage!";
     std::string system_prompt = "You are a helpful assistant.";
     std::string chat_message;
+    std::string bench_json_path;
+    if (const char* ej = std::getenv("BATTLEMAGE_BENCH_JSON")) {
+        if (ej[0] != '\0') bench_json_path = ej;
+    }
     int max_new_tokens = 64;
     bool info_only = false;
     bool force_cpu = false;
@@ -30,6 +113,7 @@ int main(int argc, char** argv) {
         if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (arg == "--tokenizer" && i + 1 < argc) tokenizer_path = argv[++i];
         else if (arg == "--prompt" && i + 1 < argc) prompt = argv[++i];
+        else if (arg == "--bench-json" && i + 1 < argc) bench_json_path = argv[++i];
         else if (arg == "--chat" && i + 1 < argc) { chat_mode = true; chat_message = argv[++i]; }
         else if (arg == "--system" && i + 1 < argc) system_prompt = argv[++i];
         else if (arg == "--tokens" && i + 1 < argc) max_new_tokens = std::stoi(argv[++i]);
@@ -141,6 +225,108 @@ int main(int argc, char** argv) {
                   << " ms | decode: " << rt.last_decode_tokens()
                   << " tokens in " << rt.last_decode_ms()
                   << " ms (" << tps << " tok/s)\n";
+    }
+
+    if (!bench_json_path.empty()) {
+        std::ofstream jf(bench_json_path, std::ios::out | std::ios::trunc);
+        if (!jf) {
+            std::cerr << "Warning: failed to open --bench-json path: " << bench_json_path << "\n";
+        } else {
+            const auto& steps = rt.last_decode_step_ms();
+            std::vector<double> sorted = steps;
+            std::sort(sorted.begin(), sorted.end());
+            const double p50_ms = percentile_sorted(sorted, 0.50);
+            const double p90_ms = percentile_sorted(sorted, 0.90);
+            const double min_ms = sorted.empty() ? 0.0 : sorted.front();
+            const double mean_tps = (rt.last_decode_tokens() > 0 && rt.last_decode_ms() > 0.0)
+                ? static_cast<double>(rt.last_decode_tokens()) / (rt.last_decode_ms() / 1000.0) : 0.0;
+            const double med_tps = p50_ms > 0.0 ? (1000.0 / p50_ms) : 0.0;
+            const double p10_tps = p90_ms > 0.0 ? (1000.0 / p90_ms) : 0.0;
+            const double peak_tps = min_ms > 0.0 ? (1000.0 / min_ms) : 0.0;
+            const char* sha_env = std::getenv("BATTLEMAGE_GIT_SHA");
+            const std::string git_sha = (sha_env && sha_env[0] != '\0') ? sha_env : "unknown";
+            battlemage::Qwen4BackendStats qstats;
+            const bool has_qstats = rt.get_qwen4_stats(qstats);
+            battlemage::Qwen4Subprofile sp;
+            const bool has_sp = rt.get_qwen4_subprofile(sp) && sp.tokens_profiled > 0;
+
+            jf << std::fixed << std::setprecision(4);
+            jf << "{\n";
+            jf << "  \"git_sha\": \"" << json_escape(git_sha) << "\",\n";
+            jf << "  \"mode\": \"ar\",\n";
+            jf << "  \"model\": \"" << json_escape(model_path) << "\",\n";
+            jf << "  \"prompt_tokens\": " << rt.last_prompt_tokens() << ",\n";
+            jf << "  \"decode_tokens\": " << rt.last_decode_tokens() << ",\n";
+            jf << "  \"ttft_ms\": " << rt.last_prefill_ms() << ",\n";
+            jf << "  \"total_decode_ms\": " << rt.last_decode_ms() << ",\n";
+            jf << "  \"mean_tok_s\": " << mean_tps << ",\n";
+            jf << "  \"median_tok_s\": " << med_tps << ",\n";
+            jf << "  \"p10_tok_s\": " << p10_tps << ",\n";
+            jf << "  \"peak_tok_s\": " << peak_tps << ",\n";
+            jf << "  \"p50_ms\": " << p50_ms << ",\n";
+            jf << "  \"p90_ms\": " << p90_ms << ",\n";
+            jf << "  \"min_ms\": " << min_ms << ",\n";
+            jf << "  \"per_token_ms\": [";
+            for (std::size_t i = 0; i < steps.size(); ++i) {
+                if (i > 0) jf << ", ";
+                jf << steps[i];
+            }
+            jf << "],\n";
+            jf << "  \"free_vram_mb\": " << (has_qstats ? qstats.free_vram_mb : 0.0) << ",\n";
+            jf << "  \"vram_usage_mb\": " << (has_qstats ? qstats.vram_usage_mb : 0.0) << ",\n";
+            jf << "  \"vram_budget_mb\": " << (has_qstats ? qstats.vram_budget_mb : 0.0) << ",\n";
+            jf << "  \"vram_hits\": " << (has_qstats ? qstats.vram_hits : 0) << ",\n";
+            jf << "  \"spill_hits\": " << (has_qstats ? qstats.spill_hits : 0) << ",\n";
+            jf << "  \"disk_hits\": " << (has_qstats ? qstats.disk_hits : 0) << ",\n";
+            jf << "  \"cpu_misses\": " << (has_qstats ? qstats.cpu_misses : 0) << ",\n";
+            jf << "  \"promotes\": " << (has_qstats ? qstats.promotes : 0) << ",\n";
+            jf << "  \"swaps\": " << (has_qstats ? qstats.swaps : 0) << ",\n";
+            jf << "  \"env_flags\": ";
+            write_env_flags_json(jf);
+            jf << ",\n";
+            jf << "  \"per_phase_ms\": ";
+            if (has_sp) {
+                const double inv = 1.0 / static_cast<double>(sp.tokens_profiled);
+                jf << "{\n";
+                jf << "    \"tokens_profiled\": " << sp.tokens_profiled << ",\n";
+                jf << "    \"ple_rows_ms\": " << sp.ple_rows_ms * inv << ",\n";
+                jf << "    \"ple_prefetch_ms\": " << sp.ple_prefetch_ms * inv << ",\n";
+                jf << "    \"ple_dequant_ms\": " << sp.ple_dequant_ms * inv << ",\n";
+                jf << "    \"ple_h2d_f16_ms\": " << sp.ple_h2d_f16_ms * inv << ",\n";
+                jf << "    \"ple_key_val_ms\": " << sp.ple_key_val_ms * inv << ",\n";
+                jf << "    \"ple_post_ms\": " << sp.ple_post_ms * inv << ",\n";
+                jf << "    \"ffn_hc_mix_ms\": " << sp.ffn_hc_mix_ms * inv << ",\n";
+                jf << "    \"ffn_hc_xn_ms\": " << sp.ffn_hc_xn_ms * inv << ",\n";
+                jf << "    \"ffn_hc_wd_ms\": " << sp.ffn_hc_wd_ms * inv << ",\n";
+                jf << "    \"ffn_hc_wu_ms\": " << sp.ffn_hc_wu_ms * inv << ",\n";
+                jf << "    \"ffn_router_gemv_ms\": " << sp.ffn_router_gemv_ms * inv << ",\n";
+                jf << "    \"ffn_router_topk_ms\": " << sp.ffn_router_topk_ms * inv << ",\n";
+                jf << "    \"ffn_moe_p1_ms\": " << sp.ffn_moe_p1_ms * inv << ",\n";
+                jf << "    \"ffn_moe_p2_ms\": " << sp.ffn_moe_p2_ms * inv << ",\n";
+                jf << "    \"ffn_moe_miss_ms\": " << sp.ffn_moe_miss_ms * inv << ",\n";
+                jf << "    \"qsa_hc_mix_ms\": " << sp.qsa_hc_mix_ms * inv << ",\n";
+                jf << "    \"qsa_proj_idx_ms\": " << sp.qsa_proj_idx_ms * inv << ",\n";
+                jf << "    \"qsa_proj_qkv_ms\": " << sp.qsa_proj_qkv_ms * inv << ",\n";
+                jf << "    \"qsa_prep_norm_ms\": " << sp.qsa_prep_norm_ms * inv << ",\n";
+                jf << "    \"qsa_indexer_topk_ms\": " << sp.qsa_indexer_topk_ms * inv << ",\n";
+                jf << "    \"qsa_attn_ms\": " << sp.qsa_attn_ms * inv << ",\n";
+                jf << "    \"qsa_wo_combine_ms\": " << sp.qsa_wo_combine_ms * inv << ",\n";
+                jf << "    \"gdn_hc_mix_ms\": " << sp.gdn_hc_mix_ms * inv << ",\n";
+                jf << "    \"gdn_proj_ms\": " << sp.gdn_proj_ms * inv << ",\n";
+                jf << "    \"gdn_prep_ms\": " << sp.gdn_prep_ms * inv << ",\n";
+                jf << "    \"gdn_state_ms\": " << sp.gdn_state_ms * inv << ",\n";
+                jf << "    \"gdn_norm_gate_ms\": " << sp.gdn_norm_gate_ms * inv << ",\n";
+                jf << "    \"gdn_out_combine_ms\": " << sp.gdn_out_combine_ms * inv << ",\n";
+                jf << "    \"lm_hc_mix_ms\": " << sp.lm_hc_mix_ms * inv << ",\n";
+                jf << "    \"lm_head_ms\": " << sp.lm_head_ms * inv << ",\n";
+                jf << "    \"lm_argmax_ms\": " << sp.lm_argmax_ms * inv << ",\n";
+                jf << "    \"graph_snap_ms\": " << sp.graph_snap_ms * inv << "\n";
+                jf << "  }\n";
+            } else {
+                jf << "{}\n";
+            }
+            jf << "}\n";
+        }
     }
 
     return 0;

@@ -576,9 +576,9 @@ void test_qwen4_gpu_parity() {
     BM_CHECK(rt_gpu.load_model(path.string()));
     std::vector<float> gpu_warm, gpu_logits1, gpu_logits2;
     BM_CHECK(rt_gpu.forward_tokens(toks, gpu_warm));
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    rt_gpu.drain_backend_promotions();
     BM_CHECK(rt_gpu.forward_tokens(toks, gpu_warm));
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    rt_gpu.drain_backend_promotions();
     BM_CHECK(rt_gpu.forward_tokens(toks, gpu_logits1));
     BM_CHECK(rt_gpu.forward_tokens(toks, gpu_logits2)); // verifies GDN hist/state reset at pos==0
 
@@ -600,6 +600,43 @@ void test_qwen4_gpu_parity() {
         nc += static_cast<double>(c) * c;
         ng += static_cast<double>(g) * g;
     }
+    auto compute_top1_and_kl = [&](const std::vector<float>& p_logits,
+                                   const std::vector<float>& q_logits,
+                                   std::size_t& top1_match, double& mean_kl) {
+        top1_match = 0;
+        double kl_sum = 0.0;
+        for (std::size_t t = 0; t < toks.size(); ++t) {
+            const std::size_t off = t * static_cast<std::size_t>(D.vocab);
+            float mp = -1e30f, mq = -1e30f;
+            int ap = 0, aq = 0;
+            for (int v = 0; v < D.vocab; ++v) {
+                const float pv = p_logits[off + static_cast<std::size_t>(v)];
+                const float qv = q_logits[off + static_cast<std::size_t>(v)];
+                if (pv > mp) { mp = pv; ap = v; }
+                if (qv > mq) { mq = qv; aq = v; }
+            }
+            if (ap == aq) ++top1_match;
+            double sp = 0.0, sq = 0.0;
+            for (int v = 0; v < D.vocab; ++v) {
+                sp += std::exp(static_cast<double>(p_logits[off + static_cast<std::size_t>(v)] - mp));
+                sq += std::exp(static_cast<double>(q_logits[off + static_cast<std::size_t>(v)] - mq));
+            }
+            const double log_sp = std::log(sp), log_sq = std::log(sq);
+            double kl = 0.0;
+            for (int v = 0; v < D.vocab; ++v) {
+                const double logp = static_cast<double>(p_logits[off + static_cast<std::size_t>(v)] - mp) - log_sp;
+                const double logq = static_cast<double>(q_logits[off + static_cast<std::size_t>(v)] - mq) - log_sq;
+                const double p = std::exp(logp);
+                kl += p * (logp - logq);
+            }
+            kl_sum += kl;
+        }
+        mean_kl = kl_sum / static_cast<double>(toks.size());
+    };
+    std::size_t top1_cpu_gpu = 0;
+    double kl_cpu_gpu = 0.0;
+    compute_top1_and_kl(cpu_logits, gpu_logits1, top1_cpu_gpu, kl_cpu_gpu);
+
     const double cos_sim = (nc > 0.0 && ng > 0.0) ? (dot / (std::sqrt(nc) * std::sqrt(ng))) : 0.0;
     const std::size_t last_off = (toks.size() - 1) * static_cast<std::size_t>(D.vocab);
     auto argmax_at = [&](const std::vector<float>& v, std::size_t off) {
@@ -610,7 +647,9 @@ void test_qwen4_gpu_parity() {
     const int gpu_arg = argmax_at(gpu_logits1, last_off);
     const int gpu_arg2 = argmax_at(gpu_logits2, last_off);
     std::cout << "Qwen4 GPU parity: max_diff=" << max_diff
-              << " (max_abs_cpu=" << max_abs_cpu << ", cos_sim=" << cos_sim << ")"
+              << " (max_abs_cpu=" << max_abs_cpu << ", cos_sim=" << cos_sim
+              << ", top1=" << top1_cpu_gpu << "/" << toks.size()
+              << ", mean_kl=" << kl_cpu_gpu << ")"
               << " reset_diff=" << reset_diff
               << " argmax(cpu=" << cpu_arg << ", gpu1=" << gpu_arg << ", gpu2=" << gpu_arg2 << ")\n";
     BM_CHECK(reset_diff < 1e-5f);
@@ -618,6 +657,42 @@ void test_qwen4_gpu_parity() {
     // BMG-Q4 4-bit weights introduce ~10% per-matrix error on random Gaussian weights.
     BM_CHECK(cos_sim > 0.90);
     BM_CHECK(max_diff < 0.75f * max_abs_cpu);
+
+    // Sub-check: FP16 vs FP32 GDN state precision (confirming q/k L2-norm + state rounding).
+    {
+#ifdef _WIN32
+        _putenv_s("BATTLEMAGE_GDN_FP32_STATE", "1");
+#else
+        setenv("BATTLEMAGE_GDN_FP32_STATE", "1", 1);
+#endif
+        Runtime rt_f32;
+        rt_f32.set_use_gpu(true);
+        BM_CHECK(rt_f32.load_model(path.string()));
+        std::vector<float> f32_warm, f32_logits;
+        BM_CHECK(rt_f32.forward_tokens(toks, f32_warm));
+        rt_f32.drain_backend_promotions();
+        BM_CHECK(rt_f32.forward_tokens(toks, f32_warm));
+        rt_f32.drain_backend_promotions();
+        BM_CHECK(rt_f32.forward_tokens(toks, f32_logits));
+#ifdef _WIN32
+        _putenv_s("BATTLEMAGE_GDN_FP32_STATE", "0");
+#else
+        setenv("BATTLEMAGE_GDN_FP32_STATE", "0", 1);
+#endif
+        float gdn_max_diff = 0.0f;
+        for (std::size_t i = 0; i < f32_logits.size(); ++i) {
+            gdn_max_diff = std::max(gdn_max_diff, std::fabs(f32_logits[i] - gpu_logits1[i]));
+        }
+        std::size_t gdn_top1 = 0;
+        double gdn_kl = 0.0;
+        compute_top1_and_kl(f32_logits, gpu_logits1, gdn_top1, gdn_kl);
+        std::cout << "Qwen4 GDN FP16 vs FP32 state: max_diff=" << gdn_max_diff
+                  << " top1=" << gdn_top1 << "/" << toks.size()
+                  << " mean_kl=" << gdn_kl << "\n";
+        BM_CHECK(gdn_top1 == toks.size());
+        BM_CHECK(gdn_kl < 1e-3);
+        BM_CHECK(gdn_max_diff < 5e-2f);
+    }
 
     std::error_code ec;
     std::filesystem::remove(path, ec);
@@ -670,9 +745,9 @@ void test_qwen4_bmg_cache() {
         BM_CHECK(rt1.load_model(path.string()));
         std::vector<float> warm;
         BM_CHECK(rt1.forward_tokens(toks, warm));
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        rt1.drain_backend_promotions();
         BM_CHECK(rt1.forward_tokens(toks, warm));
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        rt1.drain_backend_promotions();
         BM_CHECK(rt1.forward_tokens(toks, logits1));
         std::vector<float> logits1b;
         BM_CHECK(rt1.forward_tokens(toks, logits1b));
@@ -757,56 +832,69 @@ void test_qwen4_graph_vs_eager_parity() {
         BM_CHECK(rt_e.load_model(path.string()));
         std::vector<float> warm;
         BM_CHECK(rt_e.forward_tokens(toks, warm));
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        rt_e.drain_backend_promotions();
         BM_CHECK(rt_e.forward_tokens(toks, warm));
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        rt_e.drain_backend_promotions();
         BM_CHECK(rt_e.forward_tokens(toks, eager_logits));
     }
 
-    set_env("BATTLEMAGE_V095_GRAPH", "1");
-    set_env("BATTLEMAGE_V095_ARGMAX", "1");
-
-    std::vector<float> graph_logits1, graph_logits2;
-    {
-        Runtime rt_g;
-        rt_g.set_use_gpu(true);
-        BM_CHECK(rt_g.load_model(path.string()));
-        std::vector<float> warm;
-        BM_CHECK(rt_g.forward_tokens(toks, warm));
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        BM_CHECK(rt_g.forward_tokens(toks, warm));
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        BM_CHECK(rt_g.forward_tokens(toks, graph_logits1));
-        BM_CHECK(rt_g.forward_tokens(toks, graph_logits2)); // replay across reset_sequence(0)
-    }
-
-    BM_CHECK(eager_logits.size() == graph_logits1.size());
+    // Verify BOTH unsplit (PLE_OVERLAP=0) and split (PLE_OVERLAP=1) command_graph replay
+    // with zero sleep() padding — deterministic drain_backend_promotions() only.
     float max_diff = 0.0f;
     float reset_diff = 0.0f;
-    for (std::size_t i = 0; i < eager_logits.size(); ++i) {
-        BM_CHECK(std::isfinite(graph_logits1[i]));
-        BM_CHECK(std::isfinite(graph_logits2[i]));
-        max_diff = std::max(max_diff, std::fabs(graph_logits1[i] - eager_logits[i]));
-        reset_diff = std::max(reset_diff, std::fabs(graph_logits2[i] - graph_logits1[i]));
+    for (int ov = 0; ov <= 1; ++ov) {
+        set_env("BATTLEMAGE_V095_GRAPH", "1");
+        set_env("BATTLEMAGE_V095_ARGMAX", "1");
+        set_env("BATTLEMAGE_V095_PLE_OVERLAP", ov ? "1" : "0");
+
+        std::vector<float> graph_logits1, graph_logits2;
+        {
+            Runtime rt_g;
+            rt_g.set_use_gpu(true);
+            BM_CHECK(rt_g.load_model(path.string()));
+            std::vector<float> warm;
+            BM_CHECK(rt_g.forward_tokens(toks, warm));
+            rt_g.drain_backend_promotions();
+            BM_CHECK(rt_g.forward_tokens(toks, warm));
+            rt_g.drain_backend_promotions();
+            BM_CHECK(rt_g.forward_tokens(toks, graph_logits1));
+            BM_CHECK(rt_g.forward_tokens(toks, graph_logits2)); // replay across reset_sequence(0)
+        }
+
+        BM_CHECK(eager_logits.size() == graph_logits1.size());
+        float ov_max_diff = 0.0f;
+        float ov_reset_diff = 0.0f;
+        for (std::size_t i = 0; i < eager_logits.size(); ++i) {
+            BM_CHECK(std::isfinite(graph_logits1[i]));
+            BM_CHECK(std::isfinite(graph_logits2[i]));
+            ov_max_diff = std::max(ov_max_diff, std::fabs(graph_logits1[i] - eager_logits[i]));
+            ov_reset_diff = std::max(ov_reset_diff, std::fabs(graph_logits2[i] - graph_logits1[i]));
+        }
+        std::cout << "Qwen4 graph vs eager (PLE_OVERLAP=" << ov << "): max_diff=" << ov_max_diff
+                  << " reset_diff=" << ov_reset_diff << "\n";
+        BM_CHECK(ov_max_diff < 1e-4f);
+        BM_CHECK(ov_reset_diff < 1e-5f);
+        max_diff = std::max(max_diff, ov_max_diff);
+        reset_diff = std::max(reset_diff, ov_reset_diff);
     }
 
-    // Verify 2-stage GPU argmax inside command_graph matches argmax(logits) on every step.
+    // Verify 2-stage GPU argmax inside split command_graph matches argmax(logits) on every step.
     {
         set_env("BATTLEMAGE_V095_GRAPH", "1");
         set_env("BATTLEMAGE_V095_ARGMAX", "1");
+        set_env("BATTLEMAGE_V095_PLE_OVERLAP", "1");
         Runtime rt_a;
         rt_a.set_use_gpu(true);
         BM_CHECK(rt_a.load_model(path.string()));
         std::vector<float> warm;
         BM_CHECK(rt_a.forward_tokens(toks, warm));
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        rt_a.drain_backend_promotions();
         BM_CHECK(rt_a.forward_tokens(toks, warm));
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        rt_a.drain_backend_promotions();
 
         const int sid_a = rt_a.create_sequence();
         std::vector<std::int32_t> argmax_seq;
         const std::vector<std::int32_t> prefix = {1, 5, 12, 7};
-        // Feed prefix via forward_batch_paged_argmax? Use single-token steps from pos 0 to stay on sid_a.
         for (std::size_t i = 0; i < prefix.size(); ++i) {
             BatchStepInput bi;
             bi.seq_ids = {sid_a};
@@ -835,9 +923,9 @@ void test_qwen4_graph_vs_eager_parity() {
         rt_ref.set_use_gpu(true);
         BM_CHECK(rt_ref.load_model(path.string()));
         BM_CHECK(rt_ref.forward_tokens(toks, warm));
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        rt_ref.drain_backend_promotions();
         BM_CHECK(rt_ref.forward_tokens(toks, warm));
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        rt_ref.drain_backend_promotions();
         const int sid_r = rt_ref.create_sequence();
         std::vector<std::int32_t> ref_seq;
         for (std::size_t i = 0; i < prefix.size(); ++i) {
@@ -867,13 +955,9 @@ void test_qwen4_graph_vs_eager_parity() {
         BM_CHECK(argmax_seq == ref_seq);
     }
 
-    std::cout << "Qwen4 graph vs eager: max_diff=" << max_diff
-              << " reset_diff=" << reset_diff << "\n";
-    BM_CHECK(max_diff < 1e-4f);
-    BM_CHECK(reset_diff < 1e-5f);
-
     set_env("BATTLEMAGE_V095_GRAPH", "1");
     set_env("BATTLEMAGE_V095_ARGMAX", "1");
+    set_env("BATTLEMAGE_V095_PLE_OVERLAP", "1");
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }
