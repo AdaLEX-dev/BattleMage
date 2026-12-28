@@ -6905,7 +6905,8 @@ void kernel_qsa_prep_norm_f32(const float* idx_kraw, float* idx_raw_cache,
                               float* idx_pool_cache,
                               std::size_t pos, int n_heads, int n_kv, int hd,
                               int idx_h, int idx_dim, int kpool, int rope_dim,
-                              float rope_theta, float rms_eps, const std::int64_t* pos_dev) {
+                              float rope_theta, float rms_eps, const std::int64_t* pos_dev,
+                              std::size_t idx_raw_ring_tok) {
     auto& q = get_sycl_queue();
     const std::size_t pos_static = pos;
     const std::int64_t* pdev = pos_dev;
@@ -6921,8 +6922,9 @@ void kernel_qsa_prep_norm_f32(const float* idx_kraw, float* idx_raw_cache,
         q.parallel_for(sycl::nd_range<1>(wg, wg), [=](sycl::nd_item<1> item) {
             const std::size_t tid = item.get_local_id(0);
             const std::size_t pp = pdev ? static_cast<std::size_t>(*pdev) : pos_static;
+            const std::size_t pp_row = (idx_raw_ring_tok > 0) ? (pp % idx_raw_ring_tok) : pp;
             for (int d = static_cast<int>(tid); d < idx_dim; d += 128) {
-                idx_raw_cache[pp * static_cast<std::size_t>(idx_dim) + d] = idx_kraw[d];
+                idx_raw_cache[pp_row * static_cast<std::size_t>(idx_dim) + d] = idx_kraw[d];
             }
             if (!do_pool) return;
             const std::size_t tt = pp + 1;
@@ -6935,7 +6937,9 @@ void kernel_qsa_prep_norm_f32(const float* idx_kraw, float* idx_raw_cache,
             for (int d = static_cast<int>(tid); d < idx_dim; d += 128) {
                 float s = 0.0f;
                 for (std::size_t m = 0; m < kp; ++m) {
-                    s += idx_raw_cache[(tok0 + m) * static_cast<std::size_t>(idx_dim) + d];
+                    const std::size_t tm = tok0 + m;
+                    const std::size_t r_idx = (idx_raw_ring_tok > 0) ? (tm % idx_raw_ring_tok) : tm;
+                    s += idx_raw_cache[r_idx * static_cast<std::size_t>(idx_dim) + d];
                 }
                 const float pv = s * inv_k;
                 row[d] = pv;
@@ -8792,14 +8796,17 @@ void kernel_gdn_norm_gate_batch_f16(const float* oh, const float* z_base, int z_
 }
 
 void kernel_qsa_copy_idx_raw(const float* idx_kraw, float* idx_raw_cache,
-                             int M, std::size_t pos0, int idx_dim) {
+                             int M, std::size_t pos0, int idx_dim,
+                             std::size_t idx_raw_ring_tok) {
     if (M <= 0 || idx_dim <= 0) return;
     auto& q = get_sycl_queue();
     const std::size_t total = static_cast<std::size_t>(M) * static_cast<std::size_t>(idx_dim);
     q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
         const std::size_t t = idx[0] / static_cast<std::size_t>(idx_dim);
         const std::size_t d = idx[0] % static_cast<std::size_t>(idx_dim);
-        idx_raw_cache[(pos0 + t) * static_cast<std::size_t>(idx_dim) + d] =
+        const std::size_t tok = pos0 + t;
+        const std::size_t ridx = (idx_raw_ring_tok > 0) ? (tok % idx_raw_ring_tok) : tok;
+        idx_raw_cache[ridx * static_cast<std::size_t>(idx_dim) + d] =
             idx_kraw[t * static_cast<std::size_t>(idx_dim) + d];
     });
 }
@@ -8807,7 +8814,8 @@ void kernel_qsa_copy_idx_raw(const float* idx_kraw, float* idx_raw_cache,
 void kernel_qsa_pool_batch_f32(const float* idx_raw_cache, float* idx_pool_cache,
                                const float* idx_k_norm,
                                std::size_t pos0, int M, int idx_dim, int kpool,
-                               int rope_dim, float rope_theta, float rms_eps) {
+                               int rope_dim, float rope_theta, float rms_eps,
+                               std::size_t idx_raw_ring_tok) {
     if (M <= 0 || idx_dim <= 0 || kpool <= 0) return;
     auto& q = get_sycl_queue();
     const std::size_t tt_end = pos0 + static_cast<std::size_t>(M);
@@ -8829,7 +8837,9 @@ void kernel_qsa_pool_batch_f32(const float* idx_raw_cache, float* idx_pool_cache
         for (int d = static_cast<int>(tid); d < idx_dim; d += 128) {
             float s = 0.0f;
             for (std::size_t m = 0; m < kp; ++m) {
-                s += idx_raw_cache[(tok0 + m) * static_cast<std::size_t>(idx_dim) + static_cast<std::size_t>(d)];
+                const std::size_t tm = tok0 + m;
+                const std::size_t ridx = (idx_raw_ring_tok > 0) ? (tm % idx_raw_ring_tok) : tm;
+                s += idx_raw_cache[ridx * static_cast<std::size_t>(idx_dim) + static_cast<std::size_t>(d)];
             }
             const float pv = s * inv_k;
             row[d] = pv;

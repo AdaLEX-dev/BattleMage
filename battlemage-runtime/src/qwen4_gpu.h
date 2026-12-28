@@ -21,8 +21,10 @@ public:
     Qwen4GpuBackend();
     ~Qwen4GpuBackend() override;
 
-    // Build resident weights from `model`, reserve `expert_cache_mb` VRAM for BMG-Q4 expert slots.
-    bool init(const Model* model, std::size_t expert_cache_mb = 8192, bool verbose = true);
+    // Build resident weights from `model`, reserve up to `expert_cache_mb` VRAM for expert slots
+    // (or auto-sized via DXGI against `target_ctx` when BATTLEMAGE_DXGI_ARENA != 0).
+    bool init(const Model* model, std::size_t expert_cache_mb = 8192, bool verbose = true,
+              std::size_t target_ctx = 0);
 
     bool has_weight(const std::string& name) const override;
     bool has_experts() const override { return true; }

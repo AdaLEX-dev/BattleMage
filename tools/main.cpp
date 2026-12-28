@@ -210,6 +210,8 @@ int main(int argc, char** argv) {
               << " | Quant: " << battlemage::quant_mode_name(qmode)
               << " | KV: " << (kv_q8 ? "KV-Q8" : "FP16") << "\n";
 
+    const std::size_t effective_ctx = (ctx_tokens > 0) ? ctx_tokens : 4096;
+    rt.set_target_context(effective_ctx);
     if (!rt.load_model(model_path)) {
         std::cerr << "Failed to load model: " << model_path << "\n";
         return 1;
@@ -221,7 +223,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    const std::size_t effective_ctx = (ctx_tokens > 0) ? ctx_tokens : 4096;
     const std::size_t pages = (effective_ctx + 15) / 16 + 8;
     if (!rt.init_kv_cache(pages, 16)) {
         std::cerr << "Failed to initialize paged KV cache (" << pages << " pages)\n";

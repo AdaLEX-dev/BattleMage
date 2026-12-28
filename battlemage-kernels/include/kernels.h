@@ -490,7 +490,8 @@ void kernel_qsa_prep_norm_f32(const float* idx_kraw, float* idx_raw_cache,
                               std::size_t pos, int n_heads, int n_kv, int hd,
                               int idx_h, int idx_dim, int kpool, int rope_dim,
                               float rope_theta, float rms_eps,
-                              const std::int64_t* pos_dev = nullptr);
+                              const std::int64_t* pos_dev = nullptr,
+                              std::size_t idx_raw_ring_tok = 0);
 
 // GPU QSA indexer + top-k block keep_mask (device pointer, zero host sync).
 // Fast path: if top_k >= n_pool * kpool, fills keep_mask[0..total_tok) = 1.
@@ -550,11 +551,13 @@ void kernel_gdn_norm_gate_batch_f16(const float* oh, const float* z_base, int z_
                                     int M, int n_v, int S, float eps);
 
 void kernel_qsa_copy_idx_raw(const float* idx_kraw, float* idx_raw_cache,
-                             int M, std::size_t pos0, int idx_dim);
+                             int M, std::size_t pos0, int idx_dim,
+                             std::size_t idx_raw_ring_tok = 0);
 void kernel_qsa_pool_batch_f32(const float* idx_raw_cache, float* idx_pool_cache,
                                const float* idx_k_norm,
                                std::size_t pos0, int M, int idx_dim, int kpool,
-                               int rope_dim, float rope_theta, float rms_eps);
+                               int rope_dim, float rope_theta, float rms_eps,
+                               std::size_t idx_raw_ring_tok = 0);
 void kernel_qsa_norm_rope_batch_f32(const float* idx_q_raw, float* idx_q_norm_out,
                                     const float* qgate, float* qnorm_q, float* gate_q,
                                     const float* kcur, float* knorm_k,

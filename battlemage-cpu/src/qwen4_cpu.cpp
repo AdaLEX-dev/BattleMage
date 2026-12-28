@@ -786,20 +786,35 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
         }
     }
     if (use_layer_major && backend_) {
-        const std::size_t N = tokens.size();
-        const std::int64_t pos0 = st.num_tokens;
-        if (backend_->prefill_full_begin(tokens, pos0, static_cast<int>(N), hc, embd)) {
-            std::vector<std::int64_t> ple_rows_all(N * static_cast<std::size_t>(n_heads_ple));
+        // Macro-window cap prevents [N, hc, embd] residual allocation exploding at 96K+ ctx.
+        std::size_t lm_max_tokens = 4096;
+        if (const char* mw = std::getenv("BATTLEMAGE_PREFILL_LM_MAX_TOKENS")) {
+            const int v = std::atoi(mw);
+            if (v > 0) lm_max_tokens = static_cast<std::size_t>(std::clamp(v, 512, 8192));
+        }
+        bool lm_ok = true;
+        for (std::size_t w0 = 0; w0 < tokens.size(); w0 += lm_max_tokens) {
+            const std::size_t wn = std::min(lm_max_tokens, tokens.size() - w0);
+            const bool is_final_win = (w0 + wn == tokens.size());
+            std::vector<std::int32_t> win_tokens(
+                tokens.begin() + static_cast<std::ptrdiff_t>(w0),
+                tokens.begin() + static_cast<std::ptrdiff_t>(w0 + wn));
+            const std::int64_t pos0 = st.num_tokens;
+            if (!backend_->prefill_full_begin(win_tokens, pos0, static_cast<int>(wn), hc, embd)) {
+                lm_ok = false;
+                break;
+            }
+            std::vector<std::int64_t> ple_rows_all(wn * static_cast<std::size_t>(n_heads_ple));
             {
                 const auto t_ple0 = std::chrono::high_resolution_clock::now();
                 std::vector<std::int32_t> wprev = st.prev_tokens;
-                for (std::size_t t = 0; t < N; ++t) {
+                for (std::size_t t = 0; t < wn; ++t) {
                     std::vector<std::int64_t> rr;
-                    compute_ple_rows(st, tokens[t], rr); // uses st.prev_tokens; we update below via saved copy
+                    compute_ple_rows(st, win_tokens[t], rr);
                     std::memcpy(ple_rows_all.data() + t * static_cast<std::size_t>(n_heads_ple),
                                 rr.data(), static_cast<std::size_t>(n_heads_ple) * sizeof(std::int64_t));
                     const int n_keep = std::max<int>(ngram - 1, 0);
-                    st.prev_tokens.push_back(tokens[t]);
+                    st.prev_tokens.push_back(win_tokens[t]);
                     if (static_cast<int>(st.prev_tokens.size()) > n_keep) {
                         st.prev_tokens.erase(st.prev_tokens.begin());
                     }
@@ -812,8 +827,8 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
             constexpr int SUB = 512;
             for (int il = 0; il < static_cast<int>(cfg_.n_layers); ++il) {
                 const LayerWeights& lw = *layers_[static_cast<std::size_t>(il)];
-                for (std::size_t t0 = 0; t0 < N; t0 += static_cast<std::size_t>(SUB)) {
-                    const int m = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(SUB), N - t0));
+                for (std::size_t t0 = 0; t0 < wn; t0 += static_cast<std::size_t>(SUB)) {
+                    const int m = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(SUB), wn - t0));
                     const std::int64_t sp0 = pos0 + static_cast<std::int64_t>(t0);
                     if (!backend_->prefill_full_set_slice(static_cast<int>(t0), m, hc, embd)) return false;
                     if (lw.is_ple) {
@@ -849,14 +864,14 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
                         }
                     }
                 }
-                if (!backend_->prefill_full_layer_moe(il, static_cast<int>(N), lw.hc_ffn_norm.data(),
+                if (!backend_->prefill_full_layer_moe(il, static_cast<int>(wn), lw.hc_ffn_norm.data(),
                                                       moe_lam_, moe_prot_)) {
                     return false;
                 }
             }
 
-            // Advance sequence state once for the whole prompt.
-            for (std::int32_t tok : tokens) {
+            // Advance sequence state for this macro-window.
+            for (std::int32_t tok : win_tokens) {
                 st.num_tokens++;
                 const int n_keep = std::max<int>(ngram - 1, 0);
                 st.prev_tokens.push_back(tok);
@@ -864,12 +879,12 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
                     st.prev_tokens.erase(st.prev_tokens.begin());
                 }
             }
-            if (compute_logits) {
+            if (is_final_win && compute_logits) {
                 std::vector<float> chunk_last;
-                if (!backend_->prefill_full_end(static_cast<int>(N), hc, embd, chunk_last)) {
+                if (!backend_->prefill_full_end(static_cast<int>(wn), hc, embd, chunk_last)) {
                     return false;
                 }
-                backend_->set_token_pos(pos0 + static_cast<std::int64_t>(N) - 1);
+                backend_->set_token_pos(pos0 + static_cast<std::int64_t>(wn) - 1);
                 last_logits.assign(static_cast<std::size_t>(vocab), 0.0f);
                 const auto t_lm0 = std::chrono::high_resolution_clock::now();
                 backend_->output_hc_lm_dev_step(head_hc_norm_.data(), hc, embd, hc_lr,
@@ -877,6 +892,8 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
                 backend_->add_prefill_lm_ms(std::chrono::duration<double, std::milli>(
                     std::chrono::high_resolution_clock::now() - t_lm0).count());
             }
+        }
+        if (lm_ok) {
             backend_->add_prefill_wall_ms(std::chrono::duration<double, std::milli>(
                 std::chrono::high_resolution_clock::now() - t_prefill_wall0).count());
             return compute_logits ? !last_logits.empty() : true;

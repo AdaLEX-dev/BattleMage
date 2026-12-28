@@ -1142,10 +1142,12 @@ void kernel_qsa_prep_norm_f32(const float* idx_kraw, float* idx_raw_cache,
                               float* idx_pool_cache,
                               std::size_t pos, int n_heads, int n_kv, int hd,
                               int idx_h, int idx_dim, int kpool, int rope_dim,
-                              float rope_theta, float rms_eps, const std::int64_t* pos_dev) {
+                              float rope_theta, float rms_eps, const std::int64_t* pos_dev,
+                              std::size_t idx_raw_ring_tok) {
     (void)idx_kraw; (void)idx_raw_cache; (void)idx_q_raw; (void)idx_q_norm_out;
     (void)qgate; (void)qnorm_q; (void)gate_q; (void)kcur; (void)knorm_k;
     (void)idx_k_norm; (void)idx_q_norm; (void)attn_q_norm; (void)attn_k_norm;
+    (void)idx_raw_ring_tok;
     (void)idx_pool_cache; (void)pos; (void)n_heads; (void)n_kv; (void)hd;
     (void)idx_h; (void)idx_dim; (void)kpool; (void)rope_dim; (void)rope_theta; (void)rms_eps;
     (void)pos_dev;
@@ -1231,15 +1233,17 @@ void kernel_gdn_norm_gate_batch_f16(const float* oh, const float* z_base, int z_
     (void)M; (void)n_v; (void)S; (void)eps;
 }
 void kernel_qsa_copy_idx_raw(const float* idx_kraw, float* idx_raw_cache,
-                             int M, std::size_t pos0, int idx_dim) {
-    (void)idx_kraw; (void)idx_raw_cache; (void)M; (void)pos0; (void)idx_dim;
+                             int M, std::size_t pos0, int idx_dim,
+                             std::size_t idx_raw_ring_tok) {
+    (void)idx_kraw; (void)idx_raw_cache; (void)M; (void)pos0; (void)idx_dim; (void)idx_raw_ring_tok;
 }
 void kernel_qsa_pool_batch_f32(const float* idx_raw_cache, float* idx_pool_cache,
                                const float* idx_k_norm,
                                std::size_t pos0, int M, int idx_dim, int kpool,
-                               int rope_dim, float rope_theta, float rms_eps) {
+                               int rope_dim, float rope_theta, float rms_eps,
+                               std::size_t idx_raw_ring_tok) {
     (void)idx_raw_cache; (void)idx_pool_cache; (void)idx_k_norm; (void)pos0; (void)M;
-    (void)idx_dim; (void)kpool; (void)rope_dim; (void)rope_theta; (void)rms_eps;
+    (void)idx_dim; (void)kpool; (void)rope_dim; (void)rope_theta; (void)rms_eps; (void)idx_raw_ring_tok;
 }
 void kernel_qsa_norm_rope_batch_f32(const float* idx_q_raw, float* idx_q_norm_out,
                                     const float* qgate, float* qnorm_q, float* gate_q,

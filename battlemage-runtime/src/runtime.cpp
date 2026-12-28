@@ -691,7 +691,7 @@ bool Runtime::load_model(const std::string& path) {
 #ifdef BATTLEMAGE_USE_SYCL
         if (using_gpu()) {
             auto be = std::make_unique<Qwen4GpuBackend>();
-            if (be->init(model_.get(), 8960, true)) {
+            if (be->init(model_.get(), 8960, true, target_ctx_)) {
                 qwen4_engine_->set_linear_backend(be.get());
                 std::cout << "Runtime: Qwen4 GPU linear backend active (BMG-Q4 resident + expert LRU)\n";
                 qwen4_backend_ = std::move(be);

@@ -64,6 +64,10 @@ public:
     void set_kv_quant(KVQuantMode mode);
     KVQuantMode kv_quant() const { return kv_quant_; }
 
+    // Hint target context length before load_model() so DXGI-queried expert arenas reserve KV headroom.
+    void set_target_context(std::size_t ctx_tokens) { target_ctx_ = ctx_tokens; }
+    std::size_t target_context() const { return target_ctx_; }
+
     // Paged KV cache & multi-sequence session management (M5)
     bool init_kv_cache(std::size_t max_pages, std::size_t page_tokens = 16);
     int create_sequence();
@@ -171,6 +175,7 @@ private:
     std::size_t prefix_cache_saved_tokens_ = 0;
     int next_seq_id_ = 1;
     std::size_t kv_page_tokens_ = 16;
+    std::size_t target_ctx_ = 0;
     bool model_loaded_ = false;
     bool use_gpu_ = true;
     QuantMode quant_mode_ = QuantMode::FP16;
