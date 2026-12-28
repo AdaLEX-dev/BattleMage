@@ -138,12 +138,15 @@ public:
     void get_subprofile(Qwen4Subprofile& out) const override;
     void reset_subprofile() override;
     void add_ple_rows_ms(double ms) override;
+    void add_prefill_lm_ms(double ms) override;
+    void add_prefill_ple_rows_ms(double ms) override;
+    void add_prefill_wall_ms(double ms) override;
     void drain_promotions() override;
 
     bool prefill_chunk_begin(const std::vector<std::int32_t>& tokens, std::int64_t pos0,
                              int M, int hc, int embd) override;
     bool prefill_chunk_ple(int il, int M,
-                           const std::vector<std::int64_t>& ple_rows_all,
+                           const std::int64_t* ple_rows_all,
                            int n_heads, int head_dim,
                            const float* norm_k, const float* norm_q,
                            const float* norm_c, const float* conv_w,
@@ -166,6 +169,11 @@ public:
     bool prefill_chunk_end(int M, int hc, int embd, int hc_lr,
                            float eps, int vocab,
                            std::vector<float>& last_logits) override;
+    bool prefill_full_begin(const std::vector<std::int32_t>& tokens, std::int64_t pos0,
+                            int N, int hc, int embd) override;
+    bool prefill_full_set_slice(int t0, int M, int hc, int embd) override;
+    bool prefill_full_layer_moe(int il, int N, const float* hc_ffn_norm, float lam, int prot) override;
+    bool prefill_full_end(int N, int hc, int embd, std::vector<float>& last_logits) override;
 
     std::size_t resident_bytes() const;
     std::size_t expert_cache_bytes() const;

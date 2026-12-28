@@ -16,6 +16,29 @@ struct Qwen4BackendStats {
     std::size_t vram_hits = 0, spill_hits = 0, disk_hits = 0;
     std::size_t cpu_misses = 0, promotes = 0, swaps = 0;
     double free_vram_mb = 0.0, vram_usage_mb = 0.0, vram_budget_mb = 0.0;
+    // Prefill diagnostics (per prompt)
+    std::size_t unique_non_vram_experts = 0;
+    std::size_t total_non_vram_loads = 0;
+    double disk_writeback_ms = 0.0;
+    std::size_t disk_writeback_count = 0;
+    std::size_t prefill_tokens = 0;
+    double prefill_wall_ms = 0.0;
+    double prefill_emb_ms = 0.0;
+    double prefill_ple_ms = 0.0, prefill_ple_rows_ms = 0.0;
+    double prefill_ple_gather_ms = 0.0, prefill_ple_lin_ms = 0.0, prefill_ple_post_ms = 0.0;
+    double prefill_gdn_ms = 0.0, prefill_gdn_hc_ms = 0.0, prefill_gdn_proj_ms = 0.0;
+    double prefill_gdn_prep_ms = 0.0, prefill_gdn_wy_ms = 0.0;
+    double prefill_gdn_state_ms = 0.0, prefill_gdn_out_ms = 0.0;
+    double prefill_qsa_ms = 0.0, prefill_qsa_hc_ms = 0.0, prefill_qsa_proj_idx_ms = 0.0;
+    double prefill_qsa_proj_qkv_ms = 0.0, prefill_qsa_norm_rope_ms = 0.0;
+    double prefill_qsa_topk_ms = 0.0, prefill_qsa_attn_ms = 0.0, prefill_qsa_wo_ms = 0.0;
+    double prefill_moe_ms = 0.0, prefill_moe_hc_ms = 0.0, prefill_moe_router_ms = 0.0;
+    double prefill_moe_bucket_ms = 0.0, prefill_moe_vram_ms = 0.0, prefill_moe_nonvram_ms = 0.0;
+    double prefill_moe_epilogue_ms = 0.0, prefill_moe_h2d_wait_ms = 0.0;
+    double prefill_nv_t2_ms = 0.0, prefill_nv_t3_ms = 0.0, prefill_nv_t4_ms = 0.0;
+    double prefill_nv_spill_ms = 0.0, prefill_nv_wait_ms = 0.0, prefill_nv_disp_ms = 0.0;
+    std::size_t prefill_nv_t2_n = 0, prefill_nv_t3_n = 0, prefill_nv_t4_n = 0, prefill_nv_waves = 0;
+    double prefill_end_ms = 0.0, prefill_lm_ms = 0.0;
 };
 
 struct Qwen4Subprofile {
@@ -249,7 +272,7 @@ public:
     virtual bool prefill_chunk_begin(const std::vector<std::int32_t>& /*tokens*/, std::int64_t /*pos0*/,
                                      int /*M*/, int /*hc*/, int /*embd*/) { return false; }
     virtual bool prefill_chunk_ple(int /*il*/, int /*M*/,
-                                   const std::vector<std::int64_t>& /*ple_rows_all*/,
+                                   const std::int64_t* /*ple_rows_all*/,
                                    int /*n_heads*/, int /*head_dim*/,
                                    const float* /*norm_k*/, const float* /*norm_q*/,
                                    const float* /*norm_c*/, const float* /*conv_w*/,
@@ -274,12 +297,24 @@ public:
                                    float /*eps*/, int /*vocab*/,
                                    std::vector<float>& /*last_logits*/) { return false; }
 
+    // v0.9.8 Layer-Major full-prompt prefill hooks (each non-VRAM expert loaded once per layer).
+    virtual bool prefill_full_begin(const std::vector<std::int32_t>& /*tokens*/, std::int64_t /*pos0*/,
+                                    int /*N*/, int /*hc*/, int /*embd*/) { return false; }
+    virtual bool prefill_full_set_slice(int /*t0*/, int /*M*/, int /*hc*/, int /*embd*/) { return false; }
+    virtual bool prefill_full_layer_moe(int /*il*/, int /*N*/, const float* /*hc_ffn_norm*/,
+                                        float /*lam*/, int /*prot*/) { return false; }
+    virtual bool prefill_full_end(int /*N*/, int /*hc*/, int /*embd*/,
+                                  std::vector<float>& /*last_logits*/) { return false; }
+
     // Telemetry & internal sub-profiling (zero overhead when subprofile_enabled() == false).
     virtual void get_stats(Qwen4BackendStats& /*out*/) const {}
     virtual bool subprofile_enabled() const { return false; }
     virtual void get_subprofile(Qwen4Subprofile& /*out*/) const {}
     virtual void reset_subprofile() {}
     virtual void add_ple_rows_ms(double /*ms*/) {}
+    virtual void add_prefill_lm_ms(double /*ms*/) {}
+    virtual void add_prefill_ple_rows_ms(double /*ms*/) {}
+    virtual void add_prefill_wall_ms(double /*ms*/) {}
     virtual void drain_promotions() {}
 };
 

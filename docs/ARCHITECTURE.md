@@ -1,6 +1,6 @@
 # Battlemage Architecture Reference
 
-> **Status:** `v0.9.7` (Stage 2 Chunked W4A8 XMX Prefill) is verified on Arc B580 (`experimental`). Builds on `v0.9.6` Phase A (split-graph PLE overlap, ping-pong dual-bank GDN/PLE state, `K_SPLITS=8` HC `wd`, structured JSON bench + subprofile) with 128–1024-token chunked prefill (`BATTLEMAGE_PREFILL_CHUNK`, default 512), token-sorted grouped XMX MoE, WY GDN prefill parity-tested to `< 1e-8`, and 4K needle-in-haystack exact retrieval (`382.3 tok/s`, `9.94 s` TTFT, `4,449 MiB` peak host RAM). See [`HANDOFF.MD`](../HANDOFF.MD) for verified benchmarks.
+> **Status:** `v0.9.8` (Layer-Major XMX Prefill) is verified on Arc B580 (`experimental`). Builds on `v0.9.7` chunked W4A8 XMX prefill with Layer-Major full-prompt scheduling (every non-VRAM expert loaded once per layer, `dup=0`), XMX GDN WY (`1,794 → 425–432 ms`, scalar fallback `< 6.1e-9` / `< 6.7e-8` parity), direct-global XMX QSA FlashAttention (`529 → 211–227 ms`), paired-tile grouped XMX MoE (`gateup 638 → 187 ms`, `down 352 → 115 ms`), adaptive up-to-5,120 MiB pinned spillover + direct pinned DMA + overlapped async disk reads/background writeback, and token/PLE row dedup. Verified 4K needle-in-haystack warm prefill: `3,209–3,278 ms` (`1,158–1,184 tok/s`, exact `COBALT-HERON-4827`, `6.1 GiB` peak host RAM; cold `BATTLEMAGE_BMG_CACHE=0`: `17.54 s` / `216.5 tok/s`, `11.7 GiB` peak RAM), warm 16-tok decode `124.41 tok/s` median of medians (peak `129.23 tok/s`). See [`HANDOFF.MD`](../HANDOFF.MD) for verified benchmarks.
 
 Battlemage is a from-scratch C++20 LLM inference engine targeting **Intel Arc Battlemage (`bmg-g21`, Xe2-HPG)** discrete GPUs via oneAPI Level Zero / SYCL and ESIMD XMX kernels.
 
@@ -75,15 +75,15 @@ All public kernel entry points live in [`battlemage-kernels/include/kernels.h`](
 | `kernel_moe_combine_share_f32` / `kernel_moe_combine_f32` | Combines routed MoE output with sigmoid-gated shared expert (null-safe for CPU-only misses). |
 | `kernel_add_inplace_f32` | In-place vector add (`moe_out_dev += moe_cpu_dev` for hybrid GPU+CPU miss overlap). |
 
-### 2.6 Stage 2 Chunked Prefill Batch Kernels (`v0.9.7`)
+### 2.6 Stage 2 / v0.9.8 Prefill Batch Kernels
 | Kernel | Description |
 |---|---|
 | `kernel_hc_{broadcast,xn,down_post,mix_final,combine}_batch_*` | Batched 4-stream HC projections & residual combines over `M` chunk tokens via W4A8 XMX. |
-| `kernel_gdn_prep_batch_f32` / `kernel_gdn_wy_state_update_f32` | Causal conv1d + SiLU + L2 norms over `M` tokens, and chunked WY Gated DeltaNet state update (coalesced subgroup Gram matrix + SLM `K/Q`, `WG=256`, FP32 state). |
-| `kernel_qsa_{copy_idx_raw,pool,norm_rope,index_topk_mask,attention}_batch_*` | Batched QSA indexer pooling, IMROPE, top-k mask, and tiled online-softmax GQA attention (`Bq=8`, `native::exp2`, unrolled). |
+| `kernel_gdn_prep_batch_f32` / `kernel_gdn_wy_state_update_f32` | Causal conv1d + SiLU + L2 norms over `M` tokens, and chunked WY Gated DeltaNet state update. `v0.9.8` dispatches FP16-input XMX DPAS kernels (`gdn_wy_gram_xmx_kernel`, `gdn_wy_m0kq_xmx_kernel`, `gdn_wy_out_xmx_kernel`, `gdn_wy_state_xmx_kernel`; FP32 accum, stable FP32 triangular solve, `BATTLEMAGE_GDN_WY_SCALAR=1` falls back to the scalar coalesced-subgroup path). |
+| `kernel_qsa_{copy_idx_raw,pool,norm_rope,index_topk_mask,attention}_batch_*` | Batched QSA indexer pooling, IMROPE, top-k mask, and attention. `kernel_qsa_attention_batch_f32` dispatches `launch_qsa_flash_xmx<ND>` (`ND ∈ {1,2,4,8,16}`): direct-global 2D-load XMX FlashAttention over a zero-extra-VRAM FP16 scratch mirror (FP32 online softmax accum, causal + `keep_mask` tile skipping, gated output; `BATTLEMAGE_QSA_XMX=0` falls back to scalar). |
 | `kernel_ple_post_batch_f32` | Batched PLE gating, RMSNorm, dilated depthwise causal conv, residual add and history shift. |
-| `kernel_moe_router_batch_f32` / `kernel_moe_grouped_{gate_up_swiglu,down,tail_gemv}_*` | Batched MoE top-k router, token-sorted grouped ESIMD W4A8 gate+up+SwiGLU and down kernels for `m_b >= 3`, and 2-launch batched GEMV tail for 1–2 token buckets. |
-| `kernel_moe_{gather_pad_f16,down_reduce_f32,chunk_combine_hc_f32}` | Group token gather/pad, deterministic per-token weighted reduce, and shared-expert + HC residual combine. |
+| `kernel_moe_router_batch_f32` / `kernel_moe_grouped_{gate_up_swiglu,down,tail_gemv}_*` | Batched MoE top-k router, token-sorted grouped ESIMD W4A8 gate+up+SwiGLU and down kernels (paired-tile `GroupedGateUpKernel`/`GroupedDownKernel` sharing weight loads across 2×8-row tiles per 16-col tile; 16-row padded buckets) for `m_b >= 3`, and 2-launch batched GEMV tail for 1–2 token buckets. |
+| `kernel_moe_{gather_pad_f16,down_reduce_f32,accum_batch_f32,shexp_init_out_f32,chunk_combine_hc_f32}` | Group token gather/pad, deterministic per-token weighted reduce (`accum_batch_f32` for Layer-Major batched touches), shared-expert init and HC residual combine. |
 
 ### 2.5 Core Utility & Embedding Kernels
 `kernel_f32_to_f16`, `kernel_f16_to_f32`, `kernel_rms_norm_f32`, `kernel_rms_norm_to_f16`, `kernel_add_rms_norm_to_f16`, `kernel_swiglu_f32`, `kernel_swiglu_split_to_f16`, `kernel_split_qkv_f32`, `kernel_add_f32`, `kernel_embedding_{f32,f16,q4,q3,fp8}_to_f32`, `kernel_gather_rows_f32`, `kernel_argmax_f32`.
@@ -130,11 +130,11 @@ Token 0..N per step (v0.8.0 verified warm all-resident):
   total     = 10.52 - 11.69 ms/tok  (85.5 - 95.0 tok/s warm peak!)
 ```
 
-### Expert Resolution Hierarchy (`v0.9.0` WIP in `qwen4_gpu.cpp`)
-1. **Tier 1 — VRAM Resident Arena (`raw_arena`)**: 5,280 `BMG-Q4` slots (`132/layer × 40 layers`). Zero copy, zero extra sync.
-2. **Tier 2 — Pinned Host `BMG-Q4` Spillover Pool → VRAM Scratch Ring**: Adaptive LRU pool (`sycl::malloc_host`, capped for 16 GB RAM). Streams over PCIe 4.0 asynchronously into 8 scratch slots inside `raw_arena` with zero extra sync.
-3. **Tier 3 — Indexed Append-Only Disk Cache (`qwen4-experts.bmgq4`)**: Loaded into an LRU pinned spillover slot via Win32 64-bit random-access I/O, then async-DMA'd to a VRAM scratch slot.
-4. **Tier 4 — CPU AVX2 `Q8_K` Microbatch**: Only brand-new cold experts fall back to CPU, overlapped with GPU hits and shared expert, and queued for background transcoding to `.bmgq4` + VRAM/spillover promotion.
+### Expert Resolution Hierarchy (`v0.9.8` in `qwen4_gpu.cpp`)
+1. **Tier 1 — VRAM Resident Arena (`raw_arena`)**: 5,280 `BMG-Q4` slots (`132/layer × 40 layers`; `v0.9.8` auto-reserves 256 MiB of budget for Layer-Major workspace). Zero copy, zero extra sync.
+2. **Tier 2 — Pinned Host `BMG-Q4` Spillover Pool → VRAM Staging**: Adaptive LRU pool (`sycl::malloc_host`, `v0.9.8`: `min(5120 MB, avail - 3584 MB, 32% total)`, 3,034 slots on this host). Prefill in Layer-Major issues `q.memcpy` directly from the pinned spillover pointer into the VRAM staging buffer (no intermediate CPU copy) behind double-buffered `STAGE_SLOTS=64` (108 MiB) ping-pong staging.
+3. **Tier 3 — Indexed Append-Only Disk Cache (`qwen4-experts.bmgq4`)**: Loaded into staging via Win32 64-bit `FILE_FLAG_OVERLAPPED` positional/parallel reads (with sequential fallback), then H2D to VRAM staging.
+4. **Tier 4 — Cold Transcode / CPU AVX2 `Q8_K` Fallback**: Brand-new cold experts fall back to CPU/A.VX2 microbatch or parallel 3-part host transcode in prefill, then are queued to a background disk-writer thread (`append_expert_to_disk_async`) and pinned spillover promotion so NVMe write-backs do not block timed prefill waves.
 
 ---
 
@@ -158,6 +158,8 @@ Used for standard dense GGUF models (`!model->is_qwen4()`):
 | `--model <path>` | `models/example.gguf` | Path to GGUF (for sharded models, shard 1 or 2 auto-discovers the rest). |
 | `--tokenizer <path>` | auto from GGUF | Optional external tokenizer path. |
 | `--prompt <text>` | `"Hello, Battlemage!"` | Raw completion prompt. |
+| `--prompt-file <path>` | — | Read raw completion prompt from a UTF-8 file. |
+| `--bench-json <path>` | — | Write structured JSON benchmark metrics on exit. |
 | `--chat <msg>` | off | Format with model chat template (ChatML+thinking on Qwen4, Instruct on Llama-3) and stream. |
 | `--system <text>` | `"You are a helpful assistant."` | System prompt for `--chat`. |
 | `--tokens <n>` | `64` | Maximum new tokens to generate. |
@@ -174,9 +176,16 @@ Used for standard dense GGUF models (`!model->is_qwen4()`):
 | Variable | Default | Description |
 |---|---|---|
 | `BATTLEMAGE_EXPERT_CACHE_MB` | `8960` | VRAM budget in MiB for `BMG-Q4` expert arena (+ scratch ring in v0.9.0 WIP). |
-| `BATTLEMAGE_PINNED_EXPERT_MB` | adaptive `<=2560` | *(v0.9.0 WIP)* Pinned host `BMG-Q4` spillover pool budget in MiB (`0` disables). |
+| `BATTLEMAGE_PINNED_EXPERT_MB` | adaptive `<=5120` | Pinned host `BMG-Q4` spillover pool budget in MiB (`v0.9.8`: `min(5120, GlobalMemoryStatusEx avail - 3584, 32% total)`, `0` disables; 3,034 slots on this host). |
 | `BATTLEMAGE_RAM_CACHE_MB` | adaptive (capped `1536` w/ spill) | Raw GGUF CPU-fallback slice cache budget in MiB. |
-| `BATTLEMAGE_BMG_CACHE` | `1` (enabled) | *(v0.9.0 WIP)* Set `0` to disable `qwen4-resident.bmgq4` and `qwen4-experts.bmgq4` disk caches. |
+| `BATTLEMAGE_BMG_CACHE` | `1` (enabled) | Set `0` to disable `qwen4-resident.bmgq4` and `qwen4-experts.bmgq4` disk caches. |
+| `BATTLEMAGE_EXPERT_CACHE_PATH` | `<model_dir>/qwen4-experts.bmgq4` | Override path for the append-only expert disk cache (`0` disables). |
+| `BATTLEMAGE_PREFILL_CHUNK` | `512` (clamp `1..1024`) | Chunk size for chunk-major prefill / Layer-Major threshold when `LAYER_MAJOR` is unset (`tokens >= 512` auto Layer-Major). |
+| `BATTLEMAGE_PREFILL_LAYER_MAJOR` | `1` for `N >= 512` | `0` = force chunk-major, `1` = force Layer-Major full-prompt prefill. |
+| `BATTLEMAGE_PREFILL_STAGE_SLOTS` | `64` (Layer-Major) / `32` (chunk-major) | Non-VRAM wave staging slots (`4..128`). |
+| `BATTLEMAGE_PREFILL_PROFILE` | `0` | `1` = print `[PrefillProfile ...]` stage/breakdown/unique/W0/GDN/QSA/NonVram timings. |
+| `BATTLEMAGE_GDN_WY_SCALAR` | `0` | `1` = force scalar coalesced-subgroup WY GDN (bypasses XMX DPAS kernels). |
+| `BATTLEMAGE_QSA_XMX` | `1` | `0` = force scalar online-softmax QSA attention (bypasses direct-global XMX FlashAttention). |
 | `BATTLEMAGE_EXPERT_USAGE` | `<model_dir>/expert-usage.bin` | Usage persistence file path (`0` disables loading/saving). |
 | `BATTLEMAGE_MOE_CBIAS` | `0.2` | LocalMaxxer resident-expert routing bias multiplier (`0` disables). |
 | `BATTLEMAGE_MOE_CPROT` | `5` | Number of top raw-probability experts protected from residency bias. |

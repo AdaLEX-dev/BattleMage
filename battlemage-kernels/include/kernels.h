@@ -624,6 +624,14 @@ void kernel_moe_scatter_weighted_f32(const float* down_f32, const std::int32_t* 
 void kernel_moe_chunk_combine_hc_f32(const float* moe_out, const float* sh_down,
                                      const float* share, const float* inject,
                                      float* res_hc, int M, int hc, int embd);
+void kernel_moe_shexp_init_out_f32(const float* share, const float* sh_down,
+                                   float* moe_out, int M, int embd);
+void kernel_moe_accum_batch_f32(const float* down_rows,
+                                const std::int32_t* tok_local_row_map,
+                                const float* sel_w,
+                                const std::int32_t* touched_toks,
+                                float* moe_out,
+                                int n_touched, int n_used, int embd);
 
 void kernel_cast_f32_to_f16(const float* src, std::uint16_t* dst, std::size_t n);
 void kernel_cast_f16_to_f32(const std::uint16_t* src, float* dst, std::size_t n);

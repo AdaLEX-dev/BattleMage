@@ -63,6 +63,13 @@ void write_env_flags_json(std::ostream& os) {
         "BATTLEMAGE_V095_PINGPONG",
         "BATTLEMAGE_V095_PREFILL",
         "BATTLEMAGE_PREFILL_CHUNK",
+        "BATTLEMAGE_PREFILL_PROFILE",
+        "BATTLEMAGE_PREFILL_LAYER_MAJOR",
+        "BATTLEMAGE_PREFILL_STAGE_SLOTS",
+        "BATTLEMAGE_EXPERT_CACHE_PATH",
+        "BATTLEMAGE_EXPERT_USAGE",
+        "BATTLEMAGE_GDN_WY_SCALAR",
+        "BATTLEMAGE_QSA_XMX",
         "BATTLEMAGE_V095_ARGMAX",
         "BATTLEMAGE_GDN_FP32_STATE",
         "BATTLEMAGE_MOE_CBIAS",
@@ -120,7 +127,7 @@ double query_peak_host_ram_mb() { return 0.0; }
 } // namespace
 
 int main(int argc, char** argv) {
-    std::cout << "Battlemage LLM Inference Engine v0.9.7 (Intel Arc Battlemage Xe2-HPG)\n";
+    std::cout << "Battlemage LLM Inference Engine v0.9.8 (Intel Arc Battlemage Xe2-HPG)\n";
     std::cout << "--------------------------------------------------------\n";
 
     std::string model_path = "models/example.gguf";
@@ -332,8 +339,62 @@ int main(int argc, char** argv) {
             jf << "  \"spill_hits\": " << (has_qstats ? qstats.spill_hits : 0) << ",\n";
             jf << "  \"disk_hits\": " << (has_qstats ? qstats.disk_hits : 0) << ",\n";
             jf << "  \"cpu_misses\": " << (has_qstats ? qstats.cpu_misses : 0) << ",\n";
+            jf << "  \"unique_non_vram_experts\": " << (has_qstats ? qstats.unique_non_vram_experts : 0) << ",\n";
+            jf << "  \"total_non_vram_loads\": " << (has_qstats ? qstats.total_non_vram_loads : 0) << ",\n";
+            jf << "  \"disk_writeback_ms\": " << (has_qstats ? qstats.disk_writeback_ms : 0.0) << ",\n";
+            jf << "  \"disk_writeback_count\": " << (has_qstats ? qstats.disk_writeback_count : 0) << ",\n";
             jf << "  \"promotes\": " << (has_qstats ? qstats.promotes : 0) << ",\n";
             jf << "  \"swaps\": " << (has_qstats ? qstats.swaps : 0) << ",\n";
+            jf << "  \"prefill_profile\": ";
+            if (has_qstats && (qstats.prefill_wall_ms > 0.0 || qstats.prefill_tokens > 0)) {
+                jf << "{\n";
+                jf << "    \"tokens\": " << qstats.prefill_tokens << ",\n";
+                jf << "    \"wall_ms\": " << qstats.prefill_wall_ms << ",\n";
+                jf << "    \"emb_ms\": " << qstats.prefill_emb_ms << ",\n";
+                jf << "    \"ple_ms\": " << qstats.prefill_ple_ms << ",\n";
+                jf << "    \"ple_rows_ms\": " << qstats.prefill_ple_rows_ms << ",\n";
+                jf << "    \"ple_gather_ms\": " << qstats.prefill_ple_gather_ms << ",\n";
+                jf << "    \"ple_lin_ms\": " << qstats.prefill_ple_lin_ms << ",\n";
+                jf << "    \"ple_post_ms\": " << qstats.prefill_ple_post_ms << ",\n";
+                jf << "    \"gdn_ms\": " << qstats.prefill_gdn_ms << ",\n";
+                jf << "    \"gdn_hc_ms\": " << qstats.prefill_gdn_hc_ms << ",\n";
+                jf << "    \"gdn_proj_ms\": " << qstats.prefill_gdn_proj_ms << ",\n";
+                jf << "    \"gdn_prep_ms\": " << qstats.prefill_gdn_prep_ms << ",\n";
+                jf << "    \"gdn_wy_ms\": " << qstats.prefill_gdn_wy_ms << ",\n";
+                jf << "    \"gdn_out_ms\": " << qstats.prefill_gdn_out_ms << ",\n";
+                jf << "    \"qsa_ms\": " << qstats.prefill_qsa_ms << ",\n";
+                jf << "    \"qsa_hc_ms\": " << qstats.prefill_qsa_hc_ms << ",\n";
+                jf << "    \"qsa_proj_idx_ms\": " << qstats.prefill_qsa_proj_idx_ms << ",\n";
+                jf << "    \"qsa_proj_qkv_ms\": " << qstats.prefill_qsa_proj_qkv_ms << ",\n";
+                jf << "    \"qsa_norm_rope_ms\": " << qstats.prefill_qsa_norm_rope_ms << ",\n";
+                jf << "    \"qsa_topk_ms\": " << qstats.prefill_qsa_topk_ms << ",\n";
+                jf << "    \"qsa_attn_ms\": " << qstats.prefill_qsa_attn_ms << ",\n";
+                jf << "    \"qsa_wo_ms\": " << qstats.prefill_qsa_wo_ms << ",\n";
+                jf << "    \"moe_ms\": " << qstats.prefill_moe_ms << ",\n";
+                jf << "    \"moe_hc_ms\": " << qstats.prefill_moe_hc_ms << ",\n";
+                jf << "    \"moe_router_ms\": " << qstats.prefill_moe_router_ms << ",\n";
+                jf << "    \"moe_bucket_ms\": " << qstats.prefill_moe_bucket_ms << ",\n";
+                jf << "    \"moe_vram_ms\": " << qstats.prefill_moe_vram_ms << ",\n";
+                jf << "    \"moe_nonvram_ms\": " << qstats.prefill_moe_nonvram_ms << ",\n";
+                jf << "    \"moe_epilogue_ms\": " << qstats.prefill_moe_epilogue_ms << ",\n";
+                jf << "    \"moe_h2d_wait_ms\": " << qstats.prefill_moe_h2d_wait_ms << ",\n";
+                jf << "    \"nv_t2_ms\": " << qstats.prefill_nv_t2_ms << ",\n";
+                jf << "    \"nv_t3_ms\": " << qstats.prefill_nv_t3_ms << ",\n";
+                jf << "    \"nv_t4_ms\": " << qstats.prefill_nv_t4_ms << ",\n";
+                jf << "    \"nv_spill_ms\": " << qstats.prefill_nv_spill_ms << ",\n";
+                jf << "    \"nv_wait_ms\": " << qstats.prefill_nv_wait_ms << ",\n";
+                jf << "    \"nv_disp_ms\": " << qstats.prefill_nv_disp_ms << ",\n";
+                jf << "    \"nv_t2_n\": " << qstats.prefill_nv_t2_n << ",\n";
+                jf << "    \"nv_t3_n\": " << qstats.prefill_nv_t3_n << ",\n";
+                jf << "    \"nv_t4_n\": " << qstats.prefill_nv_t4_n << ",\n";
+                jf << "    \"nv_waves\": " << qstats.prefill_nv_waves << ",\n";
+                jf << "    \"end_ms\": " << qstats.prefill_end_ms << ",\n";
+                jf << "    \"lm_ms\": " << qstats.prefill_lm_ms << ",\n";
+                jf << "    \"disk_wb_ms\": " << qstats.disk_writeback_ms << "\n";
+                jf << "  },\n";
+            } else {
+                jf << "{},\n";
+            }
             jf << "  \"env_flags\": ";
             write_env_flags_json(jf);
             jf << ",\n";

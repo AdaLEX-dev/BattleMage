@@ -1,6 +1,6 @@
 # Battlemage Master Roadmap: `v0.9.0 → v1.2.0` (Qwen4-35B-A3B Focus)
 
-> **Status:** `v0.9.7` (Stage 2 Chunked W4A8 XMX Prefill) is verified on Arc B580 (`experimental`), following `v0.9.6` Phase A (`123.26 tok/s` warm decode). 4K needle-in-haystack prefill reached `382.3 tok/s` (`9.94 s` TTFT, exact retrieval, `4.45 GiB` peak host RAM). XMX GDN WY, XMX/FP16 QSA FlashAttention, and copy-free MoE spillover DMA are next to reach 1,000+ tok/s prefill. Phase C (`v1.0.0`) follows.
+> **Status:** `v0.9.8` (Layer-Major XMX Prefill) is verified on Arc B580 (`experimental`), beating ArcAngel's `1,056.0 tok/s` public prefill target with **`1,158–1,184 tok/s`** (`3.21–3.28 s` TTFT, exact `COBALT-HERON-4827` needle retrieval, `6.1 GiB` peak host RAM) on 3,798-token warm 4K prompts, and `216.5 tok/s` (`17.54 s`, `11.7 GiB` peak RAM) fully cold with `BATTLEMAGE_BMG_CACHE=0`. Includes XMX GDN WY (`1,794 → 425–432 ms`), direct-global XMX QSA FlashAttention (`529 → 211–227 ms`), paired-tile grouped XMX MoE, Layer-Major dedup (`dup=0`), adaptive up-to-5,120 MiB pinned spillover + direct DMA + async overlapped disk I/O, and token/PLE dedup. Warm 16-tok decode held at `124.41 tok/s` median of medians (peak `129.23`). Stretch 1,500–2,000+ tok/s and Phase C (`v1.0.0`) remain next.
 
 ---
 
@@ -27,6 +27,7 @@
 | **Battlemage `v0.9.5`** *(verified, Arc B580)* | **113.1–113.3 tok/s warm 16t / 88.4 tok/s 40t / 67.9 tok/s chat** | **35.3 tok/s (96t, 297 misses)** | Zero-sync `SYCL command_graph`, lean HC3 (+8.8 tok/s), GPU router + `dyn_hc` `ROWS_PER_SG=2`, FP16 GDN, 2-stage GPU argmax, cached `PrefetchVirtualMemory` PLE, double-buffered warm-fill (4.50–4.77 s); 8/8 CPU & 10/10 SYCL tests |
 | **Battlemage `v0.9.6`** *(verified, Arc B580)* | **123.26 tok/s warm 16t (peak 128.32)** | — | Split-graph PLE overlap (+4.24 tok/s), ping-pong dual-bank GDN/PLE state, `K_SPLITS=8` HC `wd` (-26%), JSON bench + subprofile; 8/8 CPU & 10/10 SYCL tests |
 | **Battlemage `v0.9.7`** *(verified, Arc B580)* | **123+ tok/s warm 16t** | **382.3 tok/s 4K** (9.94 s TTFT) / **281.5** 2K / **194.3** 512 | Stage 2 chunked W4A8 prefill, grouped XMX MoE, WY GDN parity `< 7e-9`, 4K needle exact retrieval (`COBALT-HERON-4827.`), <= 4.45 GiB RAM; 8/8 CPU & 10/10 SYCL tests |
+| **Battlemage `v0.9.8`** *(verified, Arc B580)* | **124.41 tok/s warm 16t** (peak 129.23) | **1,183.6 / 1,158.5 tok/s 4K warm** (3.21–3.28 s TTFT) / **974.4** 2K / **419.7** 512; **216.5 tok/s 4K cold** (`BMG_CACHE=0`, 17.54 s) | Layer-Major prefill (`dup=0`), XMX GDN WY (`425–432 ms`), direct-global XMX QSA (`211–227 ms`), paired-tile grouped MoE (`gateup 187 / down 115 ms`), adaptive 5,120 MiB pinned spillover + direct DMA + async disk, token/PLE dedup; exact 4K needle recall (`COBALT-HERON-4827.`), 6.1 GiB warm / 11.7 GiB cold RAM; 8/8 CPU & 10/10 SYCL tests |
 | **Battlemage `v1.0.0`** *(planned)* | target **150–185 tok/s** | — | `BMG-Q3` SOA expert arena (~6,700+ VRAM slots) + entropy-aware `LocalMaxxer++` |
 | **Battlemage `v1.0.5`** *(planned)* | target **200–300+ tok/s** | — | Native `blk.40` MTP + suffix n-gram + W4A8 verify |
 
@@ -71,7 +72,8 @@ Plan:
 
 ### Phase 5 — `v1.1.0`: Chunked XMX Prefill & Long Context *(Target: 1,000–2,000+ tok/s pp; 128K–1M ctx)*
 - [x] Chunked W4A8 XMX dense prefill pipeline + WY GDN parity (`out_err < 7e-9`, `state_err < 7e-8`), token-sorted grouped ESIMD W4A8 MoE + batched tail GEMV, 4K needle exact retrieval (`v0.9.7`).
-- [ ] XMX-accelerated WY GDN matmuls, XMX/FP16 FlashAttention QSA, copy-free spillover DMA into MoE staging.
+- [x] Layer-Major full-prompt prefill (`v0.9.8`), XMX-accelerated WY GDN (`gdn_wy_*_xmx_kernel`: `1,794 → 425–432 ms`), direct-global XMX/FP16 FlashAttention QSA (`launch_qsa_flash_xmx`: `529 → 211–227 ms`), paired-tile grouped MoE, direct pinned-spillover DMA, async overlapped disk I/O + background write-back, adaptive up-to-5,120 MiB pinned spillover, token/PLE dedup (`1,183.6 / 1,158.5 tok/s` warm 4K, `216.5 tok/s` cold 4K).
+- [ ] Stretch prefill (1,500–2,000+ tok/s): reduce remaining MoE non-VRAM ~730 ms, GDN WY ~425 ms, QSA ~363 ms, embedding/PLE ~250–260 ms.
 - [ ] **Quantized paged QSA KV (`KV-Q8` / `KV-K8V4`)** + pinned RAM overflow for **128K VRAM / 1M RAM context**.
 
 ### Phase 6 — `v1.2.0`: Serving, `.bmg` Native Bundle & Ecosystem

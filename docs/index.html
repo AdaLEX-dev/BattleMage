@@ -44,7 +44,7 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
 <div class="wrap">
   <header>
     <div>
-      <h1>Battlemage <span class="badge ok">v0.9.7 Stage 2 verified</span> <span class="badge">v1.0.0 next</span></h1>
+      <h1>Battlemage <span class="badge ok">v0.9.8 Layer-Major verified</span> <span class="badge">v1.0.0 next</span></h1>
       <div class="sub">From-scratch C++20 / SYCL / ESIMD XMX LLM inference engine for Intel Arc B580 (Xe2-HPG, <code>bmg-g21</code>, 12 GB VRAM)</div>
     </div>
     <div class="sub">Branch: <code>experimental</code> &middot; Source: Fortress Occidant HQ</div>
@@ -58,12 +58,12 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
   </nav>
 
   <section id="ov" class="pane on">
-    <div class="note"><strong>Status notice:</strong> <code>v0.9.7</code> (Stage 2 Chunked W4A8 XMX Prefill) is verified on Arc B580: builds on <code>v0.9.6</code> Phase A (123.26 tok/s warm decode, peak 128.32 tok/s) with chunked W4A8 dense projections, WY Gated DeltaNet prefill parity (<code>&lt; 7e-9</code> error), token-sorted grouped ESIMD W4A8 MoE + batched tail GEMV, and 4K needle-in-haystack exact password retrieval (<code>382.3 tok/s</code> prefill, <code>9.94 s</code> TTFT, <code>4,449 MiB</code> peak host RAM). CPU 8/8 (<code>-Werror</code>, 0 warnings) &amp; SYCL AOT 10/10 tests passing.</div>
+    <div class="note"><strong>Status notice:</strong> <code>v0.9.8</code> (Layer-Major XMX Prefill) is verified on Arc B580: beats ArcAngel's 1,056.0 tok/s public prefill target with <b>1,183.6 tok/s</b> (<code>3.21 s</code> TTFT; verification run <b>1,158.5 tok/s</b> / <code>3.28 s</code>) on 3,798-token 4K needle-in-haystack (<code>COBALT-HERON-4827</code> exact) at <code>6.1 GiB</code> peak host RAM, and <b>216.5 tok/s</b> cold 4K (<code>17.54 s</code>, <code>11.7 GiB</code> RAM; cold 2K <b>145.7 tok/s</b>, cold 512 <b>49.6 tok/s</b>, all exact retrieval, <code>BATTLEMAGE_BMG_CACHE=0</code>). Builds on <code>v0.9.7</code> Stage 2 with Layer-Major full-prompt scheduling (<code>dup=0</code>), XMX GDN WY (<code>1,794 &rarr; 425&ndash;432 ms</code>), direct-global XMX QSA FlashAttention (<code>529 &rarr; 211&ndash;227 ms</code>), paired-tile grouped XMX MoE, adaptive &le;5,120 MiB pinned spillover + direct DMA + async overlapped disk I/O, and token/PLE dedup. Warm 16-tok decode holds at <b>124.41 tok/s</b> median of medians (peak <b>129.23</b>). CPU 8/8 (<code>-Werror</code>, 0 warnings) &amp; SYCL AOT 10/10 tests passing.</div>
     <div class="grid">
-      <div class="card"><div class="ksub">Qwen4-35B-A3B Warm 16t (<code>v0.9.6</code>)</div><div class="kpi" style="color:var(--grn)">123.3 tok/s</div><div class="ksub">peak 128.3 tok/s (0 misses, split-graph + ping-pong)</div></div>
-      <div class="card"><div class="ksub">Qwen4-35B-A3B 4K Cold Prefill (<code>v0.9.7</code>)</div><div class="kpi" style="color:var(--acc)">382.3 tok/s</div><div class="ksub">9.94 s TTFT (3,798 tok), exact needle retrieval, 4.45 GiB RAM</div></div>
-      <div class="card"><div class="ksub">2K / 512 Prefill (<code>v0.9.7</code>)</div><div class="kpi">281.5 / 194.3</div><div class="ksub">tok/s TTFT (7.77 s / 2.85 s), 4.10 / 3.46 GiB peak RAM</div></div>
-      <div class="card"><div class="ksub">Tests (<code>v0.9.7</code>)</div><div class="kpi" style="color:var(--grn)">8/8 &middot; 10/10</div><div class="ksub">CPU (-Werror) &amp; SYCL AOT bmg-g21 (incl. Test 8)</div></div>
+      <div class="card"><div class="ksub">Qwen4-35B-A3B Warm 16t (<code>v0.9.8</code>)</div><div class="kpi" style="color:var(--grn)">124.4 tok/s</div><div class="ksub">median of medians, peak 129.2 tok/s (0 misses, split-graph + ping-pong)</div></div>
+      <div class="card"><div class="ksub">Qwen4-35B-A3B 4K Warm Prefill (<code>v0.9.8</code>)</div><div class="kpi" style="color:var(--acc)">1,183.6 tok/s</div><div class="ksub">3.21 s TTFT (3,798 tok), exact needle retrieval, 6.1 GiB RAM (vs ArcAngel 1,056.0)</div></div>
+      <div class="card"><div class="ksub">4K Cold / 2K / 512 Prefill (<code>v0.9.8</code>)</div><div class="kpi">216.5 / 974.4 / 419.7</div><div class="ksub">tok/s (17.54 s cold 4K, 2.30 s 2K, 1.45 s 512); cold 512/2K/4K: 49.6 / 145.7 / 216.5 tok/s; 11.7&ndash;12.5 GiB cold RAM (warm: 5.7&ndash;6.1 GiB)</div></div>
+      <div class="card"><div class="ksub">Tests (<code>v0.9.8</code>)</div><div class="kpi" style="color:var(--grn)">8/8 &middot; 10/10</div><div class="ksub">CPU (-Werror) &amp; SYCL AOT bmg-g21 (incl. Test 8)</div></div>
     </div>
 
     <div class="card">
@@ -130,7 +130,7 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
           <rect x="606" y="44" width="196" height="64" rx="8" fill="#152238" stroke="#38bdf8"/><text x="704" y="70" font-weight="700">Output HC + LM Head</text><text x="704" y="88" fill="#8fa3c0" font-size="10">248K vocab logits (1 sync)</text>
 
           <rect x="172" y="198" width="144" height="52" rx="7" fill="#0d1f19" stroke="#34d399"/><text x="244" y="220" font-weight="700" fill="#34d399">Tier 1: VRAM Arena</text><text x="244" y="236" fill="#8fa3c0" font-size="10">5,280 slots (8.91 GiB)</text>
-          <rect x="330" y="198" width="144" height="52" rx="7" fill="#1e180c" stroke="#fbbf24"/><text x="402" y="220" font-weight="700" fill="#fbbf24">Tier 2: Pinned Spill</text><text x="402" y="236" fill="#8fa3c0" font-size="10">&le;2.5 GiB &rarr; 8 scratch</text>
+          <rect x="330" y="198" width="144" height="52" rx="7" fill="#1e180c" stroke="#fbbf24"/><text x="402" y="220" font-weight="700" fill="#fbbf24">Tier 2: Pinned Spill</text><text x="402" y="236" fill="#8fa3c0" font-size="10">&le;5.0 GiB &rarr; 64 staging</text>
           <rect x="488" y="198" width="144" height="52" rx="7" fill="#1e180c" stroke="#fbbf24"/><text x="560" y="220" font-weight="700" fill="#fbbf24">Tier 3: .bmgq4 Disk</text><text x="560" y="236" fill="#8fa3c0" font-size="10">BMGE0001 (&gt;4 GiB Win32)</text>
           <rect x="646" y="198" width="156" height="52" rx="7" fill="#231618" stroke="#f87171"/><text x="724" y="220" font-weight="700" fill="#f87171">Tier 4: CPU AVX2 Q8_K</text><text x="724" y="236" fill="#8fa3c0" font-size="10">Cold miss + bg transcode</text>
         </g>
@@ -139,7 +139,7 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
           <path d="M475 128V178H244V198"/><path d="M475 178H402V198"/><path d="M475 178H560V198"/><path d="M475 178H724V198"/>
         </g>
       </svg>
-      <div class="ksub" style="margin-top:8px">See <code>docs/ARCHITECTURE.md</code> for the full kernel catalog, CLI flags, and <code>BATTLEMAGE_*</code> environment variables. Tiers 2 &amp; 3 are part of the paused <code>v0.9.0</code> WIP.</div>
+      <div class="ksub" style="margin-top:8px">See <code>docs/ARCHITECTURE.md</code> for the full kernel catalog, CLI flags, and <code>BATTLEMAGE_*</code> environment variables. Tiers 1&ndash;4 are active in <code>v0.9.8</code> (adaptive &le;5,120 MiB pinned spillover + direct DMA + async overlapped disk I/O).</div>
     </div>
   </section>
 
@@ -165,12 +165,12 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
     </div>
 
     <div class="card">
-      <h2>16.65 GiB Windows 11 RAM Budget (<code>v0.8.0</code> vs <code>v0.9.0</code> WIP)</h2>
+      <h2>16.65 GiB Windows 11 RAM Budget (<code>v0.8.0</code> vs <code>v0.9.8</code>)</h2>
       <table>
-        <thead><tr><th>Region</th><th class="num">v0.8.0 (verified)</th><th class="num">v0.9.0 WIP (coded)</th></tr></thead>
+        <thead><tr><th>Region</th><th class="num">v0.8.0 (verified)</th><th class="num">v0.9.8 (verified)</th></tr></thead>
         <tbody>
           <tr><td>CPU FP32 copies of GPU-resident weights</td><td class="num" style="color:var(--red)">~5.0 GiB (wasted)</td><td class="num" style="color:var(--grn)">~0 GiB (skipped)</td></tr>
-          <tr><td>Pinned <code>BMG-Q4</code> spillover pool (<code>sycl::malloc_host</code>)</td><td class="num">0</td><td class="num">&le;2.5 GiB adaptive</td></tr>
+          <tr><td>Pinned <code>BMG-Q4</code> spillover pool (<code>sycl::malloc_host</code>)</td><td class="num">0</td><td class="num">&le;5.0 GiB adaptive (3,034 slots here; 3.5 GiB OS reserve)</td></tr>
           <tr><td>Raw GGUF CPU-fallback slice cache</td><td class="num">up to 10 GiB</td><td class="num">&le;1.5 GiB cap</td></tr>
           <tr><td>Disk cache files (<code>.bmgq4</code>, gitignored)</td><td class="num">none</td><td class="num"><code>BMGR0001</code> 1.2G + <code>BMGE0001</code> 8.9&ndash;17.3G</td></tr>
         </tbody>
@@ -185,10 +185,11 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
       <div class="phase done"><b>v0.9.0 &mdash; Verified (Arc B580)</b><div class="ksub">Zero-waste CPU load (TTFT 188–209 ms, -5 GB RAM), <code>qwen4-resident.bmgq4</code> (618 ms load), <code>qwen4-experts.bmgq4</code> (6,170/10,240 cached), 8-slot VRAM scratch ring, 2.5 GiB pinned spillover. 47.0 tok/s &amp; 545 ms TTFT on 96-tok long prompt (vs 17.4 tok/s &amp; 15.0 s in v0.8.0); 8/8 CPU &amp; 10/10 SYCL tests.</div></div>
       <div class="phase done"><b>Phase 2: v0.9.5 &mdash; Zero-Sync + Command-Graph Decode (verified Arc B580)</b><div class="ksub"><code>SYCL command_graph</code> + adaptive hysteresis, lean 3-kernel HC3 (+8.8 tok/s), GPU router + <code>dyn_hc</code> <code>ROWS_PER_SG=2</code> MoE, FP16 GDN state pool, 2-stage GPU argmax, <code>PrefetchVirtualMemory</code> PLE gather, double-buffered warm-fill (4.50&ndash;4.77 s). <b>113.1&ndash;113.3 tok/s</b> warm 16t, <b>88.4 tok/s</b> 40t, <b>67.9 tok/s</b> chat 48t, <b>35.3 tok/s</b> 96t cold; 8/8 CPU &amp; 10/10 SYCL tests.</div></div>
       <div class="phase done"><b>v0.9.6 Phase A &mdash; Decode Capstone (verified Arc B580)</b><div class="ksub">Split-graph PLE overlap (+4.24 tok/s), ping-pong dual-bank GDN/PLE state (zero-copy rollback), <code>K_SPLITS=8</code> HC <code>wd</code> (-26%), JSON bench + subprofile. <b>123.26 tok/s</b> median of medians warm 16t, peak <b>128.32 tok/s</b>; 8/8 CPU &amp; 10/10 SYCL tests.</div></div>
-      <div class="phase wip"><b>v0.9.7 Stage 2 &mdash; Chunked W4A8 XMX Prefill (verified Arc B580, tuning to &gt;1K tok/s)</b><div class="ksub">Chunked W4A8 dense projections, coalesced SLM WY GDN (parity <code>&lt; 7e-9</code>), grouped ESIMD W4A8 MoE + tail GEMV, 1.5&times; QSA KV growth, unrolled QSA attention. <b>382.3 tok/s</b> 4K cold (9.94 s TTFT, exact needle retrieval), <b>281.5 tok/s</b> 2K, <b>194.3 tok/s</b> 512; peak host RAM 3.46&ndash;4.45 GiB; Test 8 added, 8/8 CPU &amp; 10/10 SYCL tests.</div></div>
+      <div class="phase done"><b>v0.9.7 Stage 2 &mdash; Chunked W4A8 XMX Prefill (verified Arc B580)</b><div class="ksub">Chunked W4A8 dense projections, coalesced SLM WY GDN (parity <code>&lt; 7e-9</code>), grouped ESIMD W4A8 MoE + tail GEMV, 1.5&times; QSA KV growth, unrolled QSA attention. <b>382.3 tok/s</b> 4K (9.94 s TTFT, exact needle retrieval), <b>281.5 tok/s</b> 2K, <b>194.3 tok/s</b> 512; peak host RAM 3.46&ndash;4.45 GiB; Test 8 added, 8/8 CPU &amp; 10/10 SYCL tests.</div></div>
+      <div class="phase done"><b>v0.9.8 &mdash; Layer-Major XMX Prefill (verified Arc B580, beats 1,056.0 tok/s)</b><div class="ksub">Layer-Major full-prompt scheduler (<code>dup=0</code>, unique non-VRAM experts loaded once per layer), XMX GDN WY (<code>1,794 &rarr; 425&ndash;432 ms</code>), direct-global XMX QSA FlashAttention (<code>529 &rarr; 211&ndash;227 ms</code>), paired-tile grouped XMX MoE (<code>gateup 187 / down 115 ms</code>), adaptive &le;5,120 MiB pinned spillover + direct pinned DMA + overlapped async disk reads/background writeback, token/PLE dedup. <b>1,183.6 / 1,158.5 tok/s</b> warm 4K (3.21&ndash;3.28 s TTFT, exact <code>COBALT-HERON-4827</code>), <b>974.4 tok/s</b> 2K, <b>419.7 tok/s</b> 512; cold 4K <b>216.5 tok/s</b> (17.54 s), cold 2K <b>145.7 tok/s</b>, cold 512 <b>49.6 tok/s</b> (<code>BMG_CACHE=0</code>, all exact retrieval); warm 16t decode <b>124.41 tok/s</b> median of medians (peak 129.23); 8/8 CPU &amp; 10/10 SYCL tests.</div></div>
       <div class="phase plan"><b>Phase 3: v1.0.0 &mdash; Precision-by-Temperature &amp; Long Context (target 150&ndash;185 tok/s)</b><div class="ksub">Coalesced SOA <code>BMG-Q3</code> arena (~6,700+ VRAM slots), 3-tier Q4/Q3/pinned-Q3 hierarchy, entropy-aware <code>LocalMaxxer++</code>, quantized QSA KV (<code>KV-Q8</code>/<code>KV-K8V4</code>).</div></div>
       <div class="phase plan"><b>Phase 4: v1.0.5 &mdash; Native <code>blk.40</code> MTP Speculative Decode (target 200&ndash;300+ tok/s lossless)</b><div class="ksub">All 31 <code>blk.40</code> MTP tensors verified in shard 1 + zero-VRAM suffix n-gram lookup + low-M W4A8 XMX verify + zero-copy GDN rollback.</div></div>
-      <div class="phase plan"><b>Phase 5: v1.1.0 &mdash; Full XMX Prefill &amp; 128K+ Context (1,000&ndash;2,000+ tok/s pp)</b><div class="ksub">XMX GDN WY matmuls, XMX/FP16 FlashAttention QSA, copy-free spillover DMA, quantized paged QSA KV + pinned RAM overflow.</div></div>
+      <div class="phase wip"><b>Phase 5: v1.1.0 &mdash; Full XMX Prefill &amp; 128K+ Context (1,000&ndash;2,000+ tok/s pp)</b><div class="ksub">Done in v0.9.8: Layer-Major prefill, XMX GDN WY, direct-global XMX QSA FlashAttention, paired-tile MoE, direct pinned DMA, async overlapped disk I/O. Next: stretch 1,500&ndash;2,000+ tok/s and quantized paged QSA KV (<code>KV-Q8</code>/<code>KV-K8V4</code>) + pinned RAM overflow.</div></div>
       <div class="phase plan"><b>Phase 6: v1.2.0 &mdash; Serving, <code>.bmg</code> Bundle &amp; Ecosystem</b><div class="ksub"><code>battlemage-serve</code> OpenAI HTTP/SSE server, hybrid prefix caching, single-file <code>.bmg</code>, dense Llama backports, Qwen4 Vision (<code>mmproj-BF16.gguf</code>).</div></div>
     </div>
   </section>

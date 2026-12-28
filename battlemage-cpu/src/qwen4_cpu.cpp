@@ -773,6 +773,116 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
         }
         chunk_size = std::clamp(chunk_size, 1, 1024);
     }
+    const auto t_prefill_wall0 = std::chrono::high_resolution_clock::now();
+
+    // v0.9.8 Layer-Major full-prompt prefill path (each non-VRAM expert loaded once per layer).
+    bool use_layer_major = (tokens.size() >= 512);
+    if (const char* lm = std::getenv("BATTLEMAGE_PREFILL_LAYER_MAJOR")) {
+        if (lm[0] == '0') use_layer_major = false;
+        else if (lm[0] == '1') use_layer_major = true;
+        else if (const char* c = std::getenv("BATTLEMAGE_PREFILL_CHUNK")) {
+            const int v = std::atoi(c);
+            if (v > 0) use_layer_major = (tokens.size() >= static_cast<std::size_t>(v));
+        }
+    }
+    if (use_layer_major && backend_) {
+        const std::size_t N = tokens.size();
+        const std::int64_t pos0 = st.num_tokens;
+        if (backend_->prefill_full_begin(tokens, pos0, static_cast<int>(N), hc, embd)) {
+            std::vector<std::int64_t> ple_rows_all(N * static_cast<std::size_t>(n_heads_ple));
+            {
+                const auto t_ple0 = std::chrono::high_resolution_clock::now();
+                std::vector<std::int32_t> wprev = st.prev_tokens;
+                for (std::size_t t = 0; t < N; ++t) {
+                    std::vector<std::int64_t> rr;
+                    compute_ple_rows(st, tokens[t], rr); // uses st.prev_tokens; we update below via saved copy
+                    std::memcpy(ple_rows_all.data() + t * static_cast<std::size_t>(n_heads_ple),
+                                rr.data(), static_cast<std::size_t>(n_heads_ple) * sizeof(std::int64_t));
+                    const int n_keep = std::max<int>(ngram - 1, 0);
+                    st.prev_tokens.push_back(tokens[t]);
+                    if (static_cast<int>(st.prev_tokens.size()) > n_keep) {
+                        st.prev_tokens.erase(st.prev_tokens.begin());
+                    }
+                }
+                st.prev_tokens = std::move(wprev);
+                backend_->add_prefill_ple_rows_ms(std::chrono::duration<double, std::milli>(
+                    std::chrono::high_resolution_clock::now() - t_ple0).count());
+            }
+
+            constexpr int SUB = 512;
+            for (int il = 0; il < static_cast<int>(cfg_.n_layers); ++il) {
+                const LayerWeights& lw = *layers_[static_cast<std::size_t>(il)];
+                for (std::size_t t0 = 0; t0 < N; t0 += static_cast<std::size_t>(SUB)) {
+                    const int m = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(SUB), N - t0));
+                    const std::int64_t sp0 = pos0 + static_cast<std::int64_t>(t0);
+                    if (!backend_->prefill_full_set_slice(static_cast<int>(t0), m, hc, embd)) return false;
+                    if (lw.is_ple) {
+                        if (!backend_->prefill_chunk_ple(
+                                il, m,
+                                ple_rows_all.data() + t0 * static_cast<std::size_t>(n_heads_ple),
+                                n_heads_ple, hd_ple,
+                                lw.ple_norm_key.data(), lw.ple_norm_query.data(),
+                                lw.ple_norm_conv.data(), lw.ple_conv1d.data(),
+                                hc, embd, ngram, kern, cfg_.rms_eps, sp0 == 0)) {
+                            return false;
+                        }
+                    }
+                    if (lw.is_recurrent) {
+                        if (!backend_->prefill_chunk_gdn(
+                                il, sp0, m,
+                                lw.hc_attn_norm.data(),
+                                lw.ssm_conv1d.data(), lw.ssm_dt.data(), lw.ssm_a.data(),
+                                lw.ssm_norm.data(), hc, embd, hc_lr, n_k, n_v, S,
+                                d_conv, cfg_.rms_eps)) {
+                            return false;
+                        }
+                    } else {
+                        if (!backend_->prefill_chunk_qsa(
+                                il, sp0, m,
+                                lw.hc_attn_norm.data(),
+                                lw.idx_k_norm.data(), lw.idx_q_norm.data(),
+                                lw.attn_q_norm.data(), lw.attn_k_norm.data(),
+                                hc, embd, hc_lr, n_heads, n_kv, hd,
+                                idx_h, idx_dim, kpool, top_k,
+                                rope_dim, cfg_.rope_theta, cfg_.rms_eps)) {
+                            return false;
+                        }
+                    }
+                }
+                if (!backend_->prefill_full_layer_moe(il, static_cast<int>(N), lw.hc_ffn_norm.data(),
+                                                      moe_lam_, moe_prot_)) {
+                    return false;
+                }
+            }
+
+            // Advance sequence state once for the whole prompt.
+            for (std::int32_t tok : tokens) {
+                st.num_tokens++;
+                const int n_keep = std::max<int>(ngram - 1, 0);
+                st.prev_tokens.push_back(tok);
+                if (static_cast<int>(st.prev_tokens.size()) > n_keep) {
+                    st.prev_tokens.erase(st.prev_tokens.begin());
+                }
+            }
+            if (compute_logits) {
+                std::vector<float> chunk_last;
+                if (!backend_->prefill_full_end(static_cast<int>(N), hc, embd, chunk_last)) {
+                    return false;
+                }
+                backend_->set_token_pos(pos0 + static_cast<std::int64_t>(N) - 1);
+                last_logits.assign(static_cast<std::size_t>(vocab), 0.0f);
+                const auto t_lm0 = std::chrono::high_resolution_clock::now();
+                backend_->output_hc_lm_dev_step(head_hc_norm_.data(), hc, embd, hc_lr,
+                                                cfg_.rms_eps, vocab, last_logits.data());
+                backend_->add_prefill_lm_ms(std::chrono::duration<double, std::milli>(
+                    std::chrono::high_resolution_clock::now() - t_lm0).count());
+            }
+            backend_->add_prefill_wall_ms(std::chrono::duration<double, std::milli>(
+                std::chrono::high_resolution_clock::now() - t_prefill_wall0).count());
+            return compute_logits ? !last_logits.empty() : true;
+        }
+    }
+
     for (std::size_t t0 = 0; t0 < tokens.size(); t0 += static_cast<std::size_t>(chunk_size)) {
         const std::size_t mc = std::min<std::size_t>(static_cast<std::size_t>(chunk_size), tokens.size() - t0);
         const bool is_final = (t0 + mc == tokens.size());
@@ -784,6 +894,7 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
         // Precompute PLE hash rows for all tokens in this chunk (sequentially advancing prev_tokens).
         std::vector<std::int64_t> ple_rows_all(mc * static_cast<std::size_t>(n_heads_ple));
         {
+            const auto t_ple0 = std::chrono::high_resolution_clock::now();
             std::vector<std::int32_t> saved_prev = st.prev_tokens;
             for (std::size_t t = 0; t < mc; ++t) {
                 std::vector<std::int64_t> rr;
@@ -797,12 +908,17 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
                 }
             }
             st.prev_tokens = std::move(saved_prev);
+            if (backend_) {
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::high_resolution_clock::now() - t_ple0).count();
+                backend_->add_prefill_ple_rows_ms(ms);
+            }
         }
 
         for (int il = 0; il < static_cast<int>(cfg_.n_layers); ++il) {
             const LayerWeights& lw = *layers_[static_cast<std::size_t>(il)];
             if (lw.is_ple) {
-                if (!backend_->prefill_chunk_ple(il, static_cast<int>(mc), ple_rows_all,
+                if (!backend_->prefill_chunk_ple(il, static_cast<int>(mc), ple_rows_all.data(),
                                                  n_heads_ple, hd_ple,
                                                  lw.ple_norm_key.data(), lw.ple_norm_query.data(),
                                                  lw.ple_norm_conv.data(), lw.ple_conv1d.data(),
@@ -852,9 +968,16 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
             }
             backend_->set_token_pos(pos0 + static_cast<std::int64_t>(mc) - 1);
             last_logits.assign(static_cast<std::size_t>(vocab), 0.0f);
+            const auto t_lm0 = std::chrono::high_resolution_clock::now();
             backend_->output_hc_lm_dev_step(head_hc_norm_.data(), hc, embd, hc_lr,
                                             cfg_.rms_eps, vocab, last_logits.data());
+            backend_->add_prefill_lm_ms(std::chrono::duration<double, std::milli>(
+                std::chrono::high_resolution_clock::now() - t_lm0).count());
         }
+    }
+    if (backend_) {
+        backend_->add_prefill_wall_ms(std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - t_prefill_wall0).count());
     }
     return compute_logits ? !last_logits.empty() : true;
 }

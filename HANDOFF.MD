@@ -1,4 +1,4 @@
-# HANDOFF DOCUMENT: Battlemage Engine (v0.9.7 Stage 2 Chunked Prefill Verified)
+# HANDOFF DOCUMENT: Battlemage Engine (v0.9.8 Layer-Major XMX Prefill Verified)
 
 This document is a complete, standalone handoff for any model picking up this project. Read it from top to bottom before touching code.
 
@@ -22,7 +22,7 @@ Model file on disk:
 
 - GPU: Intel Arc B580 (`bmg-g21`, PCI `0x8086:0xe20b`), 160 Xe2 CUs, 11875 MiB allocatable VRAM (global mem 12,452,507,648 bytes), 131,072 bytes local SLM per WG, SIMD16 subgroup size, XMX matrix engine yes (width 64), 456 GB/s GDDR6 peak bandwidth, ~18 MiB L2.
 - Host OS: Windows 11, PowerShell 5.1 (not pwsh 7).
-- Host RAM: 16.65 GiB physical / 15.88 GB reported, ~9.6 GB free at idle. Hard ceiling: stay strictly within 16 GB total RAM. Pinned host USM spillover pool is bounded adaptively at <= 2.5 GiB (2560 MiB max, 30 percent of available or 20 percent of total).
+- Host RAM: 16.65 GiB physical / 15.88 GB reported, ~9.6 GB free at idle. Hard ceiling: stay strictly within 16 GB total RAM. Pinned host USM spillover pool is bounded adaptively in `v0.9.8` via Win32 `GlobalMemoryStatusEx`: `min(5120 MB, avail - 3584 MB, 32% total)` (0 when `avail <= 3072 MB`); yields 5,120 MiB / 3,034 pinned slots on this 16.65 GiB machine. Override with `BATTLEMAGE_PINNED_EXPERT_MB`.
 - Disk: NVMe on `F:`, ~3.07 GB/s raw sequential read measured on large files; ~408 GB free.
 - Tools path: `F:\ProgrammingToolsLocal\`
   - CMake 4.5.2: `F:\ProgrammingToolsLocal\cmake-4.5.2-windows-x86_64\bin\cmake.exe`
@@ -56,24 +56,21 @@ Read these carefully; violating them breaks the workflow:
 
 ---
 
-## 4. Current Git and Repository State (`v0.9.7` Stage 2 Chunked Prefill)
+## 4. Current Git and Repository State (`v0.9.8` Layer-Major XMX Prefill)
 
 - Active branch: `experimental`
-- Latest baseline commit (HQ): `3422e20` (`v0.9.6 Phase A`), followed by docs `5070bb1` (`hq-server 3.9.11`).
-- Stage 2 (`v0.9.7`) chunked W4A8 XMX prefill is **complete and verified**:
-  - Fixed `kernel_gdn_prep_batch_f32` conv window indexing (`pos * qkv_stride + ch`).
-  - Optimized `kernel_gdn_wy_state_update_f32` to coalesced subgroup Gram matrix (`KK/QK`), 16 subgroups/WG (256 threads), SLM-cached `K/Q` per group (no redundant L1/L2 misses, unrolled `u=0..7` with `sycl::min` clamped lane indices).
-  - Parallelized `prefill_chunk_begin` (token embedding gather), `prefill_chunk_ple` (PrefetchVirtualMemory + thread pool for `ple_table_base` IQ4_NL gather), and `prefill_chunk_end` (copies last-token `res_hc` on final chunk).
-  - Replaced per-bucket dynamic `Buffer` allocations in `prefill_chunk_moe` with grow-only reusable workspace buffers and token-sorted grouped XMX MoE (`GroupedGateUpKernel` / `GroupedDownKernel` ESIMD W4A8 for `m_b >= 3` and dims `>= 128`; batched `kernel_moe_grouped_tail_gemv_f16` for 1–2 token tail experts), with Wave 0 VRAM experts overlapped against non-VRAM (pin/disk) waves (`STAGE_SLOTS = 32`), disk cache write-back for newly transcoded experts, and fixed H2D DMA overlap (waits on previous wave's H2D event before refilling `pre_stage_host`).
-  - Fixed QSA KV capacity growth to 1.5× + 512-token slack + 512 alignment, preventing 4096→8192 jumps from OOMing 12 GB VRAM at 4K context.
-  - Unrolled and specialized `kernel_qsa_attention_batch_f32` (`Bq=8` for GQA=8, `native::exp2`, unrolled `u=0..15` loads) and `kernel_gdn_wy_state_update_f32`.
-  - Added sub-profiling for GDN/QSA stages under `BATTLEMAGE_PREFILL_PROFILE=1`.
-  - Added Test 8 (`test_qwen4_chunked_prefill_parity`) in `tests/test_qwen4.cpp`: verifies GDN WY oracle parity (`out_err < 1e-4`, `state_err < 1e-4`, `hist_err < 1e-6` for `M=1, 7, 64, 130+19, 150, 17 rst=0`), end-to-end TinyDims + MediumDims W4A8 chunked prefill parity vs eager single-token (`cos_sim > 0.9993`, `argmax` match, `reset_diff = 0`), and prefill → graph decode continuation exact match (`match=1`).
-  - `BATTLEMAGE_PREFILL_CHUNK` default = `512` (clamped `1..1024`); `BATTLEMAGE_PREFILL_PROFILE=1` prints stage timings; `BATTLEMAGE_V095_PREFILL=0` disables chunked prefill.
-  - `battlemage-test-quant-sycl`: added non-multiple-of-16 `N` W4A8 shapes (`{7,260,128}`, `{11,260,256}`, `{25,260,128}`, `{31,64,128}`, `{16,64,32}`, `{16,64,64}`), all passing.
-  - CPU build `-Wall -Wextra -Werror`: 0 warnings, 8/8 passed (~1.84 s). SYCL AOT `build-sycl-aot`: 10/10 passed (~5.5 s).
-
----
+- Previous committed baseline: `169f50d` (`v0.9.7` Stage 2 chunked prefill).
+- `v0.9.8` is complete and verified (beats ArcAngel's 1,056.0 tok/s public prefill target on warm 4K; see Section 6.5 for verified numbers):
+  - **Layer-Major full-prompt prefill** (`prefill_full_begin/set_slice/layer_moe/end` in `qwen4_gpu.cpp`, scheduled from `qwen4_cpu.cpp` when `tokens >= 512` or `BATTLEMAGE_PREFILL_LAYER_MAJOR=1`; `0` disables): holds the prompt residual `[N, 4, 2048]` (118.7 MiB at 3,798 tokens) so each layer processes all tokens, tiling attention/PLE/MoE activations in 512-token slices while merging expert buckets across the full prompt → unique non-VRAM experts loaded once per layer (`dup=0` vs 6,476 duplicate reloads / 3.33× in `v0.9.7` chunk-major).
+  - **XMX GDN WY** (`gdn_wy_gram_xmx_kernel`, `gdn_wy_m0kq_xmx_kernel`, `gdn_wy_out_xmx_kernel`, `gdn_wy_state_xmx_kernel` in `kernels_sycl.cpp`; FP16 inputs, FP32 accumulation, stable FP32 triangular solve): `gdn_wy` 1,794 → **425–432 ms** (4.2×). `BATTLEMAGE_GDN_WY_SCALAR=1` falls back to the scalar coalesced-subgroup path.
+  - **Direct-global XMX QSA FlashAttention** (`launch_qsa_flash_xmx<ND>`, ND ∈ {1,2,4,8,16} in `kernels_sycl.cpp`): converts Q/K/V into a zero-extra-VRAM FP16 scratch mirror (reusing `get_sycl_scratch`), 2D `joint_matrix_load` + causal/`keep_mask` tile skipping + FP32 online softmax + gated FP16 output; `qsa_attn` 529 → **211–227 ms** (2.4×). `BATTLEMAGE_QSA_XMX=0` falls back to scalar.
+  - **Paired-tile grouped XMX MoE** (`GroupedGateUpKernel` / `GroupedDownKernel`): each work-item processes 1 column tile (16 cols) × 2 row tiles sharing weight loads, with 16-row padded buckets; Wave-0 `gateup` 638 → **187 ms**, `down` 352 → **115 ms** (combined W0 VRAM MoE ~510 ms at 4K).
+  - **Adaptive pinned spillover + copy-free Tier-2 DMA + overlapped async disk I/O**: adaptive pool raised to 5,120 MiB / 3,034 slots (`spill_hits` ~28k at warm 4K, `disk_hits` ~600); Layer-Major issues `q.memcpy` directly from pinned spillover pointers into VRAM staging (no CPU copy); Tier-3 disk hits use parallel Win32 `FILE_FLAG_OVERLAPPED` positional reads (`LargeBinaryFile::read_at_overlapped`), T4 cold transcodes fan out 3 parts × experts across `ExpertPool`, and disk write-backs run on a background writer thread (`append_expert_to_disk_async`). `STAGE_SLOTS` default raised to **64** in Layer-Major (`BATTLEMAGE_PREFILL_STAGE_SLOTS` 4..128) with double-buffered pinned host staging.
+  - **Token embedding and PLE row dedup**: unique token ids dequantized once in `prefill_full_begin`; repeated PLE n-gram rows dequantized once in `prefill_chunk_ple`.
+  - **Auto VRAM reserve**: when Layer-Major is enabled, `expert_cache_mb` is reduced by 256 MiB (`BATTLEMAGE_EXPERT_CACHE_MB` still overrides) to fit the Layer-Major residual/workspace while retaining all 5,280 VRAM expert slots.
+  - **Bug fixes**: T4 3-part transcode memset race (zero only each part's own range); parallel T3 disk read double-read (`disk_slots.clear()` on success); pinned H2D `.wait()` in `prefill_full_begin`, `prefill_chunk_begin`, `prefill_chunk_ple`, and `pre_moe_grp_desc` to prevent host-buffer reuse races.
+  - **Diagnostics & JSON**: `unique_non_vram_experts`, `total_non_vram_loads`, `disk_writeback_ms`, `disk_writeback_count` in `--bench-json` and `[PrefillProfile Unique]`; `[PrefillProfile W0]` breakdown under `BATTLEMAGE_PREFILL_PROFILE=1`; `BATTLEMAGE_EXPERT_CACHE_PATH` override; banner bumped to `v0.9.8`.
+  - **Tests**: CPU build `-Wall -Wextra -Werror`: 0 warnings, **8/8** passed. SYCL AOT `build-sycl-aot`: **10/10** passed (incl. Test 8 GDN WY oracle + Tiny/Medium E2E + prefill→graph decode parity).
 
 ## 5. Mission and Competitive Targets
 
@@ -86,8 +83,8 @@ Exact ArcAngel targets on Arc B580 12 GB measured at 96K context:
 
 Strategic stages:
 - Stage 1 (COMPLETE): Phase A decode capstone (`v0.9.6` commit `3422e20`): 123.26 tok/s median of medians warm 16-tok.
-- Stage 2 (IMPLEMENTED, TUNING CONTINUES): chunked W4A8 XMX prefill. Current verified results below; target >= 1,056 tok/s (stretch >= 2,000 tok/s cold 4K prefill) still requires XMX GDN WY + XMX FP16 QSA FlashAttention + reduced MoE staging waves.
-- Later stages (not started yet): Phase C (96K context, quantized QSA KV `KV-Q8`/`KV-K8V4`, tiered BMG-Q3 expert arena with DXGI VRAM query, unmapped expert safety), Phase D (suffix n-gram drafter, native `blk.40` MTP in VRAM, low-M W4A8 verify with lossless rejection sampling and rollback, draft length sweep 1 to 4, `--thinking` control), Phase E (apples-to-apples proof table, docs, HQ push, shutdown when explicitly requested).
+- Stage 2 (COMPLETE & VERIFIED, `v0.9.8`, beats ArcAngel `1,056.0 tok/s`): Layer-Major XMX prefill achieved **1,183.6 tok/s** best / **1,158.5 tok/s** verification run on warm 4K needle (`3.21–3.28 s` TTFT, exact `COBALT-HERON-4827`, 6.1 GiB RAM); **216.5 tok/s** cold 4K (`17.54 s`, 11.7 GiB RAM, `BATTLEMAGE_BMG_CACHE=0`). Stretch goal 1,500–2,000+ tok/s remains open.
+- Later stages (not started yet): Phase C (96K context, quantized QSA KV `KV-Q8`/`KV-K8V4`, tiered BMG-Q3 expert arena with DXGI VRAM query, unmapped expert safety — also shrinks the remaining non-VRAM prefill tail), Phase D (suffix n-gram drafter, native `blk.40` MTP in VRAM, low-M W4A8 verify with lossless rejection sampling and rollback, draft length sweep 1 to 4, `--thinking` control), Phase E (apples-to-apples proof table, docs, HQ push, shutdown when explicitly requested).
 
 ---
 
@@ -122,7 +119,51 @@ Strategic stages:
   - 512×4096×4096: 0.260 ms, **66.10 TOPS**; 512×4096×14336: 1.041 ms, 57.78 TOPS; 512×28672×4096: 1.564 ms, **76.91 TOPS**.
   - Fused W4A16 XMX: 41.8–45.9 TFLOPS. Decode GEMV BMG-Q4: 653.2 GB/s; BMG-Q3: 477.6 GB/s.
 
-### 6.5 Reverted / Abandoned Experiments (Do Not Repeat Blindly)
+### 6.5 v0.9.8 Layer-Major XMX Prefill — Verified Numbers (Arc B580, `build-sycl-aot`)
+
+#### Warm needle matrix (default env: disk cache on, adaptive 5,120 MiB / 3,034-slot pinned spillover, Layer-Major auto ≥512 tok)
+| Prompt | Tokens | TTFT (ms) | Prefill (tok/s) | Peak RAM (MiB) | Free VRAM (MiB) | VRAM / Spill / Disk / CPU-miss | Unique / Total non-VRAM | Recall |
+|---|---:|---:|---:|---:|---:|---|---|---|
+| `b512n.txt` (`AMBER-GRIFFIN-5121`) | 607 | 1,446.4 | **419.7** | 5,669.4 | 527.1 | 184,743 / 11,084 / 631 / 22 | 2,372 / 2,372 (`dup=0`) | exact `AMBER-GRIFFIN-5121` |
+| `b2kn.txt` (`QUARTZ-FALCON-2048`) | 2,238 | 2,296.7 | **974.4** | 6,104.5 | 296.2 | 697,053 / 20,730 / 604 / 13 | 2,763 / 2,763 (`dup=0`) | exact `QUARTZ-FALCON-2048` |
+| `b4k.txt` (`COBALT-HERON-4827`) | 3,798 | **3,208.9** | **1,183.6** | 6,089.1 | 146.0 | 1,188,881 / 28,066 / 647 / 6 | 2,815 / 2,815 (`dup=0`) | exact `COBALT-HERON-4827` |
+| `b4k.txt` final-binary verification | 3,798 | 3,255.1 | **1,166.8** | 6,140.8 | 236.2 | 1,191,745 / 27,798 / 597 / 20 | 2,820 / 2,820 (`dup=0`) | exact `COBALT-HERON-4827` (16-tok run) |
+| `b4k.txt` 8-tok smoke (post-banner) | 3,798 | 3,278.3 | **1,158.5** | 6,081.7 | 176.2 | 1,189,125 / 27,850 / 620 / 5 | 2,810 / 2,810 (`dup=0`) | `COBALT-HERON-4` (stopped at 7 gen tokens) |
+
+#### Cold needle matrix (`BATTLEMAGE_BMG_CACHE=0`, adaptive pinned spillover active — fair apples-to-apples cold)
+| Prompt | Tokens | TTFT (ms) | Prefill (tok/s) | Peak RAM (MiB) | Free VRAM (MiB) | VRAM / Spill / Disk / CPU-miss | Unique / Total non-VRAM | Recall |
+|---|---:|---:|---:|---:|---:|---|---|---|
+| `b512n.txt` | 607 | 12,229.9 | **49.6** | 12,467.8 | 462.3 | 185,547 / 328 / 0 / 11,565 | 2,382 / 2,382 (`dup=0`) | exact `AMBER-GRIFFIN-5121` |
+| `b2kn.txt` | 2,238 | 15,362.5 | **145.7** | 12,530.9 | 333.0 | 698,214 / 369 / 0 / 20,777 | 2,771 / 2,771 (`dup=0`) | exact `QUARTZ-FALCON-2048` |
+| `b4k.txt` | 3,798 | 17,541.7 | **216.5** | 11,713.9 | 245.9 | 1,189,974 / 289 / 0 / 28,297 | 2,799 / 2,799 (`dup=0`) | exact `COBALT-HERON-4827` |
+| `b4k.txt` v0.9.7 baseline (`169f50d`, same env) | 3,798 | 30,796.3 | 123.3 | 9,506.9 | 153.8 | 1,183,807 / 12,912 / 0 / 22,161 | 2,773 / 9,200 (`dup=6,427`) | — |
+
+*(Also tested cold with `BATTLEMAGE_PINNED_EXPERT_MB=0 BATTLEMAGE_BMG_CACHE=0` as a pure-no-cache floor: 4K 30,615.7 ms / 124.1 tok/s, 2K 29,686.4 ms / 75.4 tok/s, 512 27,142.6 ms / 22.4 tok/s — not apples-to-apples since spillover is disabled; report `BATTLEMAGE_BMG_CACHE=0` for fair cold numbers.)*
+
+#### 4K stage profile evolution (ms, `BATTLEMAGE_PREFILL_PROFILE=1`)
+| Stage | v0.9.7 chunk=512 (`diag_4k_c512`) | v0.9.8 Layer-Major + spill 4096 (`ab_2_3`) | Paired-tile (`ab_4_3`) | Delta v0.9.7 → v0.9.8 |
+|---|---:|---:|---:|---:|
+| `wall_ms` | 7,995.7 | 6,466.6 | 3,262.2 | **-59%** |
+| `emb_ms` | 30.2 | 123.6 | 176.7 | +146 (unique-embed gather/dedup path; still small) |
+| `ple_ms` | 109.8 | 95.1 | 98.8 | -10% (`ple_gather ~86–89 ms`, dedup included) |
+| `gdn_ms` | 2,192.8 | 2,184.5 | 864.6 | -61% (**`wy` 1,776.8 → 431.6**, -76%) |
+| `qsa_ms` | 701.8 | 682.6 | 458.0 | -35% (**`attn` 529.6 → 227.2**, -57%) |
+| `moe_ms` | 4,907.9 | 3,328.2 | 1,610.7 | -67% (**`nonvram` 4,372.5 → 729.8**, -83%; `vram` 58.0 → 510.7) |
+| `h2d_wait` | 1,128.8 | 1,015.3 | 230.1 | -80% |
+| `nv_waves` | 454 | 324 | 76 | -83% |
+| `nv_t2_n / t3_n / t4_n` | 5,618 / 3,854 / 0 | 7,579 / 1,293 / 4 | 2,246 / 746 / 1 | spillover + Layer-Major dedup |
+| `unique / total nonvram` | 2,785 / 9,472 (`dup=6,687`) | 2,746 / 8,876 (`dup=6,130`) | 2,993 / 2,993 (`dup=0`) | **0 duplicate reloads** |
+
+#### Warm 16-token decode regression check (separate `BATTLEMAGE_EXPERT_USAGE` file; `GRAPH=1 HC3=1 PLE_OVERLAP=1 PINGPONG=1`)
+- Steady-state 0-miss runs (runs 5–9): medians `121.46, 124.41, 124.71, 122.74, 125.28` tok/s → **median of medians 124.41 tok/s**, peak **129.23 tok/s**, peak host RAM ~5,811 MiB. No decode regression vs `v0.9.6` (123.26 tok/s).
+- Note: sharing the 4K prefill `expert-usage.bin` with decode causes 12–14 misses and ~85 tok/s during the 16-tok run; use a dedicated usage file for decode A/B checks.
+
+#### Greedy sanity checks (all pass)
+- Arithmetic: `17 * 23 = 391` with `Question: What is 17 * 23? Answer: 17 * 23 =` (two prompt styles).
+- Python `is_prime`: exact correct Python function output.
+- JSON: valid JSON `{"name": "Sonic", "version": 2.1, "features": ["Fast","Blue","Cool"]}`.
+
+#### Reverted / Abandoned Experiments (Do Not Repeat Blindly)
 1. 1-subgroup zero-barrier register `kernel_moe_router_topk_desc`: regressed to 100.23 tok/s (private-memory spills).
 2. 1-subgroup SLM router variant: regressed to 115.88 tok/s.
 3. 256-thread hybrid 16-SG router (3 WG barriers): noisy 118.74 tok/s vs 0.60 ms baseline.
@@ -130,21 +171,20 @@ Strategic stages:
 5. `ROWS_PER_SG=1` in MoE Phase 1: regressed `ffn` by +0.78 ms; keep `ROWS_PER_SG=2`.
 6. `force_safe_moe = true` on graph miss rollback: 36–60 tok/s cliff; replaced by `graph_cooldown_ = 3` fast eager GPU-router + `dyn_hc`.
 7. Splitting `kernel_gdn_wy_state_update_f32` K/Q/A/W into separate SLM then back to global scratch: SLM-cached K/Q + global A/W inside WG=256 kernel was fastest (1,817 ms at WG=256 vs 5,054 ms at WG=128).
+8. SLM-staged XMX QSA FlashAttention (converting FP32 K/V to FP16 into SLM inside every WG with barriers per 16 keys at 128 threads/WG): regressed `qsa_attn` to **811 ms** (vs 540 ms scalar) — abandoned and replaced by direct-global `launch_qsa_flash_xmx<ND>` over the FP16 scratch mirror (**211–227 ms**).
+9. Disabling pinned spillover (`BATTLEMAGE_PINNED_EXPERT_MB=0`) as a "cold" benchmark: unfair vs default env (27–31 s on 512–4K); use `BATTLEMAGE_BMG_CACHE=0` with default adaptive spillover instead.
 
 ---
 
-## 7. What Remains to Reach 1,000+ tok/s Prefill (Prioritized)
+## 7. From 1,184 tok/s Toward 1,500–2,000+ tok/s Prefill & Phase C/D Readiness
 
-Profile of 3,798-token 4K prefill (8.5 s at chunk=512, 9.94 s cold at chunk=1024):
-1. **GDN WY (`1.82 s` = 22%)**: currently scalar SYCL inner loops (`KK/QK` Gram + `M0K/M0Q` + `U = (I+A)^{-1} RHS` forward solve + `O = W U` + `M += U^T K`). Moving the chunk matmuls (`K K^T`, `Q K^T`, `K M`, `Q M`, `W U`, `U^T K`) to Xe2 XMX DPAS (FP16/BF16 or W4A8/INT8 with FP32 accumulation) will cut this ~8–10× (target ~200 ms).
-2. **QSA Attention (`0.54 s` = 6%)**: currently scalar SYCL online-softmax over FP32 K/V cache (`[max_tok, n_kv, hd]`). Replace with XMX FlashAttention-2 (like `FlashAttn2XMXKernel` for dense models) over FP16 or `KV-Q8` K/V and gated epilogue; FP16 KV also halves QSA cache VRAM (5.1 GB → 2.5 GB at 32K).
-3. **MoE Non-VRAM Staging (`4.47 s` = 55%)**: at 3,798 tokens, 458 waves of up to 32 experts stream 557 MB of cold/pinned experts from disk/pinned RAM per 512-token chunk. Note this is mostly genuine NVMe/pinned-DMA bandwidth (557 MB / 2.35 s = 237 MB/s across random-shard mmap + disk), but:
-   - Avoid `memcpy(dst, sp, slot_size)` double-copy: enqueue `q.memcpy(stage_dev, sp, ...)` directly from pinned spillover slot into `stage_dev` (eliminates 617 ms of CPU memcpy in `t2`).
-   - Overlap host fill of wave N+1 with GPU compute of wave N (already partially done via `h2d_ev`, but CPU still copies into `stage_host` synchronously before waiting on GPU).
-   - Reuse/hoist `kernel_quantize_rows_q8_tile_f16` across gate+up (already once) and consider `launch_w4a8`/XMX direct grouped kernel with larger `bm` per expert.
-   - Warm/cold distinction: in a fully cold run (fresh `qwen4-experts.bmgq4` or `BATTLEMAGE_BMG_CACHE=0`), `t4` transcoding dominates; with warm disk cache (`>9,500` experts cached), `t3` disk reads dominate.
-
----
+Remaining 4K warm breakdown (from `ab_4_3_paired4k`, total `3.21–3.28 s`, `3,798 tok`):
+1. **MoE (`~1,610 ms`)**: Wave 0 VRAM `~510 ms` (`gather 57, qx 31, gateup 187, qa 12, down 115, tail 2, accum 71`) + non-VRAM `~730 ms` (76 waves, `t2=2,246` direct pinned DMA, `t3=746` overlapped disk, `t4=1`, `disp 88 ms`, `h2d_wait 230 ms`) + `router ~106`, `bucket ~18`, `epilogue ~36`, `hc ~202`. Next wins: overlap host wave-N+1 prep with GPU wave-N compute (true double-buffered device staging or split staging ring), further cut `t3` / `h2d_wait`, larger XMX batching across experts, and Phase C `BMG-Q3` tier to store ~6,700+ slots in VRAM (shrinking non-VRAM unique count).
+2. **GDN (`~850–865 ms`)**: `wy ~425–432 ms` (XMX DPAS), `hc ~164–170`, `proj ~107`, `prep ~59`, `out ~90`. Next: fuse `hc + proj` / overlap prep, and investigate WY `gdn_wy_gram/m0kq/out/state` XMX occupancy & precision-preserving bf16/fp16 tiling.
+3. **QSA (`~362–458 ms`)**: `attn ~211–227 ms` (direct-global XMX), `hc ~51`, `proj_idx ~15`, `proj_qkv ~32`, `norm_rope ~15`, `topk ~41`, `wo ~23`. Next: fuse indexer/QKV paths and optimize top-k / `qsa_hc`.
+4. **Emb + PLE (`~250–276 ms` in `ab_4_3`; lower in earlier `ab_2_4` at ~260 combined)**: `emb` rose from ~30 ms to ~150–177 ms after token dedup path (worth revisiting — why is dedup slower than direct gather?), `ple_gather ~86–93 ms`. Both hold easy ~150–200 ms.
+5. **Phase C (v1.0.0)** readiness: quantized QSA KV (`KV-Q8` / `KV-K8V4`) for 96K+ context and DXGI-sized tiered `BMG-Q4` / `BMG-Q3` expert arena (also reduces non-VRAM tail).
+6. **Phase D (v1.0.5)** readiness: suffix n-gram lookup + native `blk.40` MTP speculative decode to push decode toward ArcAngel's 145/164 tok/s edit score and 200–300+ tok/s lossless.
 
 ## 8. Module Map & Key Environment Variables
 
@@ -154,7 +194,7 @@ Profile of 3,798-token 4K prefill (8.5 s at chunk=512, 9.94 s cold at chunk=1024
 - `battlemage-cpu/`: `cpu_kernels.cpp` (`Model`, `load_tensor_f32_rows`), `qwen4_cpu.cpp` (`Qwen4CpuEngine` reference + GPU backend dispatch + graph replay + `forward_prefill_chunked`).
 - `battlemage-kernels/`: `include/kernels.h`, `src/kernels.cpp` (CPU stubs), `src/kernels_sycl.cpp` (all SYCL/ESIMD/XMX kernels including Stage 2 batch kernels).
 - `battlemage-runtime/`: `runtime.cpp`, `include/runtime.h`, `src/qwen4_gpu.cpp`, `src/qwen4_gpu.h` (`Qwen4GpuBackend`: resident BMG-Q4 map, 5,280-slot expert arena + 8 scratch slots, pinned spillover pool, `LargeBinaryFile` `.bmgq4` caches, promoter thread, dual-bank GDN/PLE state pools, `command_graph` replay, Stage 2 chunked prefill).
-- `tools/main.cpp`: CLI (`--model`, `--prompt`, `--prompt-file`, `--chat`, `--system`, `--tokens`, `--temp`, `--top-p`, `--ctx`, `--info`, `--cpu`, `--show-tokens`, `--kv-q8`, `--quant`, `--bench-json`). Banner: `v0.9.7`.
+- `tools/main.cpp`: CLI (`--model`, `--prompt`, `--prompt-file`, `--chat`, `--system`, `--tokens`, `--temp`, `--top-p`, `--ctx`, `--info`, `--cpu`, `--show-tokens`, `--kv-q8`, `--quant`, `--bench-json`). Banner: `v0.9.8`.
 - `tests/test_qwen4.cpp`: Tests 1–4 CPU; Tests 5–7 SYCL; Test 8 SYCL chunked prefill parity (GDN WY oracle + TinyDims/MediumDims E2E + prefill→graph decode).
 
 Key environment variables:
@@ -162,22 +202,21 @@ Key environment variables:
 - `BATTLEMAGE_PREFILL_CHUNK` (default 512, clamp 1..1024): prefill chunk size.
 - `BATTLEMAGE_PREFILL_PROFILE=1`: prints `[PrefillProfile ...]` stage breakdowns (emb, ple, gdn, qsa, moe, nonvram waves).
 - `BATTLEMAGE_V095_GRAPH=1`, `BATTLEMAGE_V095_HC3=1`, `BATTLEMAGE_V095_PLE_OVERLAP=1`, `BATTLEMAGE_V095_PINGPONG=1`, `BATTLEMAGE_V095_ARGMAX=1`.
+- `BATTLEMAGE_PREFILL_LAYER_MAJOR` (auto ≥512 tok; `0` = chunk-major, `1` = force Layer-Major), `BATTLEMAGE_PREFILL_STAGE_SLOTS` (default 64 Layer-Major / 32 chunk-major, clamp 4..128), `BATTLEMAGE_EXPERT_CACHE_PATH` (override `qwen4-experts.bmgq4`; `0` disables), `BATTLEMAGE_GDN_WY_SCALAR=1` (fallback to scalar GDN WY), `BATTLEMAGE_QSA_XMX=0` (fallback to scalar QSA attention).
 - `BATTLEMAGE_GDN_FP32_STATE=1`, `BATTLEMAGE_MOE_CBIAS`, `BATTLEMAGE_MOE_CPROT`, `BATTLEMAGE_EXPERT_CACHE_MB`, `BATTLEMAGE_PINNED_EXPERT_MB`, `BATTLEMAGE_RAM_CACHE_MB`, `BATTLEMAGE_BMG_CACHE`, `BATTLEMAGE_EXPERT_USAGE`.
 
 ---
 
 ## 9. Recommended Path Forward (Priority Order)
 
-1. **Stage 2 completion (Phase B target >= 1,056 / stretch >= 2,000 tok/s cold 4K)**:
-   - Copy-free spillover DMA in `prefill_chunk_moe`: enqueue `q.memcpy(stage_dev + si * slot_size, sp, slot_size)` directly from pinned `sp` instead of `memcpy` to `stage_host` then `q.memcpy`. Saves ~600 ms per 4K chunk.
-   - XMX-accelerated WY GDN prefill (replace scalar `KK`, `QK`, `M0K/M0Q`, `W U`, `U^T K` with XMX DPAS blocks; keep FP32 accumulation; verify with Test 8a `1e-4` tolerance).
-   - XMX/FP16 FlashAttention for `kernel_qsa_attention_batch_f32` (using FP16 or `KV-Q8` QSA KV cache) + fused `gate_q` epilogue.
-   - Re-run cold 512, 2K, 4K needle + arithmetic/code/JSON greedy sanity checks, update docs & JSON logs.
-2. **Phase C**: 96K context, quantized QSA KV (`KV-Q8` / `KV-K8V4`), tiered `BMG-Q3` expert arena using DXGI `QueryVideoMemoryInfo`, unmapped expert safety.
-3. **Phase D**: suffix n-gram drafter, native `blk.40` MTP in VRAM, low-M W4A8 verify with lossless rejection sampling and rollback, draft length sweep 1–4, `--thinking` control.
-4. **Phase E**: apples-to-apples benchmark table vs ArcAngel (plain AR and MTP/lookup separated), docs, HQ push.
-
----
+1. **Phase C (`v1.0.0`)**:
+   - Quantized QSA KV (`KV-Q8` / `KV-K8V4`) for 96K+ context (shrinks 10-layer FP32 QSA KV cache ~4×).
+   - DXGI-sized tiered `BMG-Q4` / `BMG-Q3` expert arena (`~6,700+` VRAM slots) with unmapped expert safety — also reduces remaining prefill non-VRAM loads.
+   - Further prefill stretch toward 1,500–2,000+ tok/s: fix `emb` dedup regression (~30 → ~177 ms), overlap MoE host staging with GPU compute, tighten GDN WY / QSA.
+2. **Phase D (`v1.0.5`)**:
+   - Suffix n-gram lookup drafter + native `blk.40` MTP in VRAM + low-M W4A8 verify with lossless rejection sampling and zero-copy GDN rollback; draft length sweep 1–4; `--thinking` control; target 200–300+ tok/s decode and 145/164 tok/s edit score.
+3. **Phase E**:
+   - Apples-to-apples proof table vs ArcAngel (separating plain AR decode, warm/cold prefill, and MTP decode), docs sync, HQ push, shutdown only when explicitly requested.
 
 ## 10. Quick Commands
 
@@ -194,7 +233,7 @@ ctest --test-dir F:\Programming\Battlemage\build-sycl-aot --output-on-failure
 
 Run a real Qwen4 benchmark with JSON log (PowerShell, sequential!):
 ```powershell
-$env:BATTLEMAGE_GIT_SHA="v0.9.7"
+$env:BATTLEMAGE_GIT_SHA="v0.9.8"
 & "F:\Programming\Battlemage\build-sycl-aot\bin\battlemage.exe" --model "F:\Programming\Battlemage\models\qwen4\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf" --prompt-file <file.txt> --tokens 12 --bench-json <out.json>
 ```
 
