@@ -369,6 +369,8 @@ std::string format_messages_prompt(
                 }
                 out += ans;
                 out += "<|im_end|>\n";
+            } else if (m.role == "tool") {
+                out += "<|im_start|>tool\n" + m.content + "\n<|im_end|>\n";
             }
         }
         out += "<|im_start|>assistant\n";
@@ -402,6 +404,8 @@ std::string format_messages_prompt(
                 out += "<|start_header_id|>user<|end_header_id|>\n\n" + m.content + "<|eot_id|>";
             } else if (m.role == "assistant") {
                 out += "<|start_header_id|>assistant<|end_header_id|>\n\n" + strip_think_blocks(m.content) + "<|eot_id|>";
+            } else if (m.role == "tool") {
+                out += "<|start_header_id|>ipython<|end_header_id|>\n\n" + m.content + "<|eot_id|>";
             }
         }
         out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
@@ -417,6 +421,7 @@ std::string format_messages_prompt(
         if (m.role == "system") out += "System: " + m.content + "\n";
         else if (m.role == "user") out += "User: " + m.content + "\n";
         else if (m.role == "assistant") out += "Assistant: " + strip_think_blocks(m.content) + "\n";
+        else if (m.role == "tool") out += "Tool: " + m.content + "\n";
     }
     out += "Assistant:";
     return out;
@@ -469,6 +474,8 @@ int run_generation_internal(
 
         const int think_start_id = tok->has_token("<think>") ? tok->token_to_id("<think>") : -1;
         const int think_end_id = tok->has_token("</think>") ? tok->token_to_id("</think>") : -1;
+        const int tool_open_id = tok->has_token("<tool_call>") ? tok->token_to_id("<tool_call>") : -1;
+        const int tool_close_id = tok->has_token("</tool_call>") ? tok->token_to_id("</tool_call>") : -1;
         const int eff_max = (max_tokens > 0) ? max_tokens : 256;
 
         battlemage::SamplingParams sp;
@@ -506,6 +513,20 @@ int run_generation_internal(
                     emitted_think_open = true;
                     on_tok("<think>", 7, user);
                 }
+            } else if (tid == tool_open_id && tool_open_id >= 0 && on_tok) {
+                if (!got_first) {
+                    got_first = true;
+                    ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
+                ensure_think_open();
+                on_tok("<tool_call>", 11, user);
+            } else if (tid == tool_close_id && tool_close_id >= 0 && on_tok) {
+                if (!got_first) {
+                    got_first = true;
+                    ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
+                ensure_think_open();
+                on_tok("</tool_call>", 12, user);
             }
             if (should_cancel && should_cancel(user) != 0) return false;
             return true;
