@@ -28,6 +28,8 @@ template <bool Mask16 = true>
 SYCL_ESIMD_FUNCTION ESIMD_INLINE esimd_ns::simd<std::uint32_t, 16> exl3_wpack_row_raw1024(
     esimd_ns::simd<std::uint32_t, 16> w16) {
     const auto m = Mask16 ? (w16 & 0xFFFFu) : w16;
+    // Note: EXL3_MUL16 (two uint16_t 16x16 multiplies) triggers an Intel oneAPI 2026.3 ocloc VLD
+    // multi-entry-point error in this VC module; keep the single uint32_t multiply here.
     const auto x = m * 0x83DCD12Du;
     return esimd_ns::dp4a<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>(
         esimd_ns::simd<std::uint32_t, 16>(0x6400u),

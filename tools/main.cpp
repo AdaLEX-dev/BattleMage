@@ -128,6 +128,17 @@ void write_env_flags_json(std::ostream& os) {
         "BATTLEMAGE_DFLASH_LAYER_SHIFT",
         "BATTLEMAGE_DFLASH_ADAPTIVE",
         "BATTLEMAGE_DFLASH_W4A8",
+        "BATTLEMAGE_EXPERT_EXL3",
+        "BATTLEMAGE_EXL3_WPACK",
+        "BATTLEMAGE_HC_FUSED_BATCH",
+        "BATTLEMAGE_LM_FUSED_ARGMAX",
+        "BATTLEMAGE_QSA_SPARSE_PREFILL",
+        "BATTLEMAGE_QSA_SPARSE_MIN_CTX",
+        "BATTLEMAGE_GLIMPSE",
+        "BATTLEMAGE_GLIMPSE_F16_SEL",
+        "BATTLEMAGE_SPEC_COPY_K",
+        "BATTLEMAGE_SPEC_COPY_MIN",
+        "BATTLEMAGE_SPEC_BACKOFF",
     };
     os << "{";
     bool first = true;
@@ -200,6 +211,7 @@ int main(int argc, char** argv) {
     std::string grammar_default = "none";
     bool force_cpu = false;
     bool chat_mode = false;
+    bool raw_mode = false;
     bool show_tokens = false;
     bool kv_q8 = false;
     float temperature = 0.0f; // default greedy for deterministic quality
@@ -243,6 +255,7 @@ int main(int argc, char** argv) {
         else if (arg == "--tool-loop-guard" && i + 1 < argc) tool_loop_guard = std::stoi(argv[++i]);
         else if (arg == "--grammar" && i + 1 < argc) grammar_default = argv[++i];
         else if (arg == "--cpu") force_cpu = true;
+        else if (arg == "--raw") raw_mode = true;
         else if (arg == "--show-tokens") show_tokens = true;
         else if (arg == "--kv-q8") kv_q8 = true;
         else if (arg == "--quant" && i + 1 < argc) {
@@ -291,6 +304,10 @@ int main(int argc, char** argv) {
         bm_getenv("BATTLEMAGE_EXPERT_Q4_HOT_FRAC", q3hot);
         bm_getenv("BATTLEMAGE_EXPERT_Q2", q2s);
         bm_getenv("BATTLEMAGE_EXPERT_MODEL", model_q);
+        auto env_or = [](const char* k, const char* defv) {
+            std::string v;
+            return (bm_getenv(k, v) && !v.empty()) ? v : std::string(defv);
+        };
         std::cout << "[PLAN] model=" << model_path
                   << " | ctx=" << effective_ctx
                   << " | quant=" << battlemage::quant_mode_name(qmode)
@@ -299,13 +316,20 @@ int main(int argc, char** argv) {
                   << " | expert_q3=" << (q3s.empty() ? "0" : q3s)
                   << " | q4_hot_frac=" << (q3hot.empty() ? "0.50" : q3hot)
                   << " | expert_q2=" << (q2s.empty() ? "0" : q2s)
+                  << " | exl3=" << env_or("BATTLEMAGE_EXPERT_EXL3", "0")
+                  << " | exl3_wpack=" << env_or("BATTLEMAGE_EXL3_WPACK", "0")
+                  << " | hc_fused=" << env_or("BATTLEMAGE_HC_FUSED_BATCH", "1")
+                  << " | lm_argmax=" << env_or("BATTLEMAGE_LM_FUSED_ARGMAX", "1")
+                  << " | qsa_sparse=" << env_or("BATTLEMAGE_QSA_SPARSE_PREFILL", "1")
                   << " | expert_model=" << (model_q.empty() ? "q4" : model_q)
-                  << " | prefill_chunk=" << (bm_getenv("BATTLEMAGE_PREFILL_CHUNK", q3s) && !q3s.empty() ? q3s : "512")
-                  << " | async_h2d=" << (bm_getenv("BATTLEMAGE_PREFILL_ASYNC_H2D", q3s) && !q3s.empty() ? q3s : "0")
-                  << " | stage_slots=" << (bm_getenv("BATTLEMAGE_PREFILL_STAGE_SLOTS", q3s) && !q3s.empty() ? q3s : "64")
-                  << " | spec_mode=" << (bm_getenv("BATTLEMAGE_SPEC_MODE", q3s) && !q3s.empty() ? q3s : "0")
-                  << " | spec_k=" << (bm_getenv("BATTLEMAGE_SPEC_DRAFT_K", q3s) && !q3s.empty() ? q3s : "2")
-                  << " | zero_d2h=" << (bm_getenv("BATTLEMAGE_ZERO_D2H", q3s) && !q3s.empty() ? q3s : "0")
+                  << " | prefill_chunk=" << env_or("BATTLEMAGE_PREFILL_CHUNK", "512")
+                  << " | async_h2d=" << env_or("BATTLEMAGE_PREFILL_ASYNC_H2D", "0")
+                  << " | stage_slots=" << env_or("BATTLEMAGE_PREFILL_STAGE_SLOTS", "64")
+                  << " | spec_mode=" << env_or("BATTLEMAGE_SPEC_MODE", "0")
+                  << " | spec_k=" << env_or("BATTLEMAGE_SPEC_DRAFT_K", "2")
+                  << " | copy_k=" << env_or("BATTLEMAGE_SPEC_COPY_K", "7")
+                  << " | glimpse=" << env_or("BATTLEMAGE_GLIMPSE", "0")
+                  << " | zero_d2h=" << env_or("BATTLEMAGE_ZERO_D2H", "0")
                   << "\n";
         // Print device and DXGI VRAM budget without loading weights.
         auto dev = battlemage::select_best_device();
@@ -370,10 +394,12 @@ int main(int argc, char** argv) {
     }
 
     if (chat_mode) {
-        std::cout << "\n"
-                  << (system_prompt.empty() ? "" : ("[System] " + system_prompt + "\n"))
-                  << "[User]   " << chat_message << "\n[Helper] ";
-        std::cout.flush();
+        if (!raw_mode) {
+            std::cout << "\n"
+                      << (system_prompt.empty() ? "" : ("[System] " + system_prompt + "\n"))
+                      << "[User]   " << chat_message << "\n[Helper] ";
+            std::cout.flush();
+        }
         std::string formatted = rt.format_chat_prompt(system_prompt, chat_message);
         rt.generate_stream(formatted, max_new_tokens, params,
                            [](const std::string& chunk) {
@@ -381,8 +407,10 @@ int main(int argc, char** argv) {
                            });
         std::cout << "\n";
     } else {
-        std::cout << "\n[Prompt] " << prompt << "\n[Helper] ";
-        std::cout.flush();
+        if (!raw_mode) {
+            std::cout << "\n[Prompt] " << prompt;
+            std::cout.flush();
+        }
         rt.generate_stream(prompt, max_new_tokens, params,
                            [](const std::string& chunk) {
                                std::cout << chunk << std::flush;

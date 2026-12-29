@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "copy_drafter.h"
 #include "kernels.h"
 #include "quant.h"
 
@@ -2183,6 +2184,58 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
         std::size_t mtp_ring_a[16] = {};
         std::size_t mtp_ring_n = 0;
         int mtp_pause = 0;
+        const bool spec_backoff_on = []() {
+            char* p = nullptr;
+            std::size_t len = 0;
+#ifdef _WIN32
+            if (_dupenv_s(&p, &len, "BATTLEMAGE_SPEC_BACKOFF") == 0 && p != nullptr) {
+                const bool off = (p[0] == '0');
+                std::free(p);
+                return !off;
+            }
+            return true;
+#else
+            const char* e = std::getenv("BATTLEMAGE_SPEC_BACKOFF");
+            return !(e && e[0] == '0');
+#endif
+        }();
+        const int copy_max_k = []() {
+            int k = 7;
+#ifdef _WIN32
+            char* p = nullptr;
+            std::size_t len = 0;
+            if (_dupenv_s(&p, &len, "BATTLEMAGE_SPEC_COPY_K") == 0 && p != nullptr) {
+                k = std::atoi(p);
+                std::free(p);
+            }
+#else
+            if (const char* e = std::getenv("BATTLEMAGE_SPEC_COPY_K")) k = std::atoi(e);
+#endif
+            return std::clamp(k, 1, 7);
+        }();
+        const int copy_min_order = []() {
+            int mo = 4;
+#ifdef _WIN32
+            char* p = nullptr;
+            std::size_t len = 0;
+            if (_dupenv_s(&p, &len, "BATTLEMAGE_SPEC_COPY_MIN") == 0 && p != nullptr) {
+                mo = std::atoi(p);
+                std::free(p);
+            }
+#else
+            if (const char* e = std::getenv("BATTLEMAGE_SPEC_COPY_MIN")) mo = std::atoi(e);
+#endif
+            return std::clamp(mo, 3, 16);
+        }();
+        CopySuffixDrafter copy_drafter(CopyDrafterConfig{copy_max_k, 16, 17, copy_min_order});
+        std::size_t copy_observed = 0;
+        if (spec_mode == 2 || spec_mode == 3) {
+            // Seed prompt tokens (leaving history.back() unobserved as the live anchor).
+            if (history.size() > 1) {
+                copy_drafter.ingest_prompt(history.data(), history.size() - 1);
+                copy_observed = history.size() - 1;
+            }
+        }
         std::vector<float> p_probs, q_probs, res_probs;
         const bool df_adaptive = (spec_mode == 4) && rt_getenv_eq1("BATTLEMAGE_DFLASH_ADAPTIVE");
         int cur_df_k = std::min(spec_k_cfg, 4);
@@ -2277,13 +2330,18 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
             }
 
             if (!used_dflash && (spec_mode == 2 || spec_mode == 3)) {
-                drafts = suffix_ngram_draft(history, draft_k, 3, 8);
-                if (!drafts.empty()) {
+                if (history.size() > 1 && copy_observed < history.size() - 1) {
+                    copy_drafter.observe_tokens(history.data() + copy_observed,
+                                                (history.size() - 1) - copy_observed);
+                    copy_observed = history.size() - 1;
+                }
+                const int copy_cap = std::min(copy_max_k, max_new_tokens - emitted - 1);
+                if (copy_cap > 0 && copy_drafter.propose(history.back(), copy_cap, drafts) > 0) {
                     used_ngram = true;
                     // Keep the 64-slot MTP h ring fresh in hybrid mode.
                     if (spec_mode == 3 && qwen4_engine_->has_mtp()) {
                         const std::int64_t kv_len = qwen4_engine_->mtp_kv_len();
-                        if (draft_pos - kv_len >= 48) {
+                        if (draft_pos - kv_len >= 40) {
                             std::vector<std::int32_t> cu(
                                 history.begin() + static_cast<std::ptrdiff_t>(kv_len),
                                 history.begin() + static_cast<std::ptrdiff_t>(draft_pos));
@@ -2445,6 +2503,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
             if (used_ngram) {
                 last_spec_stats_.ngram_rounds++;
                 last_spec_stats_.ngram_accepted += static_cast<std::size_t>(n_acc);
+                copy_drafter.record_copy_outcome(k_drafted, n_acc);
             }
             if (used_mtp) {
                 last_spec_stats_.mtp_rounds++;
@@ -2453,10 +2512,10 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
                 mtp_ring_d[idx] = static_cast<std::size_t>(k_drafted);
                 mtp_ring_a[idx] = static_cast<std::size_t>(n_acc);
                 ++mtp_ring_n;
-                if (mtp_ring_n >= 16) {
+                if (spec_backoff_on && mtp_ring_n >= 16) {
                     std::size_t sd = 0, sa = 0;
                     for (int i = 0; i < 16; ++i) { sd += mtp_ring_d[i]; sa += mtp_ring_a[i]; }
-                    if (sd > 0 && static_cast<double>(sa) / static_cast<double>(sd) < 0.15) {
+                    if (sd > 0 && static_cast<double>(sa) / static_cast<double>(sd) < 0.25) {
                         mtp_pause = 32;
                         mtp_ring_n = 0;
                     }

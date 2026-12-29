@@ -1011,4 +1011,45 @@ void kernel_exl3_pref_down_wpack_f32(const std::uint32_t* blocks,
                                      float* d_rows,
                                      std::size_t n_blocks, std::size_t ffn, std::size_t embd);
 
+// ===== Stage 4.2: Batched fused Hyper-Connections (M = 1..8, 0 intermediate global round-trips) =====
+void kernel_hc_wd_post_batch_q4_f16(const std::uint16_t* xn_f16,
+                                    const std::uint32_t* wd_packed,
+                                    const std::uint16_t* wd_scales,
+                                    std::uint16_t* lo_f16,
+                                    float* inject,
+                                    int M, int hc, int embd, int hc_lr, bool has_inject);
+
+void kernel_hc_wu_mix_batch_q4_f16(const std::uint16_t* lo_f16,
+                                   const float* xn_f32,
+                                   const std::uint32_t* wu_packed,
+                                   const std::uint16_t* wu_scales,
+                                   float* mixed,
+                                   std::uint16_t* mixed_f16,
+                                   int M, int hc, int embd, int hc_lr);
+
+// ===== Stage 4.3: Fused W4A8 greedy LM head + per-tile argmax (M = 1..8, skips [M, vocab] write) =====
+void kernel_linear_q4_w4a8_argmax_f16(const std::uint16_t* x_f16,
+                                      const std::uint32_t* w_packed,
+                                      const std::uint16_t* w_scales,
+                                      std::int32_t* out_ids,
+                                      std::size_t M, std::size_t K, std::size_t N);
+
+// ===== Stage 4.6: Compact-list QSA top-k + 8-head GQA-shared sparse Q8 FlashAttention =====
+void kernel_qsa_index_topk_list_batch_f32(const float* idx_q_norm, const float* idx_pool_cache,
+                                          std::int32_t* sel_groups_out, float* scores_scratch,
+                                          int M, std::size_t pos0, std::size_t max_pool,
+                                          int idx_h, int idx_dim, int kpool, int top_k,
+                                          int n_top_cap);
+
+void kernel_qsa_attention_sparse_list_q8(std::int8_t* k_code, std::int8_t* v_code,
+                                         std::uint16_t* k_scale, std::uint16_t* v_scale,
+                                         std::size_t max_tok,
+                                         const float* q_norm, const float* k_new, const float* v_new,
+                                         const float* gate_q,
+                                         const std::int32_t* sel_groups,
+                                         std::uint16_t* out_gated_f16,
+                                         int M, std::size_t pos0,
+                                         int n_heads, int n_kv, int hd,
+                                         int kpool, int n_top_cap);
+
 } // namespace battlemage

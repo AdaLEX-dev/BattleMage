@@ -7,6 +7,7 @@
 #endif
 #include "cpu_kernels.h"
 #include "qwen4_cpu.h"
+#include "../battlemage-runtime/src/copy_drafter.h"
 #include "runtime.h"
 #include "gguf_reader.h"
 #include "quant.h"
@@ -3853,6 +3854,226 @@ void test_glimpse_kernels_and_ar32() {
 
 #endif
 
+void test_copy_suffix_drafter_unit() {
+    std::cout << "=== Test 18a: CopySuffixDrafter O(1) multi-order + ramp (CPU) ===\n";
+    battlemage::CopyDrafterConfig cfg;
+    cfg.max_draft = 7;
+    cfg.table_bits = 12;
+    cfg.hist_bits = 12;
+    cfg.min_order = 4;
+    battlemage::CopySuffixDrafter dr(cfg);
+    // Repeated code pattern: [10, 20, 30, 40, 50, 60, 70, 80, 90]
+    std::vector<std::int32_t> seq = {1, 2, 10, 20, 30, 40, 50, 60, 70, 80, 90, 99, 10, 20, 30};
+    dr.ingest_prompt(seq.data(), seq.size());
+    std::vector<std::int32_t> out;
+    int got = dr.propose(40, 7, out);
+    BM_CHECK(got == 4); // starts at cur_k_=4
+    BM_CHECK(out[0] == 50 && out[1] == 60 && out[2] == 70 && out[3] == 80);
+    dr.record_copy_outcome(4, 4); // full match ramps up to 7
+    BM_CHECK(dr.cur_k() == 7);
+    dr.observe_tokens(out.data(), out.size());
+    got = dr.propose(90, 7, out);
+    BM_CHECK(got >= 1 && out[0] == 99);
+    dr.record_copy_outcome(4, 0); // low accept shrinks
+    BM_CHECK(dr.cur_k() <= 6);
+    std::cout << "  [CopySuffixDrafter] PASS (ramp 4->7, shrink, exact continuation)\n";
+}
+
+#ifdef BATTLEMAGE_USE_SYCL
+void test_hc_batch_and_lm_argmax() {
+    std::cout << "=== Test 18b: Batched fused HC (M=1..8) + W4A8 fused lm_head argmax ===\n";
+    std::mt19937 rng(20261229);
+    std::uniform_real_distribution<float> ud(-0.25f, 0.25f);
+    auto& q = get_sycl_queue();
+    const int hc = 4, embd = 2048, hc_lr = 256;
+    const std::size_t in_dim = static_cast<std::size_t>(hc) * static_cast<std::size_t>(embd);
+    const std::size_t wd_rows = static_cast<std::size_t>(hc_lr + hc);
+    const std::size_t wu_rows = in_dim;
+
+    std::vector<float> wd_f(wd_rows * in_dim), wu_f(wu_rows * static_cast<std::size_t>(hc_lr));
+    for (auto& v : wd_f) v = ud(rng);
+    for (auto& v : wu_f) v = ud(rng);
+    auto wd_q4 = quantize_matrix_bmg_q4(wd_f.data(), wd_rows, in_dim);
+    auto wu_q4 = quantize_matrix_bmg_q4(wu_f.data(), wu_rows, static_cast<std::size_t>(hc_lr));
+    Buffer wd_pk_d(wd_q4.packed.size() * 4), wd_sc_d(wd_q4.scales.size() * 2);
+    Buffer wu_pk_d(wu_q4.packed.size() * 4), wu_sc_d(wu_q4.scales.size() * 2);
+    wd_pk_d.host_to_device(wd_q4.packed.data(), wd_pk_d.size());
+    wd_sc_d.host_to_device(wd_q4.scales.data(), wd_sc_d.size());
+    wu_pk_d.host_to_device(wu_q4.packed.data(), wu_pk_d.size());
+    wu_sc_d.host_to_device(wu_q4.scales.data(), wu_sc_d.size());
+
+    for (int M : {2, 4, 8}) {
+        const std::size_t mc = static_cast<std::size_t>(M);
+        std::vector<float> xn_f(mc * in_dim);
+        std::vector<std::uint16_t> xn_h(mc * in_dim);
+        for (std::size_t i = 0; i < xn_f.size(); ++i) {
+            xn_f[i] = ud(rng) * 2.0f;
+            xn_h[i] = f32_to_fp16_bits(xn_f[i]);
+        }
+        Buffer xn_fd(xn_f.size() * 4), xn_hd(xn_h.size() * 2);
+        Buffer down_d(mc * wd_rows * 4), gate_d(mc * in_dim * 4);
+        Buffer lo_ref(mc * hc_lr * 2), inj_ref(mc * hc * 4), mix_ref(mc * embd * 4), mix16_ref(mc * embd * 2);
+        Buffer lo_fus(mc * hc_lr * 2), inj_fus(mc * hc * 4), mix_fus(mc * embd * 4), mix16_fus(mc * embd * 2);
+        xn_fd.host_to_device(xn_f.data(), xn_fd.size());
+        xn_hd.host_to_device(xn_h.data(), xn_hd.size());
+
+        // Reference unfused 4-kernel path
+        kernel_linear_q4_w4a8_f16_f32(static_cast<const std::uint16_t*>(xn_hd.data()),
+            static_cast<const std::uint32_t*>(wd_pk_d.data()), static_cast<const std::uint16_t*>(wd_sc_d.data()),
+            static_cast<float*>(down_d.data()), mc, in_dim, wd_rows);
+        kernel_hc_down_post_batch_f32(static_cast<const float*>(down_d.data()),
+            static_cast<std::uint16_t*>(lo_ref.data()), static_cast<float*>(inj_ref.data()), M, hc, hc_lr, true);
+        kernel_linear_q4_w4a8_f16_f32(static_cast<const std::uint16_t*>(lo_ref.data()),
+            static_cast<const std::uint32_t*>(wu_pk_d.data()), static_cast<const std::uint16_t*>(wu_sc_d.data()),
+            static_cast<float*>(gate_d.data()), mc, static_cast<std::size_t>(hc_lr), wu_rows);
+        kernel_hc_mix_final_batch_f32(static_cast<const float*>(xn_fd.data()),
+            static_cast<const float*>(gate_d.data()), static_cast<float*>(mix_ref.data()),
+            static_cast<std::uint16_t*>(mix16_ref.data()), M, hc, embd);
+
+        // Fused 2-kernel path
+        kernel_hc_wd_post_batch_q4_f16(static_cast<const std::uint16_t*>(xn_hd.data()),
+            static_cast<const std::uint32_t*>(wd_pk_d.data()), static_cast<const std::uint16_t*>(wd_sc_d.data()),
+            static_cast<std::uint16_t*>(lo_fus.data()), static_cast<float*>(inj_fus.data()), M, hc, embd, hc_lr, true);
+        kernel_hc_wu_mix_batch_q4_f16(static_cast<const std::uint16_t*>(lo_fus.data()),
+            static_cast<const float*>(xn_fd.data()), static_cast<const std::uint32_t*>(wu_pk_d.data()),
+            static_cast<const std::uint16_t*>(wu_sc_d.data()), static_cast<float*>(mix_fus.data()),
+            static_cast<std::uint16_t*>(mix16_fus.data()), M, hc, embd, hc_lr);
+        q.wait();
+
+        std::vector<float> mr(mc * embd), mf(mc * embd), ir(mc * hc), ifu(mc * hc);
+        mix_ref.device_to_host(mr.data(), mr.size() * 4);
+        mix_fus.device_to_host(mf.data(), mf.size() * 4);
+        inj_ref.device_to_host(ir.data(), ir.size() * 4);
+        inj_fus.device_to_host(ifu.data(), ifu.size() * 4);
+        double max_m = 0.0, max_i = 0.0;
+        for (std::size_t i = 0; i < mr.size(); ++i) max_m = std::max(max_m, static_cast<double>(std::fabs(mr[i] - mf[i])));
+        for (std::size_t i = 0; i < ir.size(); ++i) max_i = std::max(max_i, static_cast<double>(std::fabs(ir[i] - ifu[i])));
+        std::cout << "  [HC fused M=" << M << "] max_mix_err=" << max_m << " max_inj_err=" << max_i << "\n";
+        BM_CHECK(max_m < 2e-2 && max_i < 2e-2);
+    }
+
+    // Fused W4A8 greedy argmax parity vs linear_q4_w4a8_f16_f32 + kernel_argmax_f32_batch
+    {
+        const std::size_t K = 2048, N = 4096;
+        std::vector<float> w_f(N * K);
+        for (auto& v : w_f) v = ud(rng);
+        auto w_q4 = quantize_matrix_bmg_q4(w_f.data(), N, K);
+        Buffer wpk_d(w_q4.packed.size() * 4), wsc_d(w_q4.scales.size() * 2);
+        wpk_d.host_to_device(w_q4.packed.data(), wpk_d.size());
+        wsc_d.host_to_device(w_q4.scales.data(), wsc_d.size());
+        for (int M : {1, 4, 8}) {
+            const std::size_t mc = static_cast<std::size_t>(M);
+            std::vector<std::uint16_t> x_h(mc * K);
+            for (auto& v : x_h) v = f32_to_fp16_bits(ud(rng) * 3.0f);
+            Buffer x_d(x_h.size() * 2), y_d(mc * N * 4), id_ref(mc * 4), id_fus(mc * 4);
+            x_d.host_to_device(x_h.data(), x_d.size());
+            kernel_linear_q4_w4a8_f16_f32(static_cast<const std::uint16_t*>(x_d.data()),
+                static_cast<const std::uint32_t*>(wpk_d.data()), static_cast<const std::uint16_t*>(wsc_d.data()),
+                static_cast<float*>(y_d.data()), mc, K, N);
+            kernel_argmax_f32_batch(static_cast<const float*>(y_d.data()),
+                static_cast<std::int32_t*>(id_ref.data()), M, N);
+            kernel_linear_q4_w4a8_argmax_f16(static_cast<const std::uint16_t*>(x_d.data()),
+                static_cast<const std::uint32_t*>(wpk_d.data()), static_cast<const std::uint16_t*>(wsc_d.data()),
+                static_cast<std::int32_t*>(id_fus.data()), mc, K, N);
+            q.wait();
+            std::vector<std::int32_t> ir(mc), ifu(mc);
+            id_ref.device_to_host(ir.data(), mc * 4);
+            id_fus.device_to_host(ifu.data(), mc * 4);
+            for (std::size_t r = 0; r < mc; ++r) {
+                BM_CHECK(ir[r] == ifu[r]);
+            }
+            std::cout << "  [W4A8 fused argmax M=" << M << "] EXACT match (" << mc << "/" << mc << ")\n";
+        }
+    }
+}
+void test_qsa_sparse_list_prefill() {
+    std::cout << "=== Test 19: Compact-list QSA top-k + 8-head sparse Q8 attention ===\n";
+    auto& q = get_sycl_queue();
+    std::mt19937 rng(424242);
+    std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+    const int n_heads = 16, n_kv = 2, hd = 256, idx_h = 4, idx_dim = 128, kpool = 4, top_k = 2048;
+    const int n_top_cap = top_k / kpool;
+    const int M = 8;
+    const std::size_t kv_dim = static_cast<std::size_t>(n_kv * hd);
+    const std::size_t ng = hd / 64;
+    const std::size_t scale_tok = static_cast<std::size_t>(n_kv) * ng;
+
+    for (std::size_t pos0 : {std::size_t(4096), std::size_t(20480)}) {
+        const std::size_t max_tok = pos0 + M + 64;
+        const std::size_t max_pool = (max_tok + kpool - 1) / kpool + 16;
+        std::vector<std::int8_t> kc(max_tok * kv_dim), vc(max_tok * kv_dim);
+        std::vector<std::uint16_t> ks(max_tok * scale_tok), vs(max_tok * scale_tok);
+        for (auto& x : kc) x = static_cast<std::int8_t>(static_cast<int>(rng() % 200) - 100);
+        for (auto& x : vc) x = static_cast<std::int8_t>(static_cast<int>(rng() % 200) - 100);
+        for (auto& x : ks) x = f32_to_fp16_bits(0.01f + 0.005f * std::fabs(ud(rng)));
+        for (auto& x : vs) x = f32_to_fp16_bits(0.01f + 0.005f * std::fabs(ud(rng)));
+
+        std::vector<float> pool(max_pool * idx_dim), iq(M * idx_h * idx_dim);
+        std::vector<float> qn(M * n_heads * hd), kn(M * kv_dim), vn(M * kv_dim), gq(M * n_heads * hd);
+        for (auto& v : pool) v = ud(rng);
+        for (auto& v : iq) v = ud(rng);
+        for (auto& v : qn) v = ud(rng);
+        for (auto& v : kn) v = ud(rng);
+        for (auto& v : vn) v = ud(rng);
+        for (auto& v : gq) v = ud(rng);
+
+        Buffer kc_r(kc.size()), vc_r(vc.size()), ks_r(ks.size() * 2), vs_r(vs.size() * 2);
+        Buffer kc_s(kc.size()), vc_s(vc.size()), ks_s(ks.size() * 2), vs_s(vs.size() * 2);
+        kc_r.host_to_device(kc.data(), kc.size()); vc_r.host_to_device(vc.data(), vc.size());
+        ks_r.host_to_device(ks.data(), ks.size() * 2); vs_r.host_to_device(vs.data(), vs.size() * 2);
+        kc_s.host_to_device(kc.data(), kc.size()); vc_s.host_to_device(vc.data(), vc.size());
+        ks_s.host_to_device(ks.data(), ks.size() * 2); vs_s.host_to_device(vs.data(), vs.size() * 2);
+
+        Buffer pool_d(pool.size() * 4), iq_d(iq.size() * 4);
+        Buffer qn_d(qn.size() * 4), kn_d(kn.size() * 4), vn_d(vn.size() * 4), gq_d(gq.size() * 4);
+        pool_d.host_to_device(pool.data(), pool_d.size()); iq_d.host_to_device(iq.data(), iq_d.size());
+        qn_d.host_to_device(qn.data(), qn_d.size()); kn_d.host_to_device(kn.data(), kn_d.size());
+        vn_d.host_to_device(vn.data(), vn_d.size()); gq_d.host_to_device(gq.data(), gq_d.size());
+
+        Buffer sc_d(static_cast<std::size_t>(M) * (max_pool + 64) * 4);
+        Buffer mask_d(static_cast<std::size_t>(M) * max_tok);
+        Buffer sel_d(static_cast<std::size_t>(M) * static_cast<std::size_t>(n_top_cap) * 4);
+        Buffer out_r(static_cast<std::size_t>(M) * n_heads * hd * 2);
+        Buffer out_s(static_cast<std::size_t>(M) * n_heads * hd * 2);
+
+        kernel_qsa_index_topk_mask_batch_f32(
+            static_cast<const float*>(iq_d.data()), static_cast<const float*>(pool_d.data()),
+            static_cast<std::uint8_t*>(mask_d.data()), static_cast<float*>(sc_d.data()),
+            M, pos0, max_tok, max_pool, idx_h, idx_dim, kpool, top_k);
+        kernel_qsa_attention_batch_q8(
+            static_cast<std::int8_t*>(kc_r.data()), static_cast<std::int8_t*>(vc_r.data()),
+            static_cast<std::uint16_t*>(ks_r.data()), static_cast<std::uint16_t*>(vs_r.data()),
+            max_tok, static_cast<const float*>(qn_d.data()), static_cast<const float*>(kn_d.data()),
+            static_cast<const float*>(vn_d.data()), static_cast<const float*>(gq_d.data()),
+            static_cast<const std::uint8_t*>(mask_d.data()), static_cast<std::uint16_t*>(out_r.data()),
+            M, pos0, n_heads, n_kv, hd);
+
+        kernel_qsa_index_topk_list_batch_f32(
+            static_cast<const float*>(iq_d.data()), static_cast<const float*>(pool_d.data()),
+            static_cast<std::int32_t*>(sel_d.data()), static_cast<float*>(sc_d.data()),
+            M, pos0, max_pool, idx_h, idx_dim, kpool, top_k, n_top_cap);
+        kernel_qsa_attention_sparse_list_q8(
+            static_cast<std::int8_t*>(kc_s.data()), static_cast<std::int8_t*>(vc_s.data()),
+            static_cast<std::uint16_t*>(ks_s.data()), static_cast<std::uint16_t*>(vs_s.data()),
+            max_tok, static_cast<const float*>(qn_d.data()), static_cast<const float*>(kn_d.data()),
+            static_cast<const float*>(vn_d.data()), static_cast<const float*>(gq_d.data()),
+            static_cast<const std::int32_t*>(sel_d.data()), static_cast<std::uint16_t*>(out_s.data()),
+            M, pos0, n_heads, n_kv, hd, kpool, n_top_cap);
+        q.wait();
+
+        std::vector<std::uint16_t> hr(out_r.size() / 2), hs(out_s.size() / 2);
+        out_r.device_to_host(hr.data(), out_r.size());
+        out_s.device_to_host(hs.data(), out_s.size());
+        double max_e = 0.0;
+        for (std::size_t i = 0; i < hr.size(); ++i) {
+            max_e = std::max(max_e, static_cast<double>(std::fabs(fp16_bits_to_f32(hr[i]) - fp16_bits_to_f32(hs[i]))));
+        }
+        std::cout << "  [QSA sparse list pos0=" << pos0 << "] max_abs_err=" << max_e << "\n";
+        BM_CHECK(max_e < 2e-3);
+    }
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -3862,6 +4083,7 @@ int main() {
         test_qwen4_config_and_forward();
         test_multi_shard();
         test_qwen4_tokenizer_chat();
+        test_copy_suffix_drafter_unit();
 #ifdef BATTLEMAGE_USE_SYCL
         test_qwen4_gpu_parity();
         test_qwen4_bmg_cache();
@@ -3876,6 +4098,8 @@ int main() {
         test_exl3_stream_v2();
         test_exl3_wpack_esimd_parity();
         test_glimpse_kernels_and_ar32();
+        test_hc_batch_and_lm_argmax();
+        test_qsa_sparse_list_prefill();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;
