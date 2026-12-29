@@ -119,3 +119,23 @@
 - **A/B (`EXL3 2.0`, `q_fib_off.txt`):** M=1 AR 46.2 → 76.35 mean / 78.82 med / 79.68 peak tok/s (TTFT 6,543 → 339 ms, 19.3×); DFlash K=7 adaptive=1: 73.4/84.9/106.6 → 111.6/155.6/165.1 tok/s, AL 5.78, TTFT 6,554 → 339 ms; eager `[vprof M=8]` `moe_k` 54.6–61.0 → **26.5–28.5 ms** (~52% cut), total 72.9–79.3 → **44.2–46.2 ms**.
 - **Prefill:** 54-tok TTFT 6,543 → 339 ms; `b4k.txt` 3,798 tok **4,783 ms / 794 tok/s** (moe=3,379 ms; exact `COBALT-HERON-4` prefix, free VRAM 1,397 MiB, peak RAM 704 MiB).
 - **Verdict vs targets:** improves EXL3 substantially but does **not** yet reach the 4–8 ms `moe_k` / >1,600 tok/s prefill targets — scalar decode is ALU-throughput bound at ~250 G weights/s (~10 ops/weight), so the deferred `W_pack`/direct-global XMX/ESIMD/dp4a follow-up is required. Tile 14 untouched; Test 15 added (router parity, stream-vs-v1, prefill-vs-stream, timing). CPU 8/8 (0 warnings), SYCL 10/10, 0 FP64 across 14 SPIR-V headers / 28 files, new kernels 0 spill metadata. **Glimpse v1 (Step B) and full Step C matrix remain open.**
+
+---
+
+## 7. Phase E Final Summary — `W_pack` + `Glimpse v1` + Cold-Shot Roofline Gap
+
+*Final verified state across Steps A2 (`937bb48`), B (`023a82c`), and C (Dec 29, 2026; see [`docs/qwen4-roadmap.md`](qwen4-roadmap.md) §12–§14 for complete tables).*
+
+- **Step A2 (`937bb48`, `W_pack` ESIMD `dp4a` + `0x6400|bsum` + XMX `dpas<8, RC>`):** `q_fib_off.txt` AR **`80.29 / 83.46 / 84.84 tok/s`** (`moe_p1=5.686 ms`); DFlash K=7 `adp=1` **`128.49 / 168.58 / 196.35 tok/s`** (`203.17` peak Tune 1); `b4k.txt` **`3,140.7 ms / 1,209.3 tok/s`** (+52.3%, `moe=1,668.3 ms`, 2.03× vs `stream`). `0` spill on all 4 new ESIMD kernels, `0` FP64 (`15` modules).
+- **Step B (`023a82c`, `Glimpse v1`):** register-cached exact `top-64` (`3.57 -> 0.2349 ms`, 15.2×), W4A16-QAT + FP16 conv/sel, host `AR32` + 16K suffix ring, Test 17 (`17/17` SYCL AOT, `8/8` CPU `0` warnings). Beat `sagittarius-a` on `AL` in 7/12 pairs (`fib 0.6m` `5.900 vs 5.200`, `fib 0.0` `6.118 vs 5.778`, peaks `204.78` code / `204.74` file_edit / `200.38` math); `sagittarius-a` (`W4A8=1`) retained higher raw `mean` and prose `AL` (`2.127 vs 1.969`).
+- **Step C (TRUE cold-shot `EXL3 2.0 W_pack`, `0` spill / `0` disk / `0` cpu):**
+  - `AR-T0`: **`81.18`** prose, **`80.96`** code, **`80.01`** json, **`80.32`** math, **`79.03`** file_edit, **`65.90`** post4k, **`81.02`** fib tok/s (`free_vram=1,340–1,680 MiB`, `peak_ram=688–726 MiB`).
+  - `sag` / `glimpse` DFlash peaks reach **`166.7–204.8 tok/s`** (`math` `100.17` mean / `145.68` med; `file_edit` `97.44` mean / `131.26` med; `fib` `129.31` mean / `181.33` med; `post4k` `60.03` mean / `99.14` med, exact `COBALT-HERON-4827.`).
+  - **Quality gate (`4/4`):** `EXL3 2.0 W_pack` passed `391`, `is_prime` (`11/11`), strict JSON (stripped `[Helper] `), and `3/3` C++20 `Cache` bugs; matched `BMG-Q4` **`82/390` LCP chars (`33.2%`)** vs `Q3` (`9/390`) and `Q2` (`12/390`, failed `381`).
+  - **Prefill & `104K`:** non-repetitive C++ dumps `1,086.5 tok/s` (`4,547` tok) and `854.7 tok/s` (`18,300` tok), both citing `` `bm_getenv_cstr` ``; `104,383`-tok `b96k.txt` passed exact **`OBSIDIAN-LYNX-9642.`** (`25.39/26.01 tok/s` post-104K, `365.8 MiB` free VRAM, **`693.5 MiB` peak RAM** vs `5,974.2 MiB` on `BMG-Q2`).
+  - **Loopback API (`127.0.0.1:18080`):** 100% PASS across `AR`, `sagittarius-a`, and `Glimpse v1` (`/v1/models`, `/v1/plan`, SSE, `json_object`, `thinking_budget=8`, `tool_loop_guard=3`).
+- **Exact roofline gap to `200+` sustained cold prose (B580 `456 GB/s`):**
+  - `M=1` AR floor ≈ `2.79 ms` ideal / `3.99 ms` @ 70% BW (measured `12.32 ms`, `~103 GB/s` eff.).
+  - `M=8` (`ne=45`) verify floor ≈ `5.88 ms` ideal / `8.39 ms` @ 70% BW (measured `round_ms = 34.20 ms` `sag` prose — `4.1×` above 70%-BW floor).
+  - Speculative break-even is `AL > 2.78`; cold prose `AL = 2.127` needs `round_ms <= 10.63 ms` (**`3.22×` faster**, near hardware BW ceiling) to reach `200+ tok/s` sustained cold prose, or a `~15–18 ms` round paired with `AL >= 3.0–3.6`.
+  - **vs `ArcAngel v1.2.1` B580 Q4 public marks (`1,056` prefill / `101` code dec / `145` Q4 file-edit):** Battlemage `EXL3 2.0 W_pack` **beats** prefill (`1,086.5` real C++ / `1,209.3` `b4k.txt`; `BMG-Q2` `1,562.7`) and code median (`111.2–113.0 tok/s`, peak `204.8`), and trails `145` Q4 file-edit sustained mean (`97.44` mean / `131.26` med / `204.74` peak). **Cleared for `PhantomBlood` (Phase 2).**
