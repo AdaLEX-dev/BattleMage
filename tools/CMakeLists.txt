@@ -15,6 +15,10 @@ target_link_libraries(battlemage PRIVATE
     battlemage-runtime
 )
 
+if(WIN32)
+    target_link_libraries(battlemage PRIVATE ws2_32)
+endif()
+
 add_executable(battlemage-bench
     bench.cpp
 )

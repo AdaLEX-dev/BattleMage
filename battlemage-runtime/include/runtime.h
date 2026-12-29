@@ -1,5 +1,6 @@
 #pragma once
 
+#include <battlemage/architecture_seams.h>
 #include <battlemage/device.h>
 #include <battlemage/memory.h>
 #include <battlemage/scheduler.h>
@@ -152,6 +153,12 @@ public:
     bool get_qwen4_subprofile(Qwen4Subprofile& out) const;
     void drain_backend_promotions();
 
+    // Optional decode hooks (used by loopback API for grammar masks + reasoning/loop guards).
+    void set_logits_hook(std::function<void(float*, int)> hook) { logits_hook_ = std::move(hook); }
+    void set_token_hook(std::function<bool(std::int32_t, std::size_t)> hook) { token_hook_ = std::move(hook); }
+    const Tokenizer* tokenizer() const { return tokenizer_.get(); }
+    ModelSeams model_seams() const;
+
 private:
     struct GPUModelWeights;
     struct GPUWorkspace;
@@ -198,6 +205,8 @@ private:
     std::size_t last_prompt_tokens_ = 0;
     std::vector<double> last_decode_step_ms_;
     SpecStats last_spec_stats_;
+    std::function<void(float*, int)> logits_hook_;
+    std::function<bool(std::int32_t, std::size_t)> token_hook_;
 
     bool ensure_gpu_weights();
     bool ensure_kv_cache();

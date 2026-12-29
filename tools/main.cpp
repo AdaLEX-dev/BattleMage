@@ -1,6 +1,7 @@
 #include <battlemage/device.h>
 #include <battlemage/scheduler.h>
 #include "runtime.h"
+#include "api_server.h"
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -186,6 +187,12 @@ int main(int argc, char** argv) {
     int max_new_tokens = 64;
     bool info_only = false;
     bool plan_only = false;
+    bool serve_mode = false;
+    int serve_port = 8080;
+    int thinking_budget = 0;
+    std::string thinking_budget_message = "\n[thinking budget reached]\n";
+    int tool_loop_guard = 0;
+    std::string grammar_default = "none";
     bool force_cpu = false;
     bool chat_mode = false;
     bool show_tokens = false;
@@ -224,6 +231,12 @@ int main(int argc, char** argv) {
         else if (arg == "--ctx" && i + 1 < argc) ctx_tokens = static_cast<std::size_t>(std::stoul(argv[++i]));
         else if (arg == "--info") info_only = true;
         else if (arg == "--plan" || arg == "--dry-run") plan_only = true;
+        else if (arg == "--serve" || arg == "--server") serve_mode = true;
+        else if (arg == "--port" && i + 1 < argc) serve_port = std::stoi(argv[++i]);
+        else if (arg == "--thinking-budget" && i + 1 < argc) thinking_budget = std::stoi(argv[++i]);
+        else if (arg == "--thinking-budget-message" && i + 1 < argc) thinking_budget_message = argv[++i];
+        else if (arg == "--tool-loop-guard" && i + 1 < argc) tool_loop_guard = std::stoi(argv[++i]);
+        else if (arg == "--grammar" && i + 1 < argc) grammar_default = argv[++i];
         else if (arg == "--cpu") force_cpu = true;
         else if (arg == "--show-tokens") show_tokens = true;
         else if (arg == "--kv-q8") kv_q8 = true;
@@ -339,6 +352,16 @@ int main(int argc, char** argv) {
     if (!rt.prepare()) {
         std::cerr << "Failed to prepare inference backend\n";
         return 1;
+    }
+
+    if (serve_mode) {
+        battlemage::ApiServerOptions aopt;
+        aopt.port = serve_port;
+        aopt.thinking_budget_default = thinking_budget;
+        aopt.thinking_budget_message = thinking_budget_message;
+        aopt.tool_loop_guard_default = tool_loop_guard;
+        aopt.grammar_default = grammar_default;
+        return battlemage::api_detail::run_loopback_api(rt, aopt) ? 0 : 1;
     }
 
     if (chat_mode) {

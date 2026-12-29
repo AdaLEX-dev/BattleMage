@@ -2083,7 +2083,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
 
     const bool is_qwen4_gpu = (model_ && model_->is_qwen4() && qwen4_engine_ &&
                                qwen4_engine_->has_backend() && using_gpu());
-    const int spec_mode = is_qwen4_gpu ? qwen4_engine_->spec_mode() : 0;
+    const int spec_mode = (is_qwen4_gpu && !logits_hook_) ? qwen4_engine_->spec_mode() : 0;
     const int spec_k_cfg = is_qwen4_gpu ? std::clamp(qwen4_engine_->spec_draft_k(), 1, 4) : 1;
 
     if (spec_mode > 0) {
@@ -2125,6 +2125,9 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
                     return "";
                 }
                 cur_params.seed = params.seed;
+                if (logits_hook_ && !logits_per_seq[0].empty()) {
+                    logits_hook_(logits_per_seq[0].data(), static_cast<int>(logits_per_seq[0].size()));
+                }
                 first_tok = sample_token(logits_per_seq[0].data(),
                                          static_cast<int>(logits_per_seq[0].size()), cur_params);
             }
@@ -2139,6 +2142,10 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
         std::string piece0 = tokenizer_->decode({first_tok}, true);
         full_output += piece0;
         if (on_text && !piece0.empty()) on_text(piece0);
+        if (token_hook_ && !token_hook_(first_tok, 1)) {
+            free_sequence(seq_id);
+            return full_output;
+        }
 
         std::vector<std::int32_t> history = tokens;
         history.push_back(first_tok);
@@ -2167,6 +2174,9 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
                 std::vector<std::vector<float>> logits_per_seq;
                 if (!forward_batch_paged(batch, logits_per_seq) || logits_per_seq.empty()) return false;
                 cur_params.seed = params.seed + emitted;
+                if (logits_hook_ && !logits_per_seq[0].empty()) {
+                    logits_hook_(logits_per_seq[0].data(), static_cast<int>(logits_per_seq[0].size()));
+                }
                 nt = sample_token(logits_per_seq[0].data(),
                                   static_cast<int>(logits_per_seq[0].size()), cur_params);
             }
@@ -2181,6 +2191,10 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
             if (on_text && !piece.empty()) on_text(piece);
             history.push_back(nt);
             ++emitted;
+            if (token_hook_ && !token_hook_(nt, static_cast<std::size_t>(emitted))) {
+                emitted = max_new_tokens;
+                return true;
+            }
             return true;
         };
 
@@ -2370,6 +2384,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
 
             int emitted_this = 0;
             bool hit_eos = false;
+            bool hook_stop = false;
             for (int j = 0; j < n_acc && emitted < max_new_tokens; ++j) {
                 const std::int32_t tk = drafts[static_cast<std::size_t>(j)];
                 if (tk == eos_id) { hit_eos = true; break; }
@@ -2379,8 +2394,12 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
                 history.push_back(tk);
                 ++emitted;
                 ++emitted_this;
+                if (token_hook_ && !token_hook_(tk, static_cast<std::size_t>(emitted))) {
+                    hook_stop = true;
+                    break;
+                }
             }
-            if (!hit_eos && emitted < max_new_tokens) {
+            if (!hit_eos && !hook_stop && emitted < max_new_tokens) {
                 if (t_bonus == eos_id) {
                     hit_eos = true;
                 } else {
@@ -2390,6 +2409,9 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
                     history.push_back(t_bonus);
                     ++emitted;
                     ++emitted_this;
+                    if (token_hook_ && !token_hook_(t_bonus, static_cast<std::size_t>(emitted))) {
+                        hook_stop = true;
+                    }
                 }
             }
             last_decode_ms_ += round_ms;
@@ -2398,6 +2420,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
                 for (int j = 0; j < emitted_this; ++j) last_decode_step_ms_.push_back(per_tok);
                 last_decode_tokens_ += static_cast<std::size_t>(emitted_this);
             }
+            if (hook_stop) break;
             if (hit_eos) break;
         }
 
@@ -2408,7 +2431,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
     for (int i = 0; i < max_new_tokens; ++i) {
         const auto step_t0 = std::chrono::high_resolution_clock::now();
         std::vector<std::int32_t> next_ids;
-        if (cur_params.temperature <= 0.0f) {
+        if (cur_params.temperature <= 0.0f && !logits_hook_) {
             if (model_ && model_->is_qwen4() && qwen4_engine_ && qwen4_engine_->has_backend() && using_gpu()) {
                 std::int32_t got = -1;
                 bool ok = true;
@@ -2443,6 +2466,9 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
                 break;
             }
             cur_params.seed = params.seed + i;
+            if (logits_hook_ && !logits_per_seq[0].empty()) {
+                logits_hook_(logits_per_seq[0].data(), static_cast<int>(logits_per_seq[0].size()));
+            }
             next_ids.push_back(sample_token(logits_per_seq[0].data(),
                                             static_cast<int>(logits_per_seq[0].size()),
                                             cur_params));
@@ -2469,11 +2495,67 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
         if (on_text && !piece.empty()) {
             on_text(piece);
         }
+        if (token_hook_ && !token_hook_(next_token, static_cast<std::size_t>(i + 1))) {
+            break;
+        }
         step_tokens = {next_token};
     }
 
     free_sequence(seq_id);
     return full_output;
+}
+
+ModelSeams Runtime::model_seams() const {
+    ModelSeams s;
+    if (!model_) return s;
+    const Qwen4Config* cfg = model_->is_qwen4() ? &model_->qwen4_config() : nullptr;
+    if (cfg && cfg->valid) {
+        s.family = "qwen4exp";
+        s.n_layers = static_cast<int>(cfg->n_layers);
+        s.embd_dim = static_cast<int>(cfg->embd_dim);
+        s.vocab_size = static_cast<int>(cfg->vocab_size);
+        s.residual.streams = static_cast<int>(cfg->hc_count);
+        s.residual.low_rank = static_cast<int>(cfg->hc_low_rank);
+        s.residual.has_hc = cfg->hc_count > 0;
+        s.recurrent.kind = MixerKind::GDN_1STEP;
+        s.recurrent.state_size = static_cast<int>(cfg->ssm_state_size);
+        s.recurrent.group_count = static_cast<int>(cfg->ssm_group_count);
+        s.recurrent.dt_rank = static_cast<int>(cfg->ssm_dt_rank);
+        s.recurrent.conv_kernel = static_cast<int>(cfg->ssm_conv_kernel);
+        s.attention.n_heads = static_cast<int>(cfg->n_heads);
+        s.attention.n_kv = static_cast<int>(cfg->n_kv_heads);
+        s.attention.head_dim = static_cast<int>(cfg->head_dim);
+        s.attention.indexer_heads = static_cast<int>(cfg->indexer_n_head);
+        s.attention.indexer_dim = static_cast<int>(cfg->indexer_head_dim);
+        s.attention.indexer_top_k = static_cast<int>(cfg->indexer_top_k);
+        s.attention.indexer_kpool = static_cast<int>(cfg->indexer_kpool);
+        s.attention.rope_dim = static_cast<int>(cfg->rope_dim);
+        s.moe.n_expert = static_cast<int>(cfg->n_expert);
+        s.moe.n_used = static_cast<int>(cfg->n_expert_used);
+        s.moe.ffn_dim = static_cast<int>(cfg->ffn_exp_dim);
+        s.moe.shexp_dim = static_cast<int>(cfg->ffn_shexp_dim);
+        s.moe.block_count = static_cast<int>(cfg->n_layers);
+        for (int il = 0; il < static_cast<int>(cfg->n_layers) && il < static_cast<int>(cfg->is_recurrent.size()); ++il) {
+            if (cfg->is_recurrent[static_cast<std::size_t>(il)]) ++s.recurrent.layers;
+            else ++s.attention.layers;
+        }
+        for (std::int64_t pl : cfg->ple_layers) {
+            if (pl >= 0 && pl < cfg->n_layers) { s.ple.enabled = true; ++s.ple.layers; }
+        }
+        s.ple.ngram_size = static_cast<int>(cfg->ple_ngram_size);
+        s.ple.n_heads = static_cast<int>(cfg->ple_n_heads);
+        s.ple.head_dim = static_cast<int>(cfg->ple_head_dim);
+        s.ple.ple_layers = cfg->ple_layers;
+        s.spec.has_mtp = cfg->n_nextn > 0;
+        s.spec.mtp_block = static_cast<int>(cfg->n_layers);
+        return s;
+    }
+    s.family = "generic";
+    s.n_layers = static_cast<int>(model_->n_layers());
+    s.embd_dim = static_cast<int>(model_->embedding_dim());
+    s.vocab_size = s.embd_dim; // generic fallback; tokenizer carries exact vocab
+    s.residual = ResidualSpec{1, 0, false};
+    return s;
 }
 
 std::string Runtime::generate(const std::string& prompt, int max_new_tokens,

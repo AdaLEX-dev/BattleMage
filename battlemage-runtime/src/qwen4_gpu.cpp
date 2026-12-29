@@ -4447,8 +4447,9 @@ struct Qwen4GpuBackend::Impl {
             if (L.n_q2_slots > 0 && L.q2_slot_size > 0) {
                 q2_picks.reserve(static_cast<std::size_t>(L.n_q2_slots));
                 const std::size_t start_idx = picks.size() + q3_picks.size();
-                for (std::size_t ci = start_idx; ci < cand.size() && static_cast<int>(q2_picks.size()) < L.n_q2_slots; ++ci) {
-                    if (cand[ci].first <= 0.0f) break;
+                for (std::size_t ci = start_idx;
+                     ci < cand.size() && static_cast<int>(q2_picks.size()) < L.n_q2_slots; ++ci) {
+                    if (cand[ci].first <= 0.0f && expert_q2_mode != 2) break;
                     q2_picks.push_back(cand[ci].second);
                 }
             }
@@ -4791,6 +4792,61 @@ struct Qwen4GpuBackend::Impl {
                                  : read_expert_from_disk(sc.il, sc.ex, pr.second, sz))) {
                     ++spill_filled;
                 }
+            }
+        }
+        // Optional one-time full Q2 disk-cache completion (all layers x experts, even usage=0).
+        if (expert_q2_mode == 2 && exp_q2_disk_open &&
+            bm_getenv_cstr("BATTLEMAGE_Q2_FILL_CACHE") &&
+            bm_getenv_cstr("BATTLEMAGE_Q2_FILL_CACHE")[0] == '1') {
+            std::size_t filled_missing = 0;
+            for (int il = 0; il < n_layers; ++il) {
+                const LayerSlots& L = layer_slots[static_cast<std::size_t>(il)];
+                if (L.q2_slot_size == 0) continue;
+                const LayerSrcTypes& st = layer_src_types[static_cast<std::size_t>(il)];
+                std::vector<int> missing;
+                for (int ex = 0; ex < n_experts; ++ex) {
+                    if (!has_q2_expert_on_disk(il, ex)) missing.push_back(ex);
+                }
+                for (std::size_t p0 = 0; p0 < missing.size(); p0 += UPLOAD_CHUNK_SLOTS) {
+                    const std::size_t pn = std::min(UPLOAD_CHUNK_SLOTS, missing.size() - p0);
+                    std::vector<std::uint8_t> tmp(pn * L.q2_slot_size, 0);
+                    std::vector<int> ok(pn * 3, 1);
+                    pool->parallel_for(pn * 3, [&](std::size_t t) {
+                        const std::size_t ci = t / 3;
+                        const int kind = static_cast<int>(t % 3);
+                        const int ex = missing[p0 + ci];
+                        GGMLType ty;
+                        std::size_t rows, cols;
+                        std::uint64_t dst_off, dst_pb;
+                        if (kind == 0) { ty = st.g; rows = L.g_rows; cols = L.g_cols; dst_off = L.q2_g_off; dst_pb = L.q2_g_packed_bytes; }
+                        else if (kind == 1) { ty = st.u; rows = L.u_rows; cols = L.u_cols; dst_off = L.q2_u_off; dst_pb = L.q2_u_packed_bytes; }
+                        else { ty = st.d; rows = L.d_rows; cols = L.d_cols; dst_off = L.q2_d_off; dst_pb = L.q2_d_packed_bytes; }
+                        const std::size_t bs = GGUFReader::ggml_type_block_size(ty);
+                        const std::size_t bb = GGUFReader::ggml_type_block_bytes(ty);
+                        const std::size_t raw_bytes = rows * (cols / bs) * bb;
+                        const std::uint8_t* raw = model->tensor_raw_ptr(
+                            expert_tensor_name(il, kind),
+                            static_cast<std::uint64_t>(ex) * raw_bytes, raw_bytes);
+                        if (!raw) { ok[ci * 3 + kind] = 0; return; }
+                        std::uint8_t* dst = tmp.data() + ci * L.q2_slot_size;
+                        transcode_gguf_to_bmg_q2(
+                            ty, raw, rows, cols,
+                            reinterpret_cast<std::uint32_t*>(dst + dst_off),
+                            reinterpret_cast<std::uint16_t*>(dst + dst_off + dst_pb));
+                    });
+                    for (std::size_t ci = 0; ci < pn; ++ci) {
+                        if (ok[ci * 3 + 0] && ok[ci * 3 + 1] && ok[ci * 3 + 2] &&
+                            append_q2_expert_to_disk(il, missing[p0 + ci],
+                                                     tmp.data() + ci * L.q2_slot_size,
+                                                     L.q2_slot_size)) {
+                            ++filled_missing;
+                        }
+                    }
+                }
+            }
+            if (verbose) {
+                std::cout << "Qwen4GpuBackend: Q2 fill-cache completed " << filled_missing
+                          << " missing experts\n";
             }
         }
         flush_expert_disk_index();
@@ -9194,18 +9250,23 @@ bool Qwen4GpuBackend::prefill_chunk_moe(int il, int M, const float* hc_ffn_norm,
                 } else if (arena_ok && static_cast<std::size_t>(e) < L.expert_q3_slot.size() &&
                            L.expert_q3_slot[static_cast<std::size_t>(e)] >= 0) {
                     tier = 5;
+                } else if (arena_ok && static_cast<std::size_t>(e) < L.expert_q2_slot.size() &&
+                           L.expert_q2_slot[static_cast<std::size_t>(e)] >= 0) {
+                    tier = 6;
                 } else if (im.spill_map.find(Impl::spill_key(il, e)) != im.spill_map.end()) {
                     tier = 2;
-                } else if (im.exp_disk_open && im.has_expert_on_disk(il, e)) {
+                } else if (im.spill_is_q2 ? (im.exp_q2_disk_open && im.has_q2_expert_on_disk(il, e))
+                                          : (im.exp_disk_open && im.has_expert_on_disk(il, e))) {
                     tier = 3;
-                    doff = im.expert_disk_offset(il, e);
+                    doff = im.spill_is_q2 ? im.q2_expert_disk_offset(il, e)
+                                          : im.expert_disk_offset(il, e);
                 }
                 exp_idx[static_cast<std::size_t>(e)] = static_cast<int>(buckets.size());
                 buckets.push_back(ExpBucket{e, tier, doff, {}});
             }
             auto& b = buckets[static_cast<std::size_t>(exp_idx[static_cast<std::size_t>(e)])];
             b.refs.emplace_back(t, k);
-            if (b.tier == 1 || b.tier == 5) ++n_vram_used;
+            if (b.tier == 1 || b.tier == 5 || b.tier == 6) ++n_vram_used;
             else if (b.tier == 2) ++n_spill_used;
             else if (b.tier == 3) ++n_disk_used;
             else ++n_miss_used;
@@ -9218,12 +9279,14 @@ bool Qwen4GpuBackend::prefill_chunk_moe(int il, int M, const float* hc_ffn_norm,
     im.hits += (n_vram_used + n_spill_used + n_disk_used) * 3;
     im.misses += n_miss_used * 3;
 
-    // Partition into Wave 0 (VRAM Q4), Wave 0 Q3 (VRAM Q3 unpacked on-GPU), and non-VRAM (tiers 2/3/4).
+    // Partition into Wave 0 (VRAM Q4), Wave 0 Q3 (VRAM Q3 unpacked on-GPU), Wave 0 Q2 (VRAM Q2 unpacked on-GPU), and non-VRAM (tiers 2/3/4).
     std::vector<int> wave0_vram;
     std::vector<int> wave0_vram_q3;
+    std::vector<int> wave0_vram_q2;
     std::vector<int> non_vram;
     wave0_vram.reserve(buckets.size());
     wave0_vram_q3.reserve(buckets.size());
+    wave0_vram_q2.reserve(buckets.size());
     non_vram.reserve(buckets.size());
     const std::size_t seen_cap = static_cast<std::size_t>(im.n_layers) * static_cast<std::size_t>(im.n_experts);
     if (im.pre_seen_nonvram.size() < seen_cap) im.pre_seen_nonvram.assign(seen_cap, 0);
@@ -9233,6 +9296,8 @@ bool Qwen4GpuBackend::prefill_chunk_moe(int il, int M, const float* hc_ffn_norm,
             wave0_vram.push_back(i);
         } else if (tr == 5) {
             wave0_vram_q3.push_back(i);
+        } else if (tr == 6) {
+            wave0_vram_q2.push_back(i);
         } else {
             non_vram.push_back(i);
             const std::size_t sidx = static_cast<std::size_t>(il) * static_cast<std::size_t>(im.n_experts) +
@@ -9485,6 +9550,50 @@ bool Qwen4GpuBackend::prefill_chunk_moe(int il, int M, const float* hc_ffn_norm,
         q.wait();
     }
 
+    // 3c) Submit Wave 0 Q2 (VRAM BMG-Q2 experts unpacked on-GPU to Q4 staging).
+    if (!wave0_vram_q2.empty()) {
+        if (!wave0_vram.empty() || !wave0_vram_q3.empty()) q.wait();
+        const int Q2_STAGE_SLOTS = 32;
+        const std::size_t stage_bytes = static_cast<std::size_t>(Q2_STAGE_SLOTS) * L.slot_size;
+        if (im.pre_moe_stage_dev.size() < stage_bytes) {
+            im.pre_moe_stage_dev = Buffer(stage_bytes);
+        }
+        if (im.pre_moe_q3_offs_dev.size() < static_cast<std::size_t>(Q2_STAGE_SLOTS) * sizeof(std::uint64_t)) {
+            im.pre_moe_q3_offs_dev = Buffer(static_cast<std::size_t>(Q2_STAGE_SLOTS) * sizeof(std::uint64_t));
+        }
+        const std::uint64_t stage_dev_base = reinterpret_cast<std::uint64_t>(im.pre_moe_stage_dev.data());
+        for (std::size_t w0 = 0; w0 < wave0_vram_q2.size(); w0 += static_cast<std::size_t>(Q2_STAGE_SLOTS)) {
+            const std::size_t wn = std::min<std::size_t>(static_cast<std::size_t>(Q2_STAGE_SLOTS), wave0_vram_q2.size() - w0);
+            std::vector<int> w_idxs(wn);
+            std::vector<std::uint64_t> w_addrs(wn);
+            std::vector<std::uint64_t> q2_offs(wn);
+            for (std::size_t si = 0; si < wn; ++si) {
+                const int bi = wave0_vram_q2[w0 + si];
+                const int ex = buckets[static_cast<std::size_t>(bi)].ex;
+                const int q2_sl = L.expert_q2_slot[static_cast<std::size_t>(ex)];
+                w_idxs[si] = bi;
+                w_addrs[si] = stage_dev_base + si * L.slot_size;
+                q2_offs[si] = L.q2_base_off + static_cast<std::uint64_t>(q2_sl) * L.q2_slot_size;
+            }
+            if (w0 > 0) q.wait();
+            q.memcpy(im.pre_moe_q3_offs_dev.data(), q2_offs.data(), wn * sizeof(std::uint64_t)).wait();
+            kernel_unpack_bmg_q2_slots_to_q4(
+                static_cast<const std::uint8_t*>(im.raw_arena->data()),
+                static_cast<const std::uint64_t*>(im.pre_moe_q3_offs_dev.data()),
+                static_cast<std::uint8_t*>(im.pre_moe_stage_dev.data()),
+                wn,
+                L.q2_g_off, L.q2_g_packed_bytes, L.q2_g_scales_bytes,
+                L.q2_u_off, L.q2_u_packed_bytes, L.q2_u_scales_bytes,
+                L.q2_d_off, L.q2_d_packed_bytes, L.q2_d_scales_bytes,
+                L.slot_size,
+                L.g_off, L.g_packed_bytes,
+                L.u_off, L.u_packed_bytes,
+                L.d_off, L.d_packed_bytes);
+            dispatch_wave(w_idxs, w_addrs);
+        }
+        q.wait();
+    }
+
     // 4) Process non-VRAM experts (Tiers 2/3/4) in staged waves of up to STAGE_SLOTS.
     const double tnv0 = im.pre_prof ? subprof_now_ms() : 0.0;
     if (!non_vram.empty()) {
@@ -9496,12 +9605,23 @@ bool Qwen4GpuBackend::prefill_chunk_moe(int il, int M, const float* hc_ffn_norm,
             }
             return std::min<int>(v, n_exp);
         }();
-        const std::size_t stage_bytes = static_cast<std::size_t>(STAGE_SLOTS) * L.slot_size;
+        const bool q2_mode = im.spill_is_q2;
+        const std::size_t stg_sz = q2_mode ? L.q2_slot_size : L.slot_size;
+        const std::size_t stage_bytes = static_cast<std::size_t>(STAGE_SLOTS) * stg_sz;
         im.pre_moe_stage_host[0].ensure(stage_bytes);
-        if (im.pre_moe_stage_dev.size() < stage_bytes) {
-            im.pre_moe_stage_dev = Buffer(stage_bytes);
+        Buffer& q2_upload_dev = im.pre_moe_stage_dev_b;
+        if (q2_upload_dev.size() < stage_bytes) {
+            q2_upload_dev = Buffer(stage_bytes);
         }
-        const std::uint64_t stage_dev_base = reinterpret_cast<std::uint64_t>(im.pre_moe_stage_dev.data());
+        const std::size_t q4_stage_bytes = static_cast<std::size_t>(STAGE_SLOTS) * L.slot_size;
+        if (im.pre_moe_stage_dev.size() < q4_stage_bytes) {
+            im.pre_moe_stage_dev = Buffer(q4_stage_bytes);
+        }
+        if (im.pre_moe_q3_offs_dev.size() < static_cast<std::size_t>(STAGE_SLOTS) * sizeof(std::uint64_t)) {
+            im.pre_moe_q3_offs_dev = Buffer(static_cast<std::size_t>(STAGE_SLOTS) * sizeof(std::uint64_t));
+        }
+        const std::uint64_t q4_stage_base = reinterpret_cast<std::uint64_t>(im.pre_moe_stage_dev.data());
+        const std::uint64_t q2_upload_base = reinterpret_cast<std::uint64_t>(q2_upload_dev.data());
         if (!im.pool) im.pool = std::make_unique<ExpertPool>(std::max(1u, std::thread::hardware_concurrency()));
 
         std::atomic<int> wave_failed{0};
@@ -9517,6 +9637,7 @@ bool Qwen4GpuBackend::prefill_chunk_moe(int il, int M, const float* hc_ffn_norm,
             const std::size_t wn = std::min<std::size_t>(static_cast<std::size_t>(STAGE_SLOTS), non_vram.size() - w0);
             std::vector<int> w_idxs(wn);
             std::vector<std::uint64_t> w_addrs(wn);
+            std::vector<std::uint64_t> q2_offs(wn);
             std::vector<std::size_t> t4_slots;
             std::vector<std::size_t> host_slots; // slots filled in pre_moe_stage_host (T3/T4)
             std::vector<std::pair<std::size_t, const std::uint8_t*>> t2_direct; // direct pinned spillover DMA
@@ -9536,25 +9657,33 @@ bool Qwen4GpuBackend::prefill_chunk_moe(int il, int M, const float* hc_ffn_norm,
             for (std::size_t si = 0; si < wn; ++si) {
                 const int bi = non_vram[w0 + si];
                 const auto& b = buckets[static_cast<std::size_t>(bi)];
-                std::uint8_t* dst = im.pre_moe_stage_host[0].data() + si * L.slot_size;
+                std::uint8_t* dst = im.pre_moe_stage_host[0].data() + si * stg_sz;
                 w_idxs[si] = bi;
-                w_addrs[si] = stage_dev_base + si * L.slot_size;
+                w_addrs[si] = q2_mode ? (q4_stage_base + si * L.slot_size)
+                                      : (q2_upload_base + si * L.slot_size);
+                q2_offs[si] = q2_mode ? (q2_upload_base + si * L.q2_slot_size)
+                                      : (q2_upload_base + si * L.slot_size);
                 const double ts0 = im.pre_prof ? subprof_now_ms() : 0.0;
                 if (b.tier == 2) {
                     std::uint8_t* sp = im.spill_find(il, b.ex);
                     if (sp) {
-                        // Copy-free Tier 2: DMA directly from pinned spillover pool into stage_dev.
+                        // Copy-free Tier 2: DMA directly from pinned spillover pool into staging.
                         t2_direct.emplace_back(si, sp);
                         if (im.pre_prof) { im.pre_prof_nv_t2_ms += subprof_now_ms() - ts0; ++im.pre_prof_nv_t2_n; }
-                    } else if (im.exp_disk_open && im.has_expert_on_disk(il, b.ex) &&
-                               im.read_expert_from_disk(il, b.ex, dst, L.slot_size)) {
+                    } else if (q2_mode ? (im.exp_q2_disk_open && im.has_q2_expert_on_disk(il, b.ex) &&
+                                          im.read_q2_expert_from_disk(il, b.ex, dst, L.q2_slot_size))
+                                       : (im.exp_disk_open && im.has_expert_on_disk(il, b.ex) &&
+                                          im.read_expert_from_disk(il, b.ex, dst, L.slot_size))) {
                         host_slots.push_back(si);
                         if (im.pre_prof) { im.pre_prof_nv_t3_ms += subprof_now_ms() - ts0; ++im.pre_prof_nv_t3_n; }
                     } else {
                         t4_slots.push_back(si);
                     }
                 } else if (b.tier == 3) {
-                    if (!im.read_expert_from_disk(il, b.ex, dst, L.slot_size)) {
+                    const bool ok = q2_mode
+                        ? im.read_q2_expert_from_disk(il, b.ex, dst, L.q2_slot_size)
+                        : im.read_expert_from_disk(il, b.ex, dst, L.slot_size);
+                    if (!ok) {
                         t4_slots.push_back(si);
                     } else {
                         host_slots.push_back(si);
@@ -9572,7 +9701,7 @@ bool Qwen4GpuBackend::prefill_chunk_moe(int il, int M, const float* hc_ffn_norm,
                 im.pool->parallel_for(t4_slots.size(), [&](std::size_t ti) {
                     const std::size_t si = t4_slots[ti];
                     const int ex = buckets[static_cast<std::size_t>(w_idxs[si])].ex;
-                    std::uint8_t* dst = im.pre_moe_stage_host[0].data() + si * L.slot_size;
+                    std::uint8_t* dst = im.pre_moe_stage_host[0].data() + si * stg_sz;
                     if (!im.transcode_expert_host(il, ex, dst, false)) {
                         wave_failed.store(1);
                     }
@@ -9592,14 +9721,14 @@ bool Qwen4GpuBackend::prefill_chunk_moe(int il, int M, const float* hc_ffn_norm,
                 const std::size_t ssi = pending_spill_slots[k];
                 const int sil = pending_il[k];
                 const auto& pb = buckets[static_cast<std::size_t>(pending_ws[k])];
-                const std::uint8_t* src = im.pre_moe_stage_host[0].data() + ssi * L.slot_size;
-                if (pb.tier == 4 && im.exp_disk_open) {
+                const std::uint8_t* src = im.pre_moe_stage_host[0].data() + ssi * stg_sz;
+                if (pb.tier == 4 && (q2_mode ? im.exp_q2_disk_open : im.exp_disk_open)) {
                     const double wb0 = im.pre_prof ? subprof_now_ms() : 0.0;
-                    im.append_expert_to_disk_async(sil, pb.ex, src, L.slot_size);
+                    im.append_expert_to_disk_async(sil, pb.ex, src, stg_sz);
                     if (im.pre_prof) { im.pre_prof_disk_wb_ms += subprof_now_ms() - wb0; ++im.pre_prof_disk_wb_n; }
                 }
                 if (im.spill_n_slots > 0) {
-                    im.spill_insert(sil, pb.ex, src, L.slot_size);
+                    im.spill_insert(sil, pb.ex, src, stg_sz);
                 }
                 if (arena_ok && im.promo_pending.load() < 64) {
                     im.enqueue_promotion(sil, pb.ex, urow[pb.ex]);
@@ -9610,16 +9739,43 @@ bool Qwen4GpuBackend::prefill_chunk_moe(int il, int M, const float* hc_ffn_norm,
             pending_il.clear();
             if (im.pre_prof) im.pre_prof_nv_spill_ms += subprof_now_ms() - td0;
 
-            // Issue H2D DMAs into stage_dev: direct pinned->dev for Tier 2, host->dev for T3/T4.
+            // Issue H2D DMAs into staging: direct pinned->dev for Tier 2, host->dev for T3/T4.
             const double tdma0 = im.pre_prof ? subprof_now_ms() : 0.0;
-            auto* stage_dev_bytes = static_cast<std::uint8_t*>(im.pre_moe_stage_dev.data());
+            auto* stage_dev_bytes = static_cast<std::uint8_t*>(q2_upload_dev.data());
             for (const auto& pr : t2_direct) {
-                q.memcpy(stage_dev_bytes + pr.first * L.slot_size, pr.second, L.slot_size);
+                q.memcpy(stage_dev_bytes + pr.first * stg_sz, pr.second, stg_sz);
             }
             for (std::size_t si : host_slots) {
-                h2d_ev = q.memcpy(stage_dev_bytes + si * L.slot_size,
-                                  im.pre_moe_stage_host[0].data() + si * L.slot_size, L.slot_size);
+                h2d_ev = q.memcpy(stage_dev_bytes + si * stg_sz,
+                                  im.pre_moe_stage_host[0].data() + si * stg_sz, stg_sz);
                 has_h2d_ev = true;
+            }
+            if (q2_mode && wn > 0) {
+                q.wait();
+                // Zero unused Q2 slots and unpack all wn slots -> Q4 staging at pre_moe_stage_dev.
+                for (std::size_t si = 0; si < wn; ++si) {
+                    const bool filled = (std::find_if(t2_direct.begin(), t2_direct.end(),
+                        [&](const auto& pr) { return pr.first == si; }) != t2_direct.end()) ||
+                        (std::find(host_slots.begin(), host_slots.end(), si) != host_slots.end());
+                    if (!filled) {
+                        q.memset(stage_dev_bytes + si * L.q2_slot_size, 0, L.q2_slot_size);
+                    }
+                }
+                std::vector<std::uint64_t> local_offs(wn);
+                for (std::size_t si = 0; si < wn; ++si) local_offs[si] = si * L.q2_slot_size;
+                q.memcpy(im.pre_moe_q3_offs_dev.data(), local_offs.data(), wn * sizeof(std::uint64_t)).wait();
+                kernel_unpack_bmg_q2_slots_to_q4(
+                    static_cast<const std::uint8_t*>(q2_upload_dev.data()),
+                    static_cast<const std::uint64_t*>(im.pre_moe_q3_offs_dev.data()),
+                    static_cast<std::uint8_t*>(im.pre_moe_stage_dev.data()),
+                    wn,
+                    L.q2_g_off, L.q2_g_packed_bytes, L.q2_g_scales_bytes,
+                    L.q2_u_off, L.q2_u_packed_bytes, L.q2_u_scales_bytes,
+                    L.q2_d_off, L.q2_d_packed_bytes, L.q2_d_scales_bytes,
+                    L.slot_size,
+                    L.g_off, L.g_packed_bytes,
+                    L.u_off, L.u_packed_bytes,
+                    L.d_off, L.d_packed_bytes);
             }
             dispatch_wave(w_idxs, w_addrs);
             if (im.pre_prof) { im.pre_prof_nv_disp_ms += subprof_now_ms() - tdma0; ++im.pre_prof_nv_waves; }
@@ -9647,12 +9803,12 @@ bool Qwen4GpuBackend::prefill_chunk_moe(int il, int M, const float* hc_ffn_norm,
                 const std::size_t ssi = pending_spill_slots[k];
                 const int sil = pending_il[k];
                 const auto& pb = buckets[static_cast<std::size_t>(pending_ws[k])];
-                const std::uint8_t* src = im.pre_moe_stage_host[0].data() + ssi * L.slot_size;
-                if (pb.tier == 4 && im.exp_disk_open) {
-                    im.append_expert_to_disk_async(sil, pb.ex, src, L.slot_size);
+                const std::uint8_t* src = im.pre_moe_stage_host[0].data() + ssi * stg_sz;
+                if (pb.tier == 4 && (q2_mode ? im.exp_q2_disk_open : im.exp_disk_open)) {
+                    im.append_expert_to_disk_async(sil, pb.ex, src, stg_sz);
                 }
                 if (im.spill_n_slots > 0) {
-                    im.spill_insert(sil, pb.ex, src, L.slot_size);
+                    im.spill_insert(sil, pb.ex, src, stg_sz);
                 }
                 if (arena_ok && im.promo_pending.load() < 64) {
                     im.enqueue_promotion(sil, pb.ex, urow[pb.ex]);
