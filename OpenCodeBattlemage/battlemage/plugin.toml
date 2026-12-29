@@ -1,0 +1,7 @@
+id = "battlemage"
+name = "Battlemage"
+version = "1.0.0"
+contract = "1.22"
+entry = "init.js"
+description = "Load and switch local Battlemage models (Intel Arc B580) from OpenCode Desktop"
+capabilities = ["network", "process"]

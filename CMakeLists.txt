@@ -30,7 +30,7 @@ endif()
 
 if(BATTLEMAGE_USE_SYCL)
     if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
-        message(FATAL_ERROR "BATTLEMAGE_USE_SYCL=ON requires Intel oneAPI icx/icpx (F:\\ProgrammingToolsLocal\\oneAPI\\2026.3\\bin\\icx.exe). Found: ${CMAKE_CXX_COMPILER_ID}")
+        message(FATAL_ERROR "BATTLEMAGE_USE_SYCL=ON requires Intel oneAPI icx/icpx. Found: ${CMAKE_CXX_COMPILER_ID}")
     endif()
     add_compile_options(-fsycl)
     add_link_options(-fsycl)

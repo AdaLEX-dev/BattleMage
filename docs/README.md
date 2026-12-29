@@ -10,8 +10,9 @@ This directory is the primary index for Battlemage (`v1.0.5` Phase D, `experimen
   - Decode (`T=0`, `EXPERT_USAGE=0`): `prose` **`82.52`** (`87.29` pure MTP K=3; Heretic-v3 `91.16`), `code` **`104.38`** (`152.16` med; Heretic-v3 `120.92` mean), `json` **`122.85`** (`236.41` peak), `math` **`116.32`** (`sag`), `file_edit` **`129.25`** (`236.71` peak), `post4k` **`91.37`**, `fib` **`141.63`** (`glimpse`, `AL=6.12`).
   - Quality & Verification: CPU **`8/8` (`0` warnings)**, SYCL AOT **`1–19` ALL PASS**, **`FP64_MODULES=0`**, `EXL3 2.0 W_pack` **`4/4` quality gate PASS (`raw=PASS, helper_prefix=False`)**, **4/4 loopback OpenAI SSE API modes PASS**, Heretic-v3 A/B (`3/3` quality, `0` spill/disk/cpu).
 - **Default client:** OpenCode via the `OpenCodeBattlemage` bridge/plugin (loopback OpenAI-compatible endpoint backed by in-process `battlemage_capi.dll`, model `battlemage/qwen4-heretic-v3`).
-- **Model equipper:** [BowandArrow](../BowandArrow/README.md) (`inspect`, `pack-exl3`, `bake`, `verify`, `compare`, `archive`); OpenCode adapter: [OpenCodeBattlemage](../OpenCodeBattlemage/README.md).
-- **Next model onboarding:** see [`docs/battletendency-bake.md`](battletendency-bake.md) and [`docs/architecture-seams.md`](architecture-seams.md) — bake and seam checklists for `BattleTendency` (`NemoChonk-Nano-95B-A7B` or sibling architectures).
+- **Supported models & preparation:** [`docs/MODELS.md`](MODELS.md) — Qwen4-35B-A3B (flagship, BowandArrow package), dense Llama 3.x GGUF (run directly, no equipping), planned Mistral Neo / NemoChonk (`NemoChonk-Nano-95B-A7B`).
+- **Model equipper:** [BowandArrow](../BowandArrow/README.md) (`inspect`, `pack-exl3`, `bake`, `verify`, `compare`, `archive`) — Qwen4-35B-A3B only, not a generic converter; OpenCode adapter: [OpenCodeBattlemage](../OpenCodeBattlemage/README.md).
+- **Next model onboarding:** see [`docs/battletendency-bake.md`](battletendency-bake.md) and [`docs/architecture-seams.md`](architecture-seams.md) — planned baking recipe and seams for Mistral Neo / `BattleTendency` (`NemoChonk-Nano-95B-A7B` or sibling architectures).
 
 ## Master & Stage Roadmaps
 
