@@ -1,6 +1,6 @@
 # Battlemage Master Roadmap (Phases 1–9)
 
-> **Status:** Phase 1 (`v0.9.8`, Qwen4 Layer-Major XMX prefill + decode capstone) is verified on Arc B580 (`experimental`). Phase 2 (`PhantomBlood`) and Phase 4 (`BattleTendency`) are planned and **not yet started**. Detailed Qwen4 work is tracked in [`docs/qwen4-roadmap.md`](qwen4-roadmap.md). See [`docs/README.md`](README.md) for the full doc index.
+> **Status:** Phase 1 (`v0.9.8`, Qwen4 Layer-Major XMX prefill + decode capstone) is verified on Arc B580 (`experimental`). Phase 2 (`PhantomBlood`) and Phase 4 (`BattleTendency`) are planned and **not yet started**. Detailed Qwen4 work is tracked in [`docs/qwen4-roadmap.md`](qwen4-roadmap.md) and [`docs/breakthrough-audit-200tps.md`](breakthrough-audit-200tps.md). See [`docs/README.md`](README.md) for the full doc index.
 
 ---
 

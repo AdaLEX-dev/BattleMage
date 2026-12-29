@@ -20,6 +20,7 @@
 
 - Calibrate routed-expert importance using **Phase 3 transcripts** (coding, Rust/SYCL, JSON tool calling, RE).
 - Keep **hot code experts in Q4**; quantize **cold experts to `GSQ-RCO` / low-bit**.
+- **Mixed-bitrate `EXL3` roadmap:** See [`docs/breakthrough-audit-200tps.md`](breakthrough-audit-200tps.md) §2.2 — `xe-serve` `#399` measured `EXL3 3.12 bpw` at `132.4` vs MXFP4 `116.6 tok/s` (`-57 W`, `2.93` vs `3.83 J/tok` on `2× B70`); mixed-bitrate `EXL3`/`BMG` is the target path for `NemoChonk-Nano-95B`.
 - **Vision encoder:** Skip Pixtral vision encoder (text/code deployment only).
 - **MTP drafter:** Prefer **compressed 1.08–1.80 GB** MTP drafter over the 3.53 GB `Q8_0` variant.
 - **Mandatory verification gates:**

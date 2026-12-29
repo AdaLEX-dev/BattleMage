@@ -13,6 +13,7 @@ This directory is the primary index for Battlemage (`v1.0.5` Phase D, `experimen
 
 - [`docs/roadmap.md`](roadmap.md) — Battlemage Master Roadmap (Phases 1–9: Qwen4 polish, `PhantomBlood`, Qwen4-in-`PhantomBlood` calibration, `BattleTendency` baking, unified loopback OpenAI API, multi-model portability, `PhantomBlood` integration, end-to-end test, polish/tag).
 - [`docs/qwen4-roadmap.md`](qwen4-roadmap.md) — Detailed Qwen4 verified state and sequential remaining checklist (Item 1 quick wins/safety, Phase C `v1.0.0`, Phase D `v1.0.5`, architecture seam cleanup, final verification matrix).
+- [`docs/breakthrough-audit-200tps.md`](breakthrough-audit-200tps.md) — Deep architecture audit of `xe-serve v0.19.0`, `ExLlamaV3`/`EXL3`/`magma`, `Glimpse v1`/`sagittarius-a`/`SoloSpec`, `tandem.cpp`, `Betelgeuse`, `ArcAngel`, and Arc B580 200+ tok/s roofline gap breakdown.
 
 ## Architecture & Design Contracts
 

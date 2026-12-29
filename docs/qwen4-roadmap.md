@@ -37,9 +37,19 @@
 - **Greedy sanity:** `17 * 23 = 391` (2 prompt styles), valid `is_prime` Python, valid JSON object — pass.
 - **Tests:** CPU (`-Wall -Wextra -Werror`, 0 warnings) **8/8**; SYCL AOT (`bmg-g21`) **10/10** (incl. Test 8).
 
-### 2.3 Competitive Reference (`ArcAngel` Arc B580 `UD-Q4_K_XL`)
+### 2.3 Competitive Reference (Dec 2026)
 
-| Metric | ArcAngel | Battlemage best | Status |
+**Local/verified cross-check:** [`docs/breakthrough-audit-200tps.md`](breakthrough-audit-200tps.md).
+
+| Engine / Version | Hardware | Key Dec 2026 Metrics | Status vs Battlemage |
+|---|---|---|---|
+| **ArcAngel `v1.2.1` / `v1.3.0`** (MIT) | Arc B580, 12 GB, 96K | Q4 (4-bit KV, 86 slots): `81 / 101 / 145` (short / code / edit), prefill `1,056–1,064` (v1.2.1) / `1,348–1,436` (v1.3.0 README depth). Q2 (8-bit KV, 129 slots): `92 / 118 / 164`. Copy drafting + DFlash2 (`0.3 GB` VRAM); pinned RAM `20.4 / 12.8 GiB`; slot lending (`lend_begin`). | Prefill beaten (`1,183.6` vs `1,056–1,064`); Q4 code beaten (`148.3` med vs `101–110`); Q4 edit mean trails (`92.6` vs `145`) due to 16 GB RAM + 12 GB VRAM spill — addressed in Track B (`BMG-Q2` residency). |
+| **`SergiioB/xe-serve v0.19.0`** (Apache-2.0) | Arc B580/Pro B50/B70 | `0 B` spill / `0` FP64 across `47` modules (`1,281` kernels, `94` bmg binaries); `#347` `ocloc` cache `15.45 → 0.32 s`; `G2` `0` unguarded graph sync / `G3` `0` warm allocs; `Zero-D2H` top-64 `516 B`; `LM4` PLE `9.54 GiB` (`20.12 dB` SQNR); `EXL3 3.17` B580 VRAM-cap sim (`11.2 GiB`): `94.3` serial / `122.1` MTP-K2; 4K prefill `1,452` (EXL3 4.17) / `2,950` (XeBit4.3); native B580 (`#148/#151`) EXL3 3.65 `83.0` serial / `108–120` MTP-K2/K3. | Adopting Tracks A–D: `0 B` spill/FP64 audit, `Zero-D2H` sampler, `LM4` PLE option, `k8v4` KV, `G2/G3`, DFlash/Glimpse. |
+| **`Betelgeuse v0.10.1`** (MIT) | RTX 3060 12 GB + 16 GB DDR4 | Qwen4 `UD-IQ4_XS` ordinary `71.97` (genuine Pi workloads) / `63.3` coding benchmark; `sagittarius-a` DFlash2 MXFP4 (`211 MiB`): coding `195.3` peak (`~190` sustained, batched verifier), adaptive prose `104.7`, Rust thinking `98.9`; `BasinKV` 512K–1M host-backed NVFP4 KV. | Target to beat (`200–250+` sustained code/JSON with `ndiff=0`; Batched verifier in Betelgeuse is non-bitwise-identical). |
+| **`tandem.cpp v0.7.3` → `v0.8.0`** (MIT) | RTX 5070 Ti 16 GB + 64 GB / RTX 5090 | Qwen4 `UD-Q4_K_XL` (36 GB) 5070 Ti: `256` conv / `223` prose / `292` code / `373` JSON, 4K prompt `0.82 s`, 16K `2.19 s`; 5090 drafts `447/376/614/701` vs no-draft `304/305/305/305`; 6 GB VRAM cap `116/108/113/124`. `--tandem-plan` dry-run; layer-major 4K+; CPU offload below 10 cores. | Prefill beat; adopting `--plan`, VMM/lend analysis, pinned H2D, RAM-parked MTP. |
+
+Legacy `v0.9.8` ArcAngel baseline (kept for history):
+| Metric | ArcAngel (`v0.9.8` baseline table) | Battlemage `v0.9.8` best | Status |
 |---|---:|---:|---|
 | Prefill tok/s | 1,056.0 | **1,183.6** (best) / 1,166.8 (final) | **Beaten (+12.1% / +10.5%)** |
 | Code decode tok/s | 101.0 | **119.0** mean / **148.3** med (`Q4 hyb K=2`); **135.6** mean / **156.0** med (`Q3 hyb K=2`) | **Beaten (+17.8% Q4 / +34.3% Q3 mean)** |
