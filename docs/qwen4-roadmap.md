@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B Roadmap & Verified State
 
 > **Hardware:** Intel Arc B580 (12 GB VRAM, `bmg-g21`), 16.65 GiB host RAM (16 GB ceiling), 1 TB Micron 2550 NVMe, Windows 11.
-> **Live site:** <https://foccidant.pages.dev/sites/Battlemage/> · **Repo:** Fortress Occidant HQ (`experimental`).
+> **Repo:** <https://github.com/AdaLEX-dev/Battlemage> (`experimental`) - project page: `docs/index.html`.
 > **Current state:** Phase D (`v1.0.5`) + Stage 1 audit + Track A/B/D committed through `c7c1459` on `experimental`; **Track C (DFlash-2 `sagittarius-a` drafter) implemented as uncommitted WIP** (see Section 7).
 
 ---
@@ -438,12 +438,12 @@ Progress:
    - Auto-detect Glimpse dir in `load_dflash_gpu` (`config.json` with `"xedraft_config"`): minimal safetensors reader, quantize 5-layer GPU weights + `ar_decoder.hidden_proj [768, 2048]` to `BMG-Q4`, gather `65,536` compact LM head rows from target `output.weight` (`~67 MiB` Q4 vs `254 MiB` → ~2× faster `draft_ms`), load `slot_embed.*`, `confidence.temperature`, host-RAM `AR32` (`0 MiB` VRAM), feed committed tokens to `XeDraftHashSuffixRing` in `runtime.cpp`, wire graphed `df_draft_block` + `AR32` decode + normalized top-64 `out_q_sparse`.
    - Verify `ndiff=0` parity vs `SPEC_MODE=0` and A/B `Glimpse v1` vs `sagittarius-a` across `cold_{prose,code,json,math,file_edit}` (`T=0` and `T=0.6 n=3`).
 
-3. **Step C — Final Phase E Verification Matrix, Docs & HQ Push:**
+3. **Step C — Final Phase E Verification Matrix, Docs & Push:**
    - CPU `8/8` (`-Wall -Wextra -Werror`, 0 warnings) + SYCL AOT (`10/10` + Tests 11–14+) + zero-FP64 audit + `ocloc` spill check.
    - TRUE cold-shot sustained matrix (`EXPERT_USAGE=0`, unseen `cold_{prose,code,json,math,file_edit}.txt` + `b4k.txt` post-4K, BOTH `T=0 ndiff=0` AND fixed `q_probs` `T=0.6 n=3` medians).
    - Mandatory quality gate (`quality_gate_clean.py`: repaired `BMG-Q4` vs `BMG-Q3` vs `BMG-Q2` vs `EXL3 2.0`).
    - Live `smoke_api.py 0` & `4` + `96K` (`b96k.txt --ctx 104000`) recall & VRAM headroom on `EXL3 2.0`.
-   - Record final numbers in `docs/qwen4-roadmap.md`, `docs/breakthrough-audit-200tps.md`, `docs/README.md`, and push clean checkpoint to HQ (`experimental`).
+   - Record final numbers in `docs/qwen4-roadmap.md`, `docs/breakthrough-audit-200tps.md`, `docs/README.md`, and push a clean checkpoint to GitHub (`origin`, `experimental`).
 
 ### 9.3 Build Commands, Local Assets & Guardrails for Next Session
 
@@ -454,7 +454,7 @@ Progress:
 - **CPU build & test:** `cmake --build F:\Programming\Battlemage\build -j 8; ctest --test-dir F:\Programming\Battlemage\build --output-on-failure`
 - **Runtime PATH prefix:** `$env:PATH = "F:\ProgrammingToolsLocal\oneAPI\2026.3\bin;F:\ProgrammingToolsLocal\oneAPI\2026.3\bin\compiler;" + $env:PATH`
 - **Local non-committed assets (gitignored under `models/`):** `models/qwen4/qwen4-experts.bmgexl3` (`7,830.0 MiB`), `models/qwen4/exl3-v3-12gb/` (`12.1 GiB`), `models/qwen4/glimpse-v1/` (`762 MiB`). Scratch scripts in conversation artifact scratch dir: `verify_exl3_l0e0.py`, `pack_exl3_cache.py`, `bench_cold_shot.py`, `quality_gate_clean.py`, `smoke_api.py`, `glimpse_ref/`.
-- **Guardrails:** Do **NOT** start `BattleTendency` yet; never run concurrent `battlemage.exe` instances on Arc B580; never overwrite `models\qwen4\expert-usage.bin` or baseline rows in `docs/qwen4-roadmap.md`; push ONLY to Fortress Occidant HQ (`experimental`, pack < 8 MB, never GitHub, never force-push).
+- **Guardrails:** Do **NOT** start `BattleTendency` yet; never run concurrent `battlemage.exe` instances on Arc B580; never overwrite `models\qwen4\expert-usage.bin` or baseline rows in `docs/qwen4-roadmap.md`; push ONLY to GitHub `origin` (`experimental`, source/docs only, no binaries, never force-push).
 
 ---
 
@@ -540,7 +540,7 @@ Progress:
 ### 11.4 Remaining After This Checkpoint
 
 - **Step B — Glimpse v1 (`models/qwen4/glimpse-v1/`): not started in this checkpoint.** Assets remain on disk (`config.json`, `dflash_vocab_map.i32`, `model.safetensors`) and reference sources in scratch `glimpse_ref/`; pending `XeDraftHashSuffixRing`/`XeDraftAR32Weights` port, elementwise-gate injection, `causal_open`, exact top-64 over 65,536 compact vocab, safetensors loader + compact LM-head gather, `q_probs` export, and A/B vs `sagittarius-a`.
-- **Step C — final cold-shot matrix, 4-tier quality gate, 104K recall, loopback API smoke, docs/HQ push:** the full matrix and long-context/API re-runs are still pending; this checkpoint records only the Step A A/B numbers above.
+- **Step C — final cold-shot matrix, 4-tier quality gate, 104K recall, loopback API smoke, docs/GitHub push:** the full matrix and long-context/API re-runs are still pending; this checkpoint records only the Step A A/B numbers above.
 
 
 ---

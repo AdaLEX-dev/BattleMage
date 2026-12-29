@@ -38,7 +38,6 @@ Model file on disk:
   - Ninja 1.13.2: `F:\ProgrammingToolsLocal\ninja\ninja.exe`
   - Clang 23.1.8 (LLVM-MinGW UCRT, CPU build): `F:\ProgrammingToolsLocal\llvm-mingw-20261215-ucrt-x86_64\bin\clang++.exe`
   - Intel oneAPI 2026.3 `icx` (SYCL AOT, GPU build): activate with `call F:\ProgrammingToolsLocal\oneAPI\2026.3\oneapi-vars.bat`
-  - HQ CLI: `F:\ProgrammingToolsLocal\hq.py`
 
 ---
 
@@ -46,7 +45,7 @@ Model file on disk:
 
 Read these carefully; violating them breaks the workflow:
 
-1. HQ-only remote. Never use GitHub (`origin`). The sole valid remote is Fortress Occidant HQ (`hq`, URL `https://foccidant.pages.dev/git/Battlemage.git`). Never print `hq.py git-url` output and never embed credentials in `.git/config`.
+1. GitHub is the remote. Push milestones to `origin` (`https://github.com/AdaLEX-dev/Battlemage`, branch `experimental`). Keep `.git/config` credential-free; authenticate with Git Credential Manager / `gh`.
 2. All code, builds, and caches live on the `F:` drive only. Scratch/debug logs live in the conversation artifact scratch directory.
 3. PowerShell 5.1 has no `&&` or `||` command chaining. Use `;` with `if ($LASTEXITCODE -eq 0)` or invoke `cmd.exe /c "..."` for chained SYCL commands because `oneapi-vars.bat` is a batch script. Note: `oneapi-vars.bat` returns exit code 1 at its end under `&&`, so use `&` inside `cmd.exe /c` and run `cmake --build` directly (`icx.exe` is already on PATH or called via full path by CMake).
 4. SYCL AOT build command pattern:
@@ -59,8 +58,8 @@ Read these carefully; violating them breaks the workflow:
 8. Emit a structured JSON benchmark log per run using `--bench-json <path>` (fields: `git_sha`, `mode: "ar"`, `model`, `prompt_tokens`, `decode_tokens`, `ttft_ms`, `prefill_tok_s`, `peak_host_ram_mb`, `total_decode_ms`, `mean_tok_s`, `median_tok_s`, `p10_tok_s`, `peak_tok_s`, `p50_ms`, `p90_ms`, `min_ms`, `per_token_ms`, `free_vram_mb`, `vram_usage_mb`, `vram_budget_mb`, `vram_hits`, `spill_hits`, `disk_hits`, `cpu_misses`, `promotes`, `swaps`, `env_flags`, `per_phase_ms`). Never mix plain AR decode numbers with MTP/lookup decode numbers.
 9. For pinned host USM buffers (`PinnedBuf<T>`), never make them `static`; keep them as members of `Qwen4GpuBackend::Impl` so they are destroyed before `SYCLContext` teardown.
 10. Never fabricate metrics. Separate verified measurements from targets.
-11. Custom `User-Agent` header is required for Python `urllib` requests to `foccidant.pages.dev` (default Python-urllib gets HTTP 403).
-12. Never commit binaries, `.bmgq4`, `.gguf`, logs, or credentials. Git push packs must stay under 8 MB (Cloudflare Pages limit).
+11. Never commit secrets, tokens, credentials, or large binaries (`*.exe`, `*.dll`, `*.gguf`, `*.bmgq4`).
+12. Never commit binaries, `.bmgq4`, `.gguf`, logs, or credentials. Keep commits/pushes source + docs only.
 13. Never run multiple `battlemage.exe` instances concurrently (12 GB VRAM / 16 GB RAM shared across the single machine; concurrent runs exhaust VRAM and corrupt `qwen4-experts.bmgq4`). Run benchmarks sequentially.
 
 ---
@@ -93,7 +92,7 @@ Exact ArcAngel targets on Arc B580 12 GB measured at 96K context:
 Strategic stages:
 - Stage 1 (COMPLETE): Phase A decode capstone (`v0.9.6` commit `3422e20`): 123.26 tok/s median of medians warm 16-tok.
 - Stage 2 (COMPLETE & VERIFIED, `v0.9.8`, beats ArcAngel `1,056.0 tok/s`): Layer-Major XMX prefill achieved **1,183.6 tok/s** best / **1,158.5 tok/s** verification run on warm 4K needle (`3.21–3.28 s` TTFT, exact `COBALT-HERON-4827`, 6.1 GiB RAM); **216.5 tok/s** cold 4K (`17.54 s`, 11.7 GiB RAM, `BATTLEMAGE_BMG_CACHE=0`). Stretch goal 1,500–2,000+ tok/s remains open.
-- Later stages (not started yet): Phase C (96K context, quantized QSA KV `KV-Q8`/`KV-K8V4`, tiered BMG-Q3 expert arena with DXGI VRAM query, unmapped expert safety — also shrinks the remaining non-VRAM prefill tail), Phase D (suffix n-gram drafter, native `blk.40` MTP in VRAM, low-M W4A8 verify with lossless rejection sampling and rollback, draft length sweep 1 to 4, `--thinking` control), Phase E (apples-to-apples proof table, docs, HQ push, shutdown when explicitly requested).
+- Later stages (not started yet): Phase C (96K context, quantized QSA KV `KV-Q8`/`KV-K8V4`, tiered BMG-Q3 expert arena with DXGI VRAM query, unmapped expert safety — also shrinks the remaining non-VRAM prefill tail), Phase D (suffix n-gram drafter, native `blk.40` MTP in VRAM, low-M W4A8 verify with lossless rejection sampling and rollback, draft length sweep 1 to 4, `--thinking` control), Phase E (apples-to-apples proof table, docs, GitHub push, shutdown when explicitly requested).
 
 ---
 
@@ -106,7 +105,7 @@ Strategic stages:
 - 5 runs warm 16-tok (`"The capital of France"`, `GRAPH=1`, `HC3=1`, 0 misses): median of medians 113.41 tok/s, peak 116.49 tok/s.
 - 40-tok: 99.90 mean / 113.15 median tok/s. ChatML 48-tok: 67.9 tok/s. 96-tok cold: 35.3 tok/s. Warm-fill: 4.50–4.77 s for 6,437 experts.
 
-### 6.3 v0.9.6 Phase A at commit `3422e20` (verified, pushed to HQ)
+### 6.3 v0.9.6 Phase A at commit `3422e20` (verified, pushed to GitHub)
 - Structured JSON benchmark logger (`--bench-json`), DXGI `QueryVideoMemoryInfo`, `BATTLEMAGE_QWEN4_SUBPROFILE=1`.
 - Split-graph PLE overlap (`BATTLEMAGE_V095_PLE_OVERLAP=1`): +4.24 tok/s (112.71 → 116.95 isolated A/B).
 - Ping-pong dual-bank GDN/PLE state (`BATTLEMAGE_V095_PINGPONG=1`): eliminates 0.232 ms/tok snapshot copy and makes miss rollback zero-copy.
@@ -225,7 +224,7 @@ Key environment variables:
 2. **Phase D (`v1.0.5`)**:
    - Suffix n-gram lookup drafter + native `blk.40` MTP in VRAM + low-M W4A8 verify with lossless rejection sampling and zero-copy GDN rollback; draft length sweep 1–4; `--thinking` control; target 200–300+ tok/s decode and 145/164 tok/s edit score.
 3. **Phase E**:
-   - Apples-to-apples proof table vs ArcAngel (separating plain AR decode, warm/cold prefill, and MTP decode), docs sync, HQ push, shutdown only when explicitly requested.
+   - Apples-to-apples proof table vs ArcAngel (separating plain AR decode, warm/cold prefill, and MTP decode), docs sync, GitHub push, shutdown only when explicitly requested.
 
 ## 10. Quick Commands
 
@@ -256,8 +255,7 @@ $env:BATTLEMAGE_PREFILL_PROFILE="1"
 
 ## 11. Final Safety and Reporting Notes
 
-- Before pushing anything to HQ, verify `git status` contains only source/doc changes, no binaries, no `.bmgq4`, no `.gguf`, no logs, no credentials.
-- Use `python` (not `python3` on Windows) for `hq.py`.
+- Before pushing anything to GitHub, verify `git status` contains only source/doc changes, no binaries, no `.bmgq4`, no `.gguf`, no logs, no credentials.
 - When mentioning files in responses, use clickable `file:///` markdown links with forward slashes.
 - Keep final reports concise and include only real measured numbers.
 - The user asked earlier to shut down the computer once the whole job is completely done. Only shut down if the user explicitly confirms the entire multi-stage mission is finished and requests shutdown.

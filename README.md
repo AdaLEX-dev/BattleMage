@@ -2,9 +2,9 @@
 
 **From-scratch C++20 / SYCL / ESIMD XMX LLM inference engine targeting Intel Arc Battlemage (`bmg-g21`, Xe2-HPG, 12 GB VRAM, 456 GB/s GDDR6).**
 
-Battlemage runs **Qwen4-35B-A3B (`qwen4exp`)** 100% VRAM-resident (`0` spill / `0` disk / `0` CPU misses) under a 16 GB host RAM ceiling and exposes both a standalone CLI (`battlemage.exe`) and a zero-server in-process C-ABI library (`battlemage_capi.dll`) consumed by the Hermes agent harness through the `bowandarrow.py hermes-gui` bridge.
+Battlemage runs **Qwen4-35B-A3B (`qwen4exp`)** 100% VRAM-resident (`0` spill / `0` disk / `0` CPU misses) under a 16 GB host RAM ceiling and exposes both a standalone CLI (`battlemage.exe`) and a zero-server in-process C-ABI library (`battlemage_capi.dll`) consumed by **OpenCode** through the `F:\Programming\AIDevving\OpenCodeBattlemage` bridge/plugin.
 
-> **Current default flagship (Dec 2026):** **`Qwen4-35B-A3B-Uncensored-Heretic-v3` (`UD-Q4_K_XL`, `EXL3 2.0 W_pack`, `10,240/10,240` experts in VRAM)** at `F:\Programming\Battlemage\models\qwen4-heretic-v3\`. Original OG Qwen4 is archived intact in `F:\Programming\Battlemage\models\archive\qwen4-og\`.
+> **Current default flagship (Dec 2026):** **`Qwen4-35B-A3B-Uncensored-Heretic-v3` (`UD-Q4_K_XL`, `EXL3 2.0 W_pack`, `10,240/10,240` experts in VRAM)** at `F:\Programming\AIDevving\Battlemage\models\qwen4-heretic-v3\`. Original OG Qwen4 is archived intact in `F:\Programming\AIDevving\Battlemage\models\archive\qwen4-og\`.
 
 ---
 
@@ -27,38 +27,38 @@ All toolchains live in `F:\ProgrammingToolsLocal\` (`agent manifest: F:\Programm
 
 ```powershell
 # AOT SYCL build for Arc Battlemage (bmg-g21) — builds battlemage.exe + battlemage_capi.dll
-cmd /c "call F:\ProgrammingToolsLocal\oneAPI\setvars.bat intel64 --force && cmake --build F:\Programming\Battlemage\build-sycl-aot --target battlemage battlemage_capi"
+cmd /c "call F:\ProgrammingToolsLocal\oneAPI\setvars.bat intel64 --force && cmake --build F:\Programming\AIDevving\Battlemage\build-sycl-aot --target battlemage battlemage_capi"
 
 # CPU-only build (8/8 tests, -Wall -Wextra -Werror)
-cmd /c "call F:\ProgrammingToolsLocal\env.bat && cmake --build F:\Programming\Battlemage\build"
+cmd /c "call F:\ProgrammingToolsLocal\env.bat && cmake --build F:\Programming\AIDevving\Battlemage\build"
 ```
 
 ### Quick CLI use
 
 ```powershell
 # Chat (Qwen4 EXL3 W_pack auto-detected from sibling folder)
-F:\Programming\Battlemage\build-sycl-aot\bin\battlemage.exe `
-  --model F:\Programming\Battlemage\models\qwen4-heretic-v3\Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf `
+F:\Programming\AIDevving\Battlemage\build-sycl-aot\bin\battlemage.exe `
+  --model F:\Programming\AIDevving\Battlemage\models\qwen4-heretic-v3\Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf `
   --chat "What is 17 * 23?" --tokens 64 --ctx 4096 --temp 0
 ```
 
-### Converting & verifying models with `BowandArrow` (`F:\Programming\BowandArrow`)
+### Converting & verifying models with `BowandArrow` (`F:\Programming\AIDevving\BowandArrow`)
 
 ```powershell
 # Inspect GGUF, count blk.40 MTP tensors, verify routed expert equivalence
-python F:\Programming\BowandArrow\bowandarrow.py inspect <model.gguf> --diff-experts <og.gguf>
+python F:\Programming\AIDevving\BowandArrow\bowandarrow.py inspect <model.gguf> --diff-experts <og.gguf>
 
 # Bake full Battlemage package (EXL3 W_pack + resident + MTP caches + drafters + SHA-256 manifest)
-python F:\Programming\BowandArrow\bowandarrow.py bake <model.gguf> --out-dir <dir> --tier exl3-wpack --exl3-dir <exl3-dir>
+python F:\Programming\AIDevving\BowandArrow\bowandarrow.py bake <model.gguf> --out-dir <dir> --tier exl3-wpack --exl3-dir <exl3-dir>
 
 # Verify manifest SHA-256 + live battlemage_capi.dll GPU load
-python F:\Programming\BowandArrow\bowandarrow.py verify <dir>
+python F:\Programming\AIDevving\BowandArrow\bowandarrow.py verify <dir>
 
 # A/B compare two models (integrity, fingerprints, perf, quality trio, refusal battery)
-python F:\Programming\BowandArrow\bowandarrow.py compare <og.gguf> <new.gguf> --out ab_report.json
+python F:\Programming\AIDevving\BowandArrow\bowandarrow.py compare <og.gguf> <new.gguf> --out ab_report.json
 
 # Archive old model intact (zero deletion; model discovery skips archive/)
-python F:\Programming\BowandArrow\bowandarrow.py archive <old_dir> --archive-root models\archive --name <slug>
+python F:\Programming\AIDevving\BowandArrow\bowandarrow.py archive <old_dir> --archive-root models\archive --name <slug>
 ```
 
 ---

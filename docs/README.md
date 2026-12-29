@@ -9,9 +9,8 @@ This directory is the primary index for Battlemage (`v1.0.5` Phase D, `experimen
   - Prefill: `src_dump_4k` **`1,133.9 tok/s`**, `b4k` **`1,258.7 tok/s`**, `src_dump_16k` **`1,008.5 tok/s`**, **`b96k_104k` `851.0 tok/s` (`122.7 s`, 1.88× faster!)** with exact `OBSIDIAN-LYNX-9642.` recall.
   - Decode (`T=0`, `EXPERT_USAGE=0`): `prose` **`82.52`** (`87.29` pure MTP K=3; Heretic-v3 `91.16`), `code` **`104.38`** (`152.16` med; Heretic-v3 `120.92` mean), `json` **`122.85`** (`236.41` peak), `math` **`116.32`** (`sag`), `file_edit` **`129.25`** (`236.71` peak), `post4k` **`91.37`**, `fib` **`141.63`** (`glimpse`, `AL=6.12`).
   - Quality & Verification: CPU **`8/8` (`0` warnings)**, SYCL AOT **`1–19` ALL PASS**, **`FP64_MODULES=0`**, `EXL3 2.0 W_pack` **`4/4` quality gate PASS (`raw=PASS, helper_prefix=False`)**, **4/4 loopback OpenAI SSE API modes PASS**, Heretic-v3 A/B (`3/3` quality, `0` spill/disk/cpu).
-- **Live portal:** <https://foccidant.pages.dev/sites/Battlemage/>
-- **Default client:** Hermes Agent via the BowandArrow `hermes` bridge (loopback OpenAI-compatible endpoint backed by in-process `battlemage_capi.dll`).
-- **Model converter / verifier / archiver:** [BowandArrow](../BowandArrow/README.md) (`inspect`, `pack-exl3`, `bake`, `verify`, `compare`, `archive`).
+- **Default client:** OpenCode via the `OpenCodeBattlemage` bridge/plugin (loopback OpenAI-compatible endpoint backed by in-process `battlemage_capi.dll`, model `battlemage/qwen4-heretic-v3`).
+- **Model equipper:** [BowandArrow](../BowandArrow/README.md) (`inspect`, `pack-exl3`, `bake`, `verify`, `compare`, `archive`); OpenCode adapter: [OpenCodeBattlemage](../OpenCodeBattlemage/README.md).
 - **Next model onboarding:** see [`docs/battletendency-bake.md`](battletendency-bake.md) and [`docs/architecture-seams.md`](architecture-seams.md) — bake and seam checklists for `BattleTendency` (`NemoChonk-Nano-95B-A7B` or sibling architectures).
 
 ## Master & Stage Roadmaps
@@ -32,5 +31,5 @@ This directory is the primary index for Battlemage (`v1.0.5` Phase D, `experimen
 
 - [`HANDOFF.MD`](../HANDOFF.MD) — Standalone onboarding handoff, operational rules, and verified `v0.9.0`–`v0.9.8` benchmark logs.
 - [`docs/ROADMAP_V09_V12.md`](ROADMAP_V09_V12.md) — Historical `v0.9.0 → v1.2.0` engineering progression table and phase checklist.
-- [`docs/index.html`](index.html) — Static Fortress Occidant HQ Pages portal mirroring verified `v0.9.8` metrics.
-- [`BENCHMARKS.md`](../BENCHMARKS.md), [`FRONTIER_COMPARISON.md`](../FRONTIER_COMPARISON.md), [`PROJECT_SKETCH.md`](../PROJECT_SKETCH.md), [`ROADMAP.md`](../ROADMAP.md), [`SERVER_USAGE.md`](../SERVER_USAGE.md) — Additional root-level reference notes.
+- [`docs/index.html`](index.html) — Static project page (GitHub Pages ready) portal mirroring verified `v0.9.8` metrics.
+- [`BENCHMARKS.md`](../BENCHMARKS.md), [`FRONTIER_COMPARISON.md`](../FRONTIER_COMPARISON.md), [`PROJECT_SKETCH.md`](../PROJECT_SKETCH.md), [`ROADMAP.md`](../ROADMAP.md) — Additional root-level reference notes.
