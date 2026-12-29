@@ -2101,12 +2101,16 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
 
     const bool is_qwen4_gpu = (model_ && model_->is_qwen4() && qwen4_engine_ &&
                                qwen4_engine_->has_backend() && using_gpu());
+    const bool is_qwen4_model = (model_ && model_->is_qwen4());
+    const int eos_id_all = tokenizer_->eos_id();
+    auto is_stop_token = [&](std::int32_t tok) -> bool {
+        return tok == eos_id_all || (is_qwen4_model && (tok == 248044 || tok == 248046));
+    };
     const int spec_mode = (is_qwen4_gpu && !logits_hook_) ? qwen4_engine_->spec_mode() : 0;
     const int spec_k_cfg = is_qwen4_gpu ? std::clamp(qwen4_engine_->spec_draft_k(), 1, (spec_mode == 4) ? 7 : 4) : 1;
 
     if (spec_mode > 0) {
         // ---- Phase D (v1.0.5): Speculative Decode (MTP / suffix n-gram / hybrid) ----
-        const int eos_id = tokenizer_->eos_id();
         std::mt19937 rng(static_cast<std::uint32_t>(params.seed));
         std::uniform_real_distribution<double> u01(0.0, 1.0);
         const bool want_logits = (cur_params.temperature > 0.0f);
@@ -2153,7 +2157,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
             last_prefill_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
         }
         if (shared < tokens.size()) commit_prefix_cache(seq_id, tokens);
-        if (first_tok == eos_id) {
+        if (is_stop_token(first_tok)) {
             free_sequence(seq_id);
             return full_output;
         }
@@ -2217,7 +2221,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
             last_decode_ms_ += ms;
             last_decode_step_ms_.push_back(ms);
             ++last_decode_tokens_;
-            if (nt == eos_id) { emitted = max_new_tokens; return true; }
+            if (is_stop_token(nt)) { emitted = max_new_tokens; return true; }
             std::string piece = tokenizer_->decode({nt}, true);
             full_output += piece;
             if (on_text && !piece.empty()) on_text(piece);
@@ -2242,6 +2246,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
             const std::int64_t draft_pos = static_cast<std::int64_t>(history.size()) - 1;
             std::vector<std::int32_t> drafts;
             std::vector<std::vector<float>> q_logits;
+            std::vector<std::vector<std::pair<std::int32_t, float>>> df_q_sparse;
             bool used_ngram = false;
             bool used_mtp = false;
             bool used_dflash = false;
@@ -2250,7 +2255,12 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
 #endif
 
             if (spec_mode == 4 && qwen4_engine_->has_dflash()) {
-                if (qwen4_engine_->dflash_draft_tokens(draft_pos, history.back(), draft_k, drafts) &&
+                const float df_temp = want_logits ? cur_params.temperature : 0.0f;
+                const std::uint64_t df_seed = static_cast<std::uint64_t>(params.seed) * 1315423911ull +
+                                              static_cast<std::uint64_t>(draft_pos);
+                if (qwen4_engine_->dflash_draft_tokens(draft_pos, history.back(), draft_k, drafts,
+                                                       df_temp, cur_params.top_p, cur_params.top_k,
+                                                       df_seed, want_logits ? &df_q_sparse : nullptr) &&
                     !drafts.empty()) {
                     used_dflash = true;
                 }
@@ -2374,6 +2384,14 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
                     if (used_mtp && static_cast<std::size_t>(j) < q_logits.size() &&
                         static_cast<int>(q_logits[static_cast<std::size_t>(j)].size()) == vocab) {
                         compute_target_probs(q_logits[static_cast<std::size_t>(j)].data(), vocab, cur_params, q_probs);
+                    } else if (used_dflash && static_cast<std::size_t>(j) < df_q_sparse.size() &&
+                               !df_q_sparse[static_cast<std::size_t>(j)].empty()) {
+                        q_probs.assign(static_cast<std::size_t>(vocab), 0.0f);
+                        for (const auto& pr : df_q_sparse[static_cast<std::size_t>(j)]) {
+                            if (pr.first >= 0 && pr.first < vocab) {
+                                q_probs[static_cast<std::size_t>(pr.first)] += pr.second;
+                            }
+                        }
                     } else {
                         q_probs.assign(static_cast<std::size_t>(vocab), 0.0f);
                         if (dj >= 0 && dj < vocab) q_probs[static_cast<std::size_t>(dj)] = 1.0f;
@@ -2481,7 +2499,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
             bool hook_stop = false;
             for (int j = 0; j < n_acc && emitted < max_new_tokens; ++j) {
                 const std::int32_t tk = drafts[static_cast<std::size_t>(j)];
-                if (tk == eos_id) { hit_eos = true; break; }
+                if (is_stop_token(tk)) { hit_eos = true; break; }
                 std::string piece = tokenizer_->decode({tk}, true);
                 full_output += piece;
                 if (on_text && !piece.empty()) on_text(piece);
@@ -2494,7 +2512,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
                 }
             }
             if (!hit_eos && !hook_stop && emitted < max_new_tokens) {
-                if (t_bonus == eos_id) {
+                if (is_stop_token(t_bonus)) {
                     hit_eos = true;
                 } else {
                     std::string piece = tokenizer_->decode({t_bonus}, true);
@@ -2587,7 +2605,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
             std::fprintf(stderr, "[ar] pos=%zu tok=%d\n", tokens.size() + i, next_token);
         }
 #endif
-        if (next_token == tokenizer_->eos_id()) break;
+        if (is_stop_token(next_token)) break;
 
         std::string piece = tokenizer_->decode({next_token}, true);
         full_output += piece;

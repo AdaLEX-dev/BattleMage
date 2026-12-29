@@ -96,4 +96,15 @@
 
 ---
 
+## 5. Phase E Mid-Stage Checkpoint (EXL3 2.0 + Fused GDN + Step 1 Fixes)
+
+*Verified checkpoint on top of `eab54c6` (`experimental`, Dec 29, 2026); see [`docs/qwen4-roadmap.md`](qwen4-roadmap.md) §9 for full numbers and DeepSeek continuation handoff.*
+
+- **Step 1 bugs closed (4/4):** fixed wave-overwrite corruption in non-layer-major `prefill_chunk_moe` and repaired `.bmgq4`/`.bmgq2` caches (`BMG-Q4` now passes `qg_mul=391` and clean `is_prime`); replaced one-hot `q_probs[dj]=1.0` with sparse normalized DFlash proposal probabilities; fixed `tools/api_server.h` `response_format: {"type": "json_object"}` grammar (live `smoke_api.py` passes under both `SPEC_MODE=0` and `SPEC_MODE=4`); added stop token `248044` (`<|endoftext|>`) and fixed the `K=5/6` `fib` AL dip.
+- **Step 2.1/2.2 wins:** fused batched `gdn_r` (`BATTLEMAGE_GDN_FUSED_VERIFY=1`, `480 → 60` launches/round; `144.9 → 150.5` mean / `153.0 → 157.1` med / `178.6 → 183.6` peak on `BMG-Q2 fib`); fixed critical `ADAPTIVE=1` graph UAF (`MAX_VERIFY_M=8` + `clear_graphs()`); tightened DXGI reserve (`os_margin=384`) verified safe at `104,383` tok (`free_vram=265.75 MiB`, `peak_ram=5,974.2 MiB`, `0` paging cliff). Confirmed scalar `BMG-Q2` cannot fit 100% in 12 GB VRAM (`9,600 MiB` hits paging cliff at `2.7 tok/s`), making `EXL3 2.0` (`7,830 MiB`) essential for 0% spill.
+- **Working 100%-VRAM-resident `EXL3 2.0` (`mul1`, 2.0 bpw) tier:** packed all `10,240/10,240` routed experts from `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-12GB` into `models/qwen4/qwen4-experts.bmgexl3` (`7,830.0 MiB`, L0E0 parity `COS=0.9419–0.9477`, Test 14 `cos=1, max_abs_err=3e-5..6e-5`). Live smoke: **`0` spill / `0` disk / `0` cpu misses**, **`peak_ram=664–753 MiB`** (8× lower than `BMG-Q2`), **`free_vram=1,099–2,016 MiB`**, and **`qg_mul=391` PASS** (vs `BMG-Q2` `381`).
+- **Remaining Phase E work (handoff to DeepSeek):** v1 EXL3 kernels are unoptimized (`~20×` below GDDR6 roofline) — see [`docs/qwen4-roadmap.md`](qwen4-roadmap.md) §9.2 for the exact `Exl3StreamKernel` (constant 32-bit shifts, direct FMA, fused gate+up, `KSPLIT=2`, 128 GRF), parallel `kernel_moe_router_topk_exl3_desc`, batched EXL3 prefill, `Glimpse v1` (`models/qwen4/glimpse-v1/` downloaded & ready), and final cold-shot verification matrix.
+
+---
+
 *See [`docs/qwen4-roadmap.md`](qwen4-roadmap.md) for full milestone history and [`docs/roadmap.md`](roadmap.md) for Phases 1–9.*

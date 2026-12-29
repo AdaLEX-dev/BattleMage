@@ -387,3 +387,72 @@ Progress:
   - SYCL AOT (`build-sycl-aot/`, `bmg-g21`): **10/10 PASS** (`6.22 s`, incl. Test 13 exact top-16 + `M=6..8`).
   - Zero-FP64 AOT audit (`battlemage.exe`): `spirv_headers=13, spirv_fp64_cap=0, text_fp64_cap=0`, `28` obj/bin scanned, **0 FP64 hits**.
 
+---
+
+## 9. Phase E Mid-Stage Checkpoint & DeepSeek Continuation Handoff (Dec 29, 2026)
+
+*Appended checkpoint on top of `eab54c6` (`experimental`). All baseline rows above are preserved unmodified.*
+
+### 9.1 Completed & Verified in This Checkpoint
+
+- **Step 1 Bug Fixes (4/4 verified):**
+  - Fixed single-buffer wave-overwrite corruption in non-layer-major `prefill_chunk_moe` (`battlemage-runtime/src/qwen4_gpu.cpp`); repaired `qwen4-experts.bmgq4` (`1,222/10,087` poisoned slots) and `.bmgq2` (`1/10,240`). Verified repaired `BMG-Q4` passes `qg_mul=391` and clean `is_prime` (confirming `BMG-Q2` `qg_mul=381` is real scalar 2.5-bpw quantization error).
+  - Replaced one-hot `q_probs[dj]=1.0` with sparse normalized DFlash proposal probabilities in `qwen4_cpu.{h,cpp}`, `qwen4_gpu.{h,cpp}`, `runtime.cpp` for lossless `T>0` Leviathan rejection sampling.
+  - Fixed `tools/api_server.h` `response_format: {"type": "json_object"}` grammar (cached decoded vocab, `object_only`, RFC 8259 `num_stage`). Live `smoke_api.py` passed under both `SPEC_MODE=0` and `SPEC_MODE=4` (`{"status": "ok", "engine": "battlemage"}`).
+  - Added stop token `248044` (`<|endoftext|>`) alongside `248046` in `runtime.cpp` and fixed the `K=5/6` `fib` AL dip (`K=1..7` strictly monotonic `AL: 2.00 -> 7.44`).
+- **Step 2.1/2.2 (Fused GDN, Tightened DXGI, Graph UAF Fix, MoE Verify A/B):**
+  - Fused batched `gdn_r` (`BATTLEMAGE_GDN_FUSED_VERIFY=1`, default `1`, `480 -> 60` launches per round) in `kernels.h`, `kernels_sycl.cpp`, `qwen4_gpu.cpp`. A/B on `BMG-Q2 q_fib_off`: `144.9 -> 150.5 mean`, `153.0 -> 157.1 med`, `178.6 -> 183.6 peak` (`-17.1 ms` over 9 rounds, identical `58` accepted). Test 13 fused GDN `M=8` rollback parity: `max_out_err=1.3e-05, max_state_err=0.0e+00`.
+  - Tightened DXGI reserve (`os_margin=384`, dynamic `lm_ws`, `dflash=215`) lifted `BMG-Q2` VRAM slots to `9,400` (`8,820 MiB`, `377.5 MiB` free VRAM, `3.7%` spill on `fib`). Verified `96K` (`b96k_os384.json`, `104,383` tok, `--ctx 104000`): `ttft=218,743.3 ms (477.2 tok/s)`, decode med `23.4 tok/s`, **`free_vram=265.75 MiB`**, `peak_ram=5,974.2 MiB`, `disk=0, cpu=0`, zero paging cliff.
+  - Proved scalar `BMG-Q2` cannot fit 100% in 12 GB VRAM (`EXPERT_CACHE_MB=9650` / `10,240` Q2 slots = `9,600 MiB` hit Windows GPU paging cliff at `free_vram=0.0 MiB, 2.7 tok/s`), establishing `EXL3 2.0` (`7,830 MiB`) as required for 0% spill.
+  - Fixed critical `ADAPTIVE=1` graph UAF in `qwen4_gpu.cpp` (verify buffers previously sized to `mc=M` freed dangling pointers when `verify_graphs_[5]` replayed after `M` grew `5->8`): sized verify buffers for `MAX_VERIFY_M=8` + `im.clear_graphs()` on resize. Verified 4/4 identical output across `adp0/1 x gr0/1`.
+  - Coalesced `half2+ctz` MoE verify (`BATTLEMAGE_MOE_VERIFY_FAST`) benchmarked and kept opt-in (`default 0`, scalar `FAST=0` won `145.4 vs 143.5` fib and `93.5 vs 86.8` file_edit; strided XMX on scalar Q2 regressed `446 -> 656 ms` and was removed).
+- **Milestone 2 (`EXL3 2.0` `mul1` 100%-VRAM-resident tier — WORKING END-TO-END, UNOPTIMIZED V1):**
+  - Downloaded `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-12GB` (`models/qwen4/exl3-v3-12gb/`) and verified uniform `2.0 bpw mul1` across all `10,240` trunk routed experts (`801,792 B/expert`, `7,830.0 MiB` total). Parity vs repaired `BMG-Q4` L0E0 (`scratch/verify_exl3_l0e0.py`): `gate COS=0.941874, up COS=0.941943, down COS=0.947658`.
+  - Packed all `10,240` experts into `models/qwen4/qwen4-experts.bmgexl3` (`7,830.0 MiB`, header `BMGEEXL3`) via `scratch/pack_exl3_cache.py`.
+  - Implemented 5 SYCL kernels (`kernel_had_r_128_f16`, `kernel_exl3_reconstruct_f16`, `kernel_moe_exl3_batch_hc_f16`, `kernel_moe_router_topk_exl3_desc`, `kernel_moe_exl3_add_shared_q4_hc_f16`) with `0` `ocloc` spill and wired `BATTLEMAGE_EXPERT_EXL3=1` (or explicit path) into `qwen4_cpu.{h,cpp}` + `qwen4_gpu.{h,cpp}`.
+  - **Test 14 (`test_exl3_mul1_parity`) PASS:** `WHT128 max_abs_err=0.0002`, `reconstruct 256x128 max_abs_err=0.001`, `MoE M=1 cos=1 max_abs_err=3e-05`, `MoE M=8 cos=1 max_abs_err=6e-05`. All SYCL Qwen4 tests (`battlemage-test-qwen4.exe`) and CPU `8/8` (`-Wall -Wextra -Werror`, 0 warnings) PASS.
+  - **Live EXL3 2.0 v1 smoke (`EXPERT_USAGE=0`, `sagittarius-a`, 0 spill / 0 disk / 0 cpu misses):**
+    - Load: `7,830.0 MiB (10,240/10,240 experts, 0 spill)` in `4,259.9 ms` cold / `1,908.6 ms` warm; post-load `free_vram = 1,876.9–2,016.4 MiB`, runtime `free_vram = 1,099–1,161 MiB`, **`peak_ram = 664–753 MiB`** (8× lower than `BMG-Q2`'s `5,997 MiB`!).
+    - **Quality win over `BMG-Q2`:** `qg_mul` AR got **`391` PASS** (vs `BMG-Q2` `381`).
+    - Unoptimized v1 speeds: `qg_mul` AR `46.3 tok/s` (`21.6 ms/tok`); `exl3_fib_k7` `mean=75.0 / med=98.7 / peak=107.6 (AL=6.12, min_ms=9.30 -> 74.4 ms/round)`; `exl3_fedit_k7` `mean=52.7 / med=73.3 / peak=103.7 (AL=4.25)`; `exl3_prose_k7` `mean=26.0 / med=34.0 / peak=76.8 (AL=2.07)`; 53-tok prefill `wall=6,423.1 ms (moe=6,345.9 ms)`.
+- **Milestone 3 (`Glimpse v1`) Assets Ready on Disk:**
+  - Downloaded `SergiioB/Glimpse-Qwen4-35B-A3B` (`config.json`, `dflash_vocab_map.i32` 65,536 ids, `model.safetensors` 762 MiB / 115 tensors) to `models/qwen4/glimpse-v1/`.
+  - Apache-2.0 reference sources staged in scratch `glimpse_ref/` (`xedraft_contract.hpp`, `xedraft_ar32.hpp`, `xedraft_runtime.hpp`, `dspine_b16.hpp`, `qwen4_dflash2.cpp`, `qwen4_dflash2.cl`).
+
+### 9.2 Exact Root-Cause Diagnosis & Continuation Plan for DeepSeek
+
+1. **Step A — Optimize EXL3 Kernels & Batched EXL3 Prefill (Highest ROI: `~20×` under GDDR6 roofline today!):**
+   - Roofline: `M=1` reads `251 MiB` (`~0.7 ms` @ 380 GB/s vs `18.1 ms` now); `M=8` reads `1,128 MiB` (`~3.1 ms` @ 380 GB/s vs `~55.2 ms` now).
+   - **Fix 1 (`kernels_sycl.cpp` `Exl3XmxKernel` → streaming direct-FMA `Exl3StreamKernel`):**
+     - Eliminate 64-bit variable shifts in `exl3_tile16x16_unpack_col`: pre-shift `(wa, wb)` and `(wb, wd)` right by `8` when `c_hi == 0` (`(c & 8) == 0`) so all 16 row shifts `k_sh in {22,20,18,16,6,4,2,0}` are compile-time 32-bit constants (`lo >> k_sh` for 10/16 rows, 32-bit funnelshift `(hi << (32-k_sh)) | (lo >> k_sh)` for 6/16 rows). Optimize `exl3_mul1_decode_h` byte-sum (`s = (x & 0x00FF00FFu) + ((x >> 8) & 0x00FF00FFu); bsum = (s + (s >> 16)) & 0x3FFu; 0x6400u | bsum`) and pair rows `(r, r+1)` into `sycl::half2` FMA.
+     - Remove `sm_a`/`sm_c` SLM round-trips, the 256 `sycl::group_barrier(sg)` calls inside `for (kt = 0..KT-1)`, the `col[16]` array, and `grf_size<256>` (run at 128 GRF = 2× XVE occupancy). Compact active token IDs `tok_id[0..cnt-1]` from `mask` before the loop and specialize `cnt==1`, `cnt==2`, `cnt<=8` direct FP32-accum FMAs (since `M=1` has `cnt=1` and `M=8` averages `cnt=1.78`).
+     - Fuse `gate` + `up` into ONE kernel (`2 * ne_cap * NT` SGs, `WG_SIZE=128` = 8 SGs/WG); add `KSPLIT=2` when `M <= 2` so `M=1` saturates all 160 XVEs.
+     - Fix `WG_SIZE=16 -> 128` (`8` SGs/WG) on Phase 1a, Phase 1c+2a, and Phase 2c; delete the unused `buf_act[fbase+i]` write in Phase 1c+2a (`kernels_sycl.cpp:13985`).
+   - **Fix 2 (`kernels_sycl.cpp:14044` `kernel_moe_router_topk_exl3_desc`):** replace `q.single_task` (1 thread running `8×256=2,048` `exp()` + sort!) with a 1-WG `128`-thread (`8` SG) kernel (1 SG per token `t=0..M-1` parallel softmax+top-k, then SG 0 dedup + parallel descriptor writes) — saves `~8–12 ms/round`.
+   - **Fix 3 (`qwen4_gpu.cpp:10505-10615` `prefill_chunk_moe` EXL3 path):** replace the `for (er : eranges)` 19-launch-per-expert host loop (`~152,000` SYCL launches per 512-tok chunk, causing `6,346 ms` for 53 tok / `26.7 s` for 643 tok!) with 5 batched launches per layer across all `E_active <= 256` experts using grouped `(ex_idx, row_start, row_cnt<=8)` work descriptors feeding the same tiled `Exl3Stream` kernel (no `w_tmp16` reconstruction buffer!). Target: 53-tok TTFT `~120 ms`, 4K prefill `~1,700+ tok/s`, 0 spill, ~750 MiB RAM.
+   - Verify with Test 14, `[vprof M=8]` (`BATTLEMAGE_VERIFY_PROFILE=1 BATTLEMAGE_COMMAND_GRAPH=0`), `qg_mul` AR, `exl3_{fib,prose,fedit}_k7`, `b4k.txt`, and `quality_gate_clean.py` (target: `M=1` AR `130–160+ tok/s`, `M=8` `ver_ms ~ 20–26 ms`!).
+
+2. **Step B — Integrate & A/B `Glimpse v1` (`models/qwen4/glimpse-v1/`):**
+   - Create `battlemage-runtime/src/xedraft_ar32.h` porting `XeDraftHashSuffixRing` (16K), `XeDraftAR32Weights` (`prepare_i8`), `xedraft_ar32_warm_start`, `xedraft_ar32_step`, `xedraft_fill_slot_embeddings` from `scratch/glimpse_ref/` (keep GCC/Clang & MSVC/icx warning-clean).
+   - Add 3 kernel extensions in `kernels.h` + `kernels_sycl.cpp`: (a) optional `inj_src`/`inj_gate` (default `nullptr`) on `kernel_dflash_gconv_f32` (`side==1 && p>=1` adds `inj_gate[d]*inj_src[(p-1)*H+d]`, ping-ponging `h_dev`/`hh_dev` per layer); (b) optional `open_mask_dev` (default `nullptr`) on `kernel_dflash_attn_f32` (`causal_open`); (c) `kernel_dflash_top64_f32` (exact 2-stage top-64 over `65,536` compact logits, ~`0.25 ms`).
+   - Auto-detect Glimpse dir in `load_dflash_gpu` (`config.json` with `"xedraft_config"`): minimal safetensors reader, quantize 5-layer GPU weights + `ar_decoder.hidden_proj [768, 2048]` to `BMG-Q4`, gather `65,536` compact LM head rows from target `output.weight` (`~67 MiB` Q4 vs `254 MiB` → ~2× faster `draft_ms`), load `slot_embed.*`, `confidence.temperature`, host-RAM `AR32` (`0 MiB` VRAM), feed committed tokens to `XeDraftHashSuffixRing` in `runtime.cpp`, wire graphed `df_draft_block` + `AR32` decode + normalized top-64 `out_q_sparse`.
+   - Verify `ndiff=0` parity vs `SPEC_MODE=0` and A/B `Glimpse v1` vs `sagittarius-a` across `cold_{prose,code,json,math,file_edit}` (`T=0` and `T=0.6 n=3`).
+
+3. **Step C — Final Phase E Verification Matrix, Docs & HQ Push:**
+   - CPU `8/8` (`-Wall -Wextra -Werror`, 0 warnings) + SYCL AOT (`10/10` + Tests 11–14+) + zero-FP64 audit + `ocloc` spill check.
+   - TRUE cold-shot sustained matrix (`EXPERT_USAGE=0`, unseen `cold_{prose,code,json,math,file_edit}.txt` + `b4k.txt` post-4K, BOTH `T=0 ndiff=0` AND fixed `q_probs` `T=0.6 n=3` medians).
+   - Mandatory quality gate (`quality_gate_clean.py`: repaired `BMG-Q4` vs `BMG-Q3` vs `BMG-Q2` vs `EXL3 2.0`).
+   - Live `smoke_api.py 0` & `4` + `96K` (`b96k.txt --ctx 104000`) recall & VRAM headroom on `EXL3 2.0`.
+   - Record final numbers in `docs/qwen4-roadmap.md`, `docs/breakthrough-audit-200tps.md`, `docs/README.md`, and push clean checkpoint to HQ (`experimental`).
+
+### 9.3 Build Commands, Local Assets & Guardrails for Next Session
+
+- **SYCL AOT build:**
+  ```powershell
+  cmd /v:on /c "call ""C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"" >nul && set ""PATH=F:\ProgrammingToolsLocal\oneAPI\2026.3\bin;F:\ProgrammingToolsLocal\oneAPI\2026.3\bin\compiler;F:\ProgrammingToolsLocal\oneAPI\2026.3\bin\ocloc;!PATH!"" && set ""LIB=F:\ProgrammingToolsLocal\oneAPI\2026.3\lib;F:\ProgrammingToolsLocal\oneAPI\2026.3\lib\x64;!LIB!"" && cmake --build F:\Programming\Battlemage\build-sycl-aot -j 8"
+  ```
+- **CPU build & test:** `cmake --build F:\Programming\Battlemage\build -j 8; ctest --test-dir F:\Programming\Battlemage\build --output-on-failure`
+- **Runtime PATH prefix:** `$env:PATH = "F:\ProgrammingToolsLocal\oneAPI\2026.3\bin;F:\ProgrammingToolsLocal\oneAPI\2026.3\bin\compiler;" + $env:PATH`
+- **Local non-committed assets (gitignored under `models/`):** `models/qwen4/qwen4-experts.bmgexl3` (`7,830.0 MiB`), `models/qwen4/exl3-v3-12gb/` (`12.1 GiB`), `models/qwen4/glimpse-v1/` (`762 MiB`). Scratch scripts in conversation artifact scratch dir: `verify_exl3_l0e0.py`, `pack_exl3_cache.py`, `bench_cold_shot.py`, `quality_gate_clean.py`, `smoke_api.py`, `glimpse_ref/`.
+- **Guardrails:** Do **NOT** start `PhantomBlood` or `BattleTendency` yet; never run concurrent `battlemage.exe` instances on Arc B580; never overwrite `models\qwen4\expert-usage.bin` or baseline rows in `docs/qwen4-roadmap.md`; push ONLY to Fortress Occidant HQ (`experimental`, pack < 8 MB, never GitHub, never force-push).
+

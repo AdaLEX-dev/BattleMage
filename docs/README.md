@@ -4,10 +4,10 @@ This directory is the primary index for Battlemage (`v1.0.5` Phase D, `experimen
 
 ## Current Active Stage
 
-- **Version:** `v1.0.5` Phase D + Stage 1 audit + Track A/B/C/D completed checkpoint (branch `experimental`, Track C DFlash-2 `sagittarius-a` verified)
+- **Version:** `v1.0.5` Phase D + Track A/B/C/D + **Phase E mid-stage checkpoint** (branch `experimental`: Step 1 bug fixes, fused GDN verify, `ADAPTIVE=1` graph UAF fix, `96K` DXGI safety, and working 100%-VRAM-resident `EXL3 2.0` tier)
 - **Live portal:** <https://foccidant.pages.dev/sites/Battlemage/>
 - **Primary model:** `Qwen4-35B-A3B` (`qwen4exp`) on Intel Arc B580 (`bmg-g21`, 12 GB VRAM) under a 16 GB host RAM ceiling.
-- **Next milestones:** v1.1 Track E kernel work (fused batched GDN scan + `moe_k` verify optimization + `EXL3`/LM4 PLE/`Glimpse v1`), `api_server.h` `json_object` grammar fix, then `PhantomBlood` (Phase 2) and `BattleTendency` (Phase 4).
+- **Next milestones:** Finish Phase E ([`docs/qwen4-roadmap.md`](qwen4-roadmap.md) §9.2): EXL3 streaming direct-FMA kernel + parallel router + batched EXL3 prefill, `Glimpse v1` integration, and final cold-shot verification matrix; then `PhantomBlood` (Phase 2) and `BattleTendency` (Phase 4).
 
 ## Master & Stage Roadmaps
 

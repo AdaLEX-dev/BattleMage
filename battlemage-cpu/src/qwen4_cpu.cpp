@@ -803,7 +803,7 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
             if (v > 0) use_layer_major = (tokens.size() >= static_cast<std::size_t>(v));
         }
     }
-    if (use_layer_major && backend_) {
+    if (use_layer_major && backend_ && !backend_->exl3_active()) {
         // Macro-window cap prevents [N, hc, embd] residual allocation exploding at 96K+ ctx.
         std::size_t lm_max_tokens = 4096;
         if (const char* mw = bm_getenv_cstr("BATTLEMAGE_PREFILL_LM_MAX_TOKENS")) {
@@ -2618,9 +2618,13 @@ bool Qwen4CpuEngine::has_dflash() const {
 }
 
 bool Qwen4CpuEngine::dflash_draft_tokens(std::int64_t anchor_pos, std::int32_t anchor_tok,
-                                         int k, std::vector<std::int32_t>& out_drafts) {
+                                         int k, std::vector<std::int32_t>& out_drafts,
+                                         float temperature, float top_p,
+                                         int top_k, std::uint64_t seed,
+                                         std::vector<std::vector<std::pair<std::int32_t, float>>>* out_q_sparse) {
     if (!backend_ || !backend_->has_dflash()) return false;
-    return backend_->dflash_draft_tokens(anchor_pos, anchor_tok, k, out_drafts);
+    return backend_->dflash_draft_tokens(anchor_pos, anchor_tok, k, out_drafts,
+                                         temperature, top_p, top_k, seed, out_q_sparse);
 }
 
 void Qwen4CpuEngine::dflash_reset_state() {

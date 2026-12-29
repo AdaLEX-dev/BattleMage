@@ -218,9 +218,11 @@ private:
 
 // ---------- Incremental JSON grammar state (token-level validator) ----------
 struct JsonGrammar {
+    bool object_only = false;
     bool in_string = false;
     bool escape = false;
     bool in_number = false;
+    int num_stage = 0; // 0=start, 1=after '-', 2=after '0', 3=int digits, 4=after '.', 5=frac digits, 6=after 'e/E', 7=after exp sign, 8=exp digits
     bool in_literal = false;
     std::string lit_buf;
     bool expect_value = true;      // expecting a value (root or after : , [)
@@ -244,7 +246,11 @@ struct JsonGrammar {
             if (!step(static_cast<char>(c))) break;
         }
     }
-    bool complete() const { return root_done && !in_string && !in_number && !in_literal && ctx_depth == 0; }
+    bool complete() const {
+        if (in_string || in_literal || ctx_depth != 0) return false;
+        if (in_number) return num_stage == 2 || num_stage == 3 || num_stage == 5 || num_stage == 8;
+        return root_done;
+    }
 
 private:
     static bool literal_prefix(const std::string& b) {
@@ -292,10 +298,43 @@ private:
             return false;
         }
         if (in_number) {
-            if ((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') {
-                return true;
+            const bool is_dig = (c >= '0' && c <= '9');
+            switch (num_stage) {
+                case 1: // after '-'
+                    if (c == '0') { num_stage = 2; return true; }
+                    if (is_dig) { num_stage = 3; return true; }
+                    return false;
+                case 2: // after leading '0'
+                    if (c == '.') { num_stage = 4; return true; }
+                    if (c == 'e' || c == 'E') { num_stage = 6; return true; }
+                    break;
+                case 3: // int digits
+                    if (is_dig) return true;
+                    if (c == '.') { num_stage = 4; return true; }
+                    if (c == 'e' || c == 'E') { num_stage = 6; return true; }
+                    break;
+                case 4: // after '.'
+                    if (is_dig) { num_stage = 5; return true; }
+                    return false;
+                case 5: // frac digits
+                    if (is_dig) return true;
+                    if (c == 'e' || c == 'E') { num_stage = 6; return true; }
+                    break;
+                case 6: // after 'e/E'
+                    if (c == '+' || c == '-') { num_stage = 7; return true; }
+                    if (is_dig) { num_stage = 8; return true; }
+                    return false;
+                case 7: // after exp sign
+                    if (is_dig) { num_stage = 8; return true; }
+                    return false;
+                case 8: // exp digits
+                    if (is_dig) return true;
+                    break;
+                default:
+                    return false;
             }
             in_number = false;
+            num_stage = 0;
             if (ctx_depth == 0) {
                 root_done = true;
                 if (c == ' ' || c == '\t' || c == '\r' || c == '\n') return true;
@@ -338,6 +377,16 @@ private:
             return false;
         }
         if (expect_value) {
+            if (object_only && ctx_depth == 0) {
+                if (c == '{') {
+                    ctx_stack[ctx_depth++] = c;
+                    expect_value = false;
+                    expect_comma_or_end = false;
+                    expect_key_or_end = true;
+                    return true;
+                }
+                return false;
+            }
             if (c == '{' || c == '[') {
                 if (ctx_depth >= 64) return false;
                 ctx_stack[ctx_depth++] = c;
@@ -351,8 +400,19 @@ private:
                 escape = false;
                 return true;
             }
-            if (c == '-' || (c >= '0' && c <= '9')) {
+            if (c == '-') {
                 in_number = true;
+                num_stage = 1;
+                return true;
+            }
+            if (c == '0') {
+                in_number = true;
+                num_stage = 2;
+                return true;
+            }
+            if (c >= '1' && c <= '9') {
+                in_number = true;
+                num_stage = 3;
                 return true;
             }
             if (c == 't' || c == 'f' || c == 'n') {
@@ -368,6 +428,14 @@ private:
             return false;
         }
         if (expect_key_or_end) {
+            if (c == '}' && ctx_depth > 0 && ctx_stack[ctx_depth - 1] == '{') {
+                --ctx_depth;
+                expect_key_or_end = false;
+                expect_colon = false;
+                expect_comma_or_end = true;
+                if (ctx_depth == 0) root_done = true;
+                return true;
+            }
             if (c == '"') {
                 in_string = true;
                 escape = false;
@@ -527,6 +595,20 @@ inline bool run_loopback_api(Runtime& rt, const ApiServerOptions& opt) {
     }
     std::cout << "[API] Listening on http://127.0.0.1:" << opt.port << "/v1/chat/completions (loopback only)\n";
     std::cout.flush();
+
+    // Pre-decode vocab pieces once (BPE 'Ġ'/'Ċ' -> real UTF-8 ' '/'\n') for fast grammar masking.
+    std::vector<std::string> decoded_vocab;
+    if (const Tokenizer* tok = rt.tokenizer()) {
+        const std::size_t vs = tok->vocab_size();
+        const int bos = tok->bos_id();
+        const int eos = tok->eos_id();
+        decoded_vocab.resize(vs);
+        for (std::size_t i = 0; i < vs; ++i) {
+            const int id = static_cast<int>(i);
+            if (id == bos || id == eos) continue;
+            decoded_vocab[i] = tok->decode({id}, true);
+        }
+    }
 
     for (;;) {
         SOCKET cs = ::accept(ls, nullptr, nullptr);
@@ -711,31 +793,40 @@ inline bool run_loopback_api(Runtime& rt, const ApiServerOptions& opt) {
         std::atomic<bool> budget_hit{false};
         std::atomic<bool> loop_hit{false};
         JsonGrammar grammar;
+        grammar.object_only = (grammar_mode == "json_object" || grammar_mode == "json");
         ToolLoopGuard guard(loop_guard_n);
 
         if (want_grammar) {
             rt.set_logits_hook([&](float* logits, int vocab) {
                 const Tokenizer* tok = rt.tokenizer();
                 if (!tok) return;
-                bool any_valid = false;
-                int valid_idx0 = -1;
+                const int eos = tok->eos_id();
+                const bool done = grammar.complete();
+                int best_valid_idx = -1;
                 float best_valid = -1e30f;
+                int best_any_idx = -1;
+                float best_any = -1e30f;
                 for (int i = 0; i < vocab; ++i) {
-                    if (!std::isfinite(logits[i])) { logits[i] = -1e30f; continue; }
-                    const std::string& ts = tok->id_to_token_str(i);
-                    bool ok = !ts.empty() && grammar.valid_after(ts);
-                    if (i == tok->eos_id()) ok = grammar.complete();
+                    const float lv = logits[i];
+                    if (!std::isfinite(lv)) { logits[i] = -1e30f; continue; }
+                    if (lv > best_any) { best_any = lv; best_any_idx = i; }
+                    bool ok = false;
+                    if (i == eos || (i == 248044 || i == 248046)) {
+                        ok = done;
+                    } else if (i >= 0 && static_cast<std::size_t>(i) < decoded_vocab.size()) {
+                        const std::string& ts = decoded_vocab[static_cast<std::size_t>(i)];
+                        ok = !ts.empty() && grammar.valid_after(ts);
+                    }
                     if (!ok) {
                         logits[i] = -1e30f;
-                    } else {
-                        any_valid = true;
-                        if (valid_idx0 < 0) valid_idx0 = i;
-                        if (logits[i] > best_valid) { best_valid = logits[i]; valid_idx0 = i; }
+                    } else if (lv > best_valid) {
+                        best_valid = lv;
+                        best_valid_idx = i;
                     }
                 }
-                if (!any_valid && valid_idx0 >= 0) {
-                    // Fallback guard against all-masked deadlock: keep highest valid token.
-                    logits[valid_idx0] = best_valid;
+                if (best_valid_idx < 0 && best_any_idx >= 0) {
+                    // Fallback guard against all-masked deadlock.
+                    logits[best_any_idx] = best_any;
                 }
             });
         }
@@ -743,8 +834,8 @@ inline bool run_loopback_api(Runtime& rt, const ApiServerOptions& opt) {
         rt.set_token_hook([&](std::int32_t tok, std::size_t count) -> bool {
             emitted_tokens.store(static_cast<int>(count));
             const Tokenizer* tokh = rt.tokenizer();
-            if (want_grammar && tokh && tok >= 0) {
-                grammar.advance(tokh->id_to_token_str(tok));
+            if (want_grammar && tok >= 0 && static_cast<std::size_t>(tok) < decoded_vocab.size()) {
+                grammar.advance(decoded_vocab[static_cast<std::size_t>(tok)]);
             }
             if (thinking_budget > 0 && generated.find("</think>") == std::string::npos &&
                 static_cast<int>(count) >= thinking_budget) {

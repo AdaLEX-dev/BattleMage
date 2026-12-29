@@ -349,12 +349,16 @@ public:
     virtual void init_dflash(const Model* /*model*/, const std::string& /*gguf_path*/) {}
     virtual void dflash_reset_state() {}
     virtual bool has_dflash() const { return false; }
+    virtual bool exl3_active() const { return false; }
     // Stage 1: after prefill/verify tokens are committed at positions pos0..pos0+N-1,
     // compute context K/V from the captured target taps and write into the ring.
     virtual bool dflash_ingest_taps(int /*pos0*/, int /*N*/) { return false; }
     // Stage 2: draft `k` tokens after `anchor_pos` using `anchor_tok`; returns token ids.
     virtual bool dflash_draft_tokens(std::int64_t /*anchor_pos*/, std::int32_t /*anchor_tok*/,
-                                     int /*k*/, std::vector<std::int32_t>& /*out_drafts*/) {
+                                     int /*k*/, std::vector<std::int32_t>& /*out_drafts*/,
+                                     float /*temperature*/ = 0.0f, float /*top_p*/ = 1.0f,
+                                     int /*top_k*/ = 0, std::uint64_t /*seed*/ = 42,
+                                     std::vector<std::vector<std::pair<std::int32_t, float>>>* /*out_q_sparse*/ = nullptr) {
         return false;
     }
     virtual bool dflash_verify_commit(std::int64_t /*pos0*/, int /*n_total*/) { return false; }
@@ -438,7 +442,10 @@ public:
                               int accepted_idx);
     bool has_dflash() const;
     bool dflash_draft_tokens(std::int64_t anchor_pos, std::int32_t anchor_tok,
-                             int k, std::vector<std::int32_t>& out_drafts);
+                             int k, std::vector<std::int32_t>& out_drafts,
+                             float temperature = 0.0f, float top_p = 1.0f,
+                             int top_k = 0, std::uint64_t seed = 42,
+                             std::vector<std::vector<std::pair<std::int32_t, float>>>* out_q_sparse = nullptr);
     void dflash_reset_state();
 
 private:

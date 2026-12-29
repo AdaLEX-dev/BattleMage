@@ -354,6 +354,38 @@ void kernel_gdn_state_update_f16_state(std::uint16_t* state_f16, const float* q,
                                        const std::int32_t* reset_flag_dev = nullptr,
                                        std::uint16_t* state_f16_out = nullptr);
 
+// Step 2.1: Fused batched GDN prep & state update for speculative verify (M <= 8).
+// Keeps conv history and recurrent state in registers across m=0..M-1 while writing
+// bit-exact rollback snapshots to snap_ptrs.p[m] (graph-safe value struct, 0 extra buffers).
+struct GdnVerifySnapPtrs {
+    std::uint64_t p[8] = {};
+};
+
+void kernel_gdn_prep_batch_f32(const float* qkvz_batch, const float* ba_batch, const float* conv_w,
+                               const float* hist_in, GdnVerifySnapPtrs hist_snaps,
+                               const float* dt, const float* a,
+                               float* qn_batch, float* kn_batch, float* vc_batch,
+                               float* beta_batch, float* gate_batch,
+                               int M, int qkv_dim, int z_dim, int conv_channels,
+                               int n_k, int n_v, int S, int d_conv, float eps,
+                               int reset_m_idx = -1);
+
+void kernel_gdn_state_update_batch_f16_state(const std::uint16_t* state_f16_in,
+                                             GdnVerifySnapPtrs state_snaps,
+                                             const float* q_batch, const float* k_batch,
+                                             const float* v_batch, const float* gate_batch,
+                                             const float* beta_batch, float* out_rows_batch,
+                                             int M, std::size_t n_v, std::size_t n_k,
+                                             std::size_t S, int reset_m_idx = -1);
+
+void kernel_gdn_state_update_batch_f32(const float* state_in,
+                                       GdnVerifySnapPtrs state_snaps,
+                                       const float* q_batch, const float* k_batch,
+                                       const float* v_batch, const float* gate_batch,
+                                       const float* beta_batch, float* out_rows_batch,
+                                       int M, std::size_t n_v, std::size_t n_k,
+                                       std::size_t S, int reset_m_idx = -1);
+
 // BMG-Q4 MoE expert FFN on device (fast packed INT4 group-32 layout):
 // `desc` has 16 u32 per selected expert:
 //   [0..1] gate_packed byte off (u64 lo,hi), [2..3] gate_scales byte off,
@@ -825,5 +857,55 @@ void kernel_dflash_attn_f32(const float* q_in, const float* k_ring, const float*
                             int anchor_pos, int B, int Hq, int Hkv,
                             int window, int ring_cap, float scale,
                             const std::int64_t* anchor_pos_dev = nullptr);
+
+// ===== Phase E Milestone 2: Native EXL3 (mul1, bits=2) 100%-VRAM-resident MoE kernels =====
+// 128-point normalized Walsh-Hadamard transform (r_scale = 1/sqrt(128)) with optional pre/post FP16 scales.
+void kernel_had_r_128_f16(const std::uint16_t* x_f16, const std::uint16_t* pre_scale_f16,
+                          const std::uint16_t* post_scale_f16, std::uint16_t* out_f16,
+                          std::size_t rows, std::size_t dim);
+
+// Reconstruct rotated-basis [K, N] EXL3 2-bit mul1 trellis matrix into row-major FP16.
+// trellis: [K/16, N/16, 16] uint32_t (64 B per 16x16 tile).
+void kernel_exl3_reconstruct_f16(const std::uint32_t* trellis, std::uint16_t* out_w_f16,
+                                 std::size_t K, std::size_t N);
+
+// EXL3 2-bit mul1 batched MoE kernel (M in 1..8) with XMX 8x16x16 DPAS for gate/up/down.
+// Descriptor layout matches kernel_moe_verify_batch_hc_f16 with qfmt == 3u:
+//   d[0..1]=gate_trellis, d[2..3]=gate_suh (followed immediately by gate_svh),
+//   d[4..5]=up_trellis,   d[6..7]=up_suh   (followed immediately by up_svh),
+//   d[8..9]=down_trellis, d[10..11]=down_suh (followed immediately by down_svh).
+// Shared expert (qfmt != 3u) is executed separately via BMG-Q4 or skipped here.
+void kernel_moe_exl3_batch_hc_f16(const std::uint16_t* x_f16,
+                                  const std::uint32_t* desc,
+                                  const std::uint32_t* exp_tok_mask,
+                                  const float* exp_tok_w,
+                                  const std::uint32_t* n_exp_dev,
+                                  float* res_hc,
+                                  const float* inject,
+                                  int M, std::size_t max_exp,
+                                  std::size_t embd, std::size_t ffn, int hc);
+
+// EXL3 router top-k + unique-expert deduplication + direct arena descriptor builder (M in 1..8).
+// Fills desc[ei] with exl3_base + (layer_base_ex + ex) * exl3_slot_bytes and qfmt = 3u.
+void kernel_moe_router_topk_exl3_desc(const float* router_logits,
+                                      std::uint32_t* out_desc_dev,
+                                      std::uint32_t* out_tok_mask_dev,
+                                      float* out_tok_w_dev,
+                                      std::uint32_t* out_meta_dev,
+                                      std::uint64_t exl3_layer_base,
+                                      std::uint64_t exl3_slot_bytes,
+                                      std::uint64_t gu_proj_bytes,
+                                      std::uint64_t gu_tr_bytes,
+                                      std::uint64_t d_tr_bytes,
+                                      int M, std::uint32_t n_experts, std::uint32_t n_used);
+
+// Lightweight 1-expert BMG-Q4 shared-expert runner (or non-EXL3 entries in desc).
+void kernel_moe_exl3_add_shared_q4_hc_f16(const std::uint16_t* x_f16,
+                                          const std::uint32_t* sh_gp, const std::uint16_t* sh_gs,
+                                          const std::uint32_t* sh_up, const std::uint16_t* sh_us,
+                                          const std::uint32_t* sh_dp, const std::uint16_t* sh_ds,
+                                          const float* sh_gate_inp,
+                                          float* res_hc, const float* inject,
+                                          int M, std::size_t embd, std::size_t ffn, int hc);
 
 } // namespace battlemage

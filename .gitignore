@@ -32,6 +32,10 @@ compile_commands.json
 *.onnx
 *.exl
 *.bmgq4
+*.bmgq3
+*.bmgq2
+*.bmgexl3
+models/
 
 # OS
 .DS_Store
