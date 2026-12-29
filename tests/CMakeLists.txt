@@ -23,6 +23,29 @@ add_executable(battlemage-test-sampling
 target_link_libraries(battlemage-test-sampling PRIVATE battlemage-core)
 add_test(NAME battlemage-test-sampling COMMAND battlemage-test-sampling)
 
+add_executable(battlemage-test-json
+    test_json.cpp
+)
+target_link_libraries(battlemage-test-json PRIVATE battlemage-core)
+add_test(NAME battlemage-test-json COMMAND battlemage-test-json)
+
+add_executable(battlemage-test-nemochonk-config
+    test_nemochonk_config.cpp
+)
+target_link_libraries(battlemage-test-nemochonk-config PRIVATE battlemage-core)
+add_test(NAME battlemage-test-nemochonk-config
+    COMMAND battlemage-test-nemochonk-config
+            "${CMAKE_SOURCE_DIR}/docs/fixtures/nemochonk-params.json")
+
+add_executable(battlemage-test-nemochonk-cpu
+    test_nemochonk_cpu.cpp
+)
+target_link_libraries(battlemage-test-nemochonk-cpu PRIVATE battlemage-cpu)
+target_include_directories(battlemage-test-nemochonk-cpu PRIVATE
+    ${CMAKE_SOURCE_DIR}/battlemage-cpu/include
+)
+add_test(NAME battlemage-test-nemochonk-cpu COMMAND battlemage-test-nemochonk-cpu)
+
 add_executable(battlemage-test-quant
     test_quant.cpp
 )

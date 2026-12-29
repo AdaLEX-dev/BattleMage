@@ -77,13 +77,15 @@ the source of truth when implementing.
 
 ### Phase 0 — Pin facts, make decisions, prepare assets
 
-- [ ] Store a pinned reference snapshot of upstream `params.json` + a reduced tensor-name/shape inventory in
-      `docs/` or a small fixture (no weights, no huge files).
+- [x] Store a pinned reference snapshot of upstream `params.json` at `docs/fixtures/nemochonk-params.json`
+      (verified 2026-12-30; the full 5.2 MB `consolidated.safetensors.index.json` inventory was also pulled to the
+      local, gitignored `models/nemochonk-meta/` for inspection).
+- [ ] Add a **reduced** tensor-name/shape inventory fixture under `docs/fixtures/` (no weights, no huge files).
 - [ ] Confirm the exact available base assets and provenance for BattleTendency Path B:
       `NemoChonk-Nano-95B-A7B-Preview` checkpoint, `CreeJee Arm H4` (Heretic-Uncensored + Concise v2), and
       `OpenUncensored` reference patch. If any artifact is unavailable, document it and adjust Phase 5.
-- [ ] Decide format strategy for bring-up:
-      - **Preferred:** stream-convert official safetensors → Battlemage native `.bmg` package with a manifest
+- [x] Decide format strategy for bring-up (decision 2026-12-30):
+      - **Preferred / chosen:** stream-convert official safetensors → Battlemage native `.bmg` package with a manifest
         (dense trunk resident, routed experts in an indexed tiered bank, LM head, MTP separately) so Path B
         patches/quantization can be applied in tensor space before baking.
       - **Optional fast probe:** add read support for Unsloth NemoChonk GGUF (UD-Q2_K_XL / UD-Q3_K_XL) if that is
@@ -94,41 +96,47 @@ the source of truth when implementing.
       - context tiers: start **4K/8K**, then **32K/64K**; treat 1M-token context as a later host-state tier
         (1M state alone ≈ 4.1 GiB/lane) — not an initial bring-up goal;
       - no DEC/FP64; stick to BF16/FP16/BMG-Q4/Q3/Q2/EXL3 paths available on B580.
-- [ ] Update `docs/battletendency-bake.md` / `docs/architecture-seams.md` with the verified architecture facts.
+- [x] Update `docs/battletendency-bake.md` / `docs/architecture-seams.md` with the verified architecture facts.
 
 ### Phase 1 — Model spec, config parser & tokenizer
 
-- [ ] Add a `ModelSpec`/`NemoChonkConfig` C++ parser (JSON parser already lives in `tools/api_server.h`; factor a
-      small reusable JSON reader if needed):
-      - parse `dim`, `n_layers`, `head_dim`, `hidden_dim`, `n_heads`, `n_kv_heads`, `vocab_size`,
-        `max_position_embeddings`, `hybrid_layer_pattern`, `gdp`, `dsa`, `moe`, `residual`, `mtp`, `vision_encoder`.
-      - expand `hybrid_layer_pattern` into ordered sublayer descriptors (`MixerKind` = GDP-3 / sparse-MQA,
-        `FfnKind` = dense-ReLU² / shortcut-MoE / none).
+- [x] Add a reusable strict JSON parser (`include/battlemage/json.h`, `battlemage-core/src/json.cpp`) and remove
+      the need to copy the `api_server.h` mini parser for config/manifest work.
+- [x] Add a `NemoChonkConfig` C++ parser (`include/battlemage/nemochonk.h`,
+      `battlemage-core/src/nemochonk_config.cpp`):
+      - parses `dim`, `n_layers`, `head_dim`, `hidden_dim`, `n_heads`, `n_kv_heads`, `vocab_size`,
+        `max_position_embeddings`, `hybrid_layer_pattern`, `gdp`, `dsa` (+ sharing list), `moe`, `residual`
+        (wide residual), `mtp` (+ DSA), `vision_encoder`, `quantization`, `converted`.
+      - expands `hybrid_layer_pattern` into 40 `NemoBlockSpec` blocks / 72 sublayers with tensor-layer indices
+        (`mixer_sublayer`, `ffn_symbol_sublayer`, `ffn_tensor_sublayer`; MoE fused into its mixer's tensor layer).
+      - exposes `to_model_seams()` and extends `architecture_seams.h` with verified residual/GDP/shortcut-MoE/DSA/MTP
+        parameters.
 - [ ] Add Mistral tekken tokenizer (`tekken.json`) support: encode/decode, special tokens, chat template for
       system/user/assistant/tool, reasoning-effort markers (`low|high|max`), `bracket_args` tool-call parsing
       (`[TOOL_CALLS]{fn}([CALL_ID]{id})?[ARGS]{json}`) and stream parsing.
-- [ ] Unit tests: pattern parser (exact 72-symbol pattern → counts 32/8/28/4/8), odd patterns rejected, synthetic
-      tiny NemoChonk config round-trip, tokenizer fixture tests.
+- [x] Config unit tests: pattern parser (exact 72-symbol pattern → counts 32/8/28/4/8), odd/malformed patterns
+      rejected, synthetic tiny NemoChonk config round-trip, seam mapping (`battlemage-test-nemochonk-config`).
+- [ ] Tokenizer fixture tests.
 
 ### Phase 2 — Reference math + tiny synthetic parity harness
 
 Before touching 95B weights, make every new block provably correct on tiny dims:
 
-- [ ] Implement a Python (or independent C++) reference for the NemoChonk block math:
-      wide-residual 3-stream update, GDP-3 (conv4, softplus decay, 3× rank-3 Householder, Mamba2 output gate),
-      sparse MQA + DSA top-2048 indexer (FP8 group-128 KV), clamped squared-ReLU² dense MLP,
-      shortcut latent MoE (squeeze 3072→768, latent RMSNorm, 512 top-10 + shared, normalized sigmoid router,
-      bias, routed scale 3.16), untied embedding + FP32 unembed, 1-layer MoE MTP.
-- [ ] Add C++ CPU reference kernels in `battlemage-cpu/` (scalar, no FP64 requirements in runtime kernels) and
-      compare against the reference on small dims: max abs/rel error, cosine, argmax.
-- [ ] Add golden tests:
-      - wide residual retention/forget/rollback;
-      - GDP-3 single-step and chunked-prefill vs step-by-step parity;
-      - DSA indexer top-k selection vs reference;
-      - shortcut MoE routing (top-10 + shared, routed scale, bias);
-      - tiny end-to-end random-weight model logits vs reference.
-- [ ] Extend `battlemage-test-qwen4`-style test executable (new `battlemage-test-nemochonk`) so CPU 0-warning
-      `-Wall -Wextra -Werror` gate stays green.
+- [x] Independent NumPy reference for core primitives (`tools/nemochonk_reference.py`):
+      wide-residual read/write, GDP-3 decay/beta + full projected mixer step with causal conv, clamped-ReLU² and
+      dense MLP, normalized-sigmoid+bias router, full shortcut latent MoE, DSA scores/top-k, sparse MQA attention,
+      gated grouped RMSNorm.
+- [x] C++ CPU reference kernels for those primitives (`battlemage-cpu/include/nemochonk_cpu.h`,
+      `battlemage-cpu/src/nemochonk_cpu.cpp`), checked against Python-generated golden values.
+- [ ] Remaining reference work: FP8 E4M3/UE8M0 indexer + group-128 KV cache quantization emulation, full DSA
+      indexer writer/selector state, full layer/block composition with projections, untied embedding + FP32
+      unembed, 1-layer MoE MTP, tiny end-to-end random-weight logits.
+- [x] Golden tests (`tests/test_nemochonk_cpu.cpp`): wide residual read/write; GDP-3 3-token sequence vs Python
+      golden + state sums + clone determinism; MoE routing tie-break/bias/scale; shortcut latent MoE output/route;
+      DSA scores/top-k ties; sparse MQA attention; gated grouped RMSNorm.
+- [ ] Remaining golden tests: FP8 cache path, chunked-prefill vs step-by-step on GPU, tiny end-to-end logits.
+- [x] New CPU reference test target `battlemage-test-nemochonk-cpu` (and `battlemage-test-nemochonk-config`), both
+      compiled with the existing 0-warning `-Wall -Wextra -Werror` gate and green.
 
 ### Phase 3 — GPU kernels & engine integration (Arc B580 SYCL/XMX)
 
@@ -245,3 +253,66 @@ real converted text-only NemoChonk package loads and generates coherent text on 
    inventory on the official index without downloading the whole checkpoint if possible.
 5. Probe memory/bandwidth feasibility with a small converted slice or tiny synthetic GPU test before the full
    95B download.
+
+---
+
+## 5. Progress log
+
+### 2026-12-30 — Phase 0/1 foundations + Phase 2 CPU reference primitives
+
+**Added**
+
+- `docs/fixtures/nemochonk-params.json` — pinned copy of upstream `mistralai/NemoChonk-Nano-95B-A7B-Preview/params.json`
+  (no weights). Local ignored metadata: `models/nemochonk-meta/consolidated.safetensors.index.json` (60,861 tensors,
+  4 shards, 63.28 GB BF16/MXFP4/MXFP8 checkpoint).
+- `include/battlemage/json.h` + `battlemage-core/src/json.cpp` — strict JSON DOM parser (escapes, surrogate pairs,
+  number grammar, nesting limit) for configs/manifests/tokenizer metadata.
+- `include/battlemage/nemochonk.h` + `battlemage-core/src/nemochonk_config.cpp` — verified NemoChonk config parser,
+  hybrid pattern → 40 blocks / 72 sublayers, DSA sharing mapping, sublayer tensor indices, seam bridge.
+- `include/battlemage/architecture_seams.h` — extended `ResidualSpec`/`RecurrentSpec`/`AttnSpec`/`MoeSpec`/
+  `SpecDecodeSpec`/`ModelSeams` and added `MixerKind::SPARSE_MQA`.
+- `battlemage-cpu/include/nemochonk_cpu.h` + `battlemage-cpu/src/nemochonk_cpu.cpp` — FP32 CPU reference kernels:
+  RMSNorm, LayerNorm, clamped-ReLU², linear, wide residual read/write, clamped-ReLU² MLP, normalized-sigmoid+bias
+  router, full shortcut latent MoE, GDP-3 decay/beta + causal conv + 3-step Householder mixer step, DSA score/top-k,
+  sparse MQA attention, gated grouped RMSNorm.
+- `tools/nemochonk_reference.py` — independent NumPy reference used to generate golden values.
+- Tests: `tests/test_json.cpp`, `tests/test_nemochonk_config.cpp`, `tests/test_nemochonk_cpu.cpp`.
+
+**Understood from upstream references (TandemEngine ops + Mistral params)**
+
+- `n_layers=72` is the **sublayer** count, not blocks. `hybrid_layer_pattern` has 40 mixer symbols = 40 blocks
+  (`M` 32 GDP-3, `*` 8 sparse MQA) and 32 FFN symbols (28 `E` shortcut latent MoE, 4 `-` dense clamped-ReLU²);
+  8 blocks are mixer-only. MoE tensors live in the mixer's tensor layer index; dense FFN gets its own tensor layer.
+- Wide residual formulas (3 streams): read factors = `sigmoid(read_logit[s])`; write scale = `2*sigmoid(write_logit[s])`;
+  retention decay `a_s = 1 - max_forget*sigmoid(-retention_logit[s])`; `R'_s = a_s*R_s + w_s*u`.
+- GDP-3: conv1d(`k=4`)+SiLU on q|k|v; `g = -exp(A_log)*softplus(w_decay x + dt_bias)`;
+  `beta = sigmoid(w_beta x)` [H×3]; state decayed once by `exp(g)`, then 3 sequential normalized-key Householder
+  updates; readout `S·q` with L2-normalized q scaled by `1/sqrt(dk)`; SiLU output gate + grouped RMSNorm per head
+  (`group_size=Dv`); output projection `wo`.
+- Sparse MQA: raw Q (16 heads) / K (1 head) / V (1 head), D=256, NoPE, scale `1/sqrt(256)`; DSA indexer applies
+  LayerNorm to input for Q, LayerNorm to K, `w_eff = weights_proj(x) * q_scale / sqrt(H*D)`, FP8 ReLU-indexer
+  top-2048; KV cached FP8 group-128 (`~528 B/token/attention layer`).
+- Shortcut latent MoE is **dual-input**: routed path (`gate`, `down 3072→768`, 512 experts top-10, latent RMSNorm,
+  `up 768→3072`) reads the saved pre-mixer shortcut (`shortcut_moe_reader` + `shortcut_moe_pre_norm` via
+  `wide_residual_read`), while the shared clamped-ReLU² dense expert reads the FFN-site normed input; outputs add.
+- MTP config: 1-layer sparse-MQA MoE head, depth 3, FP8 indexer on, KV cache BF16 (`fp8_kv_cache=false` in `mtp.dsa`).
+
+**Verified**
+
+- Fresh CPU Ninja/Clang build (`build-cpu/`): all 11 CTest tests pass, including new JSON, NemoChonk config and
+  NemoChonk CPU reference tests; zero compiler warnings under `-Wall -Wextra -Werror`.
+- Real fixture invariants: 40 blocks / 72 sublayers / 32 GDP / 8 sparse MQA / 28 MoE / 4 dense FFN / 8 mixer-only; DSA
+  sharing has 72 entries with 8 `full`; MTP and 30-layer Pixtral vision config parsed (vision is still omitted from
+  the BattleTendency build).
+- Tensor-name inventory check against full index: 44 actual `layers.<idx>` layer ids (40 mixer layers + 4 dense FFN
+  layers), MoE experts fused into mixer layers; 512 routed experts × 28 MoE layers = 14,336 expert banks (2,048
+  tensors per MoE layer with weight/scale pairs; 60,861 tensors total).
+
+**Next**
+
+1. Add FP8 E4M3/UE8M0 emulation + DSA indexer cache/select reference and full tiny layer composition; cross-check
+   C++ vs NumPy.
+2. Build the compact tensor inventory fixture and `tools/nemochonk_inventory.py` / streaming converter skeleton
+   (safetensors header parsing, text-only tensor filter, `.bmg` manifest).
+3. Implement tekken tokenizer (`tekken.json`) + chat/effort/tool-call format; or start SYCL kernels for the already
+   verified wide-residual/GDP-3/clamped-ReLU² pieces on a tiny synthetic config.

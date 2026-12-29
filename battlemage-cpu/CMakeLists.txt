@@ -3,6 +3,7 @@
 
 add_library(battlemage-cpu STATIC
     src/cpu_kernels.cpp
+    src/nemochonk_cpu.cpp
     src/qwen4_cpu.cpp
 )
 
