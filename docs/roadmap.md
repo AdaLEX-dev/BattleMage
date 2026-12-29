@@ -24,7 +24,6 @@
   - **`MemKernel`** (`flufy3d/MemKernel`): 128 KB fixed-size store, `U > T > A` trust ring for untrusted binary strings, CPU AVX2 execution to preserve VRAM, prefetch ~35–60 ms ahead.
   - **`Zword`** (`sai2fast/zword`): `zword-mcp` over stdio or loopback HTTP `127.0.0.1:8765/mcp`.
   - **`REA`** (`morluto/rea` / `rea-agents` npm only): lazy/family-scoped tool loading instead of dumping all ~139 tool schemas (~2 MB) at once.
-- **Specification:** [`docs/phantomblood-spec.md`](phantomblood-spec.md).
 
 ---
 
