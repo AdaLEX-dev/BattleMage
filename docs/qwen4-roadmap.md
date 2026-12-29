@@ -516,6 +516,7 @@ Progress:
 - **Zero-FP64 / spill audit** (extracted 14 device ELF images from `battlemage.exe` via `clang-offload-extract`, matched prior audit method): `spirv_headers=14, spirv_fp64_cap=0, text_fp64_cap=0`; `28` build `.obj/.spv/.bin` scanned, `fp64_cap_hits=0`; new EXL3 v2 kernels live in device image `dev.9` and `router_par` in `dev.13` with **no spill metadata**; only pre-existing spill is `QsaFlashXmxKernel` `spill_size: 2880` in `dev.2` (unchanged).
 - **ADAPTIVE=1 graphed replay:** `BATTLEMAGE_SPEC_MODE=4 SPEC_DRAFT_K=7 DFLASH_ADAPTIVE=1` on `q_fib_off.txt` completes cleanly with default graphs (`rounds=18, accepted=86, AL=5.78`, no warnings/fallback).
 - **Quality spot check:** `qg_mul.txt` AR (`EXL3 2.0`, clean chat prompt) → **`391` PASS**.
+  - Clean 4-prompt quality gate (`qg_{mul,is_prime,json,cpp_debug}`, `SPEC_MODE=0`, `EXL3 2.0`): `mul` **PASS (`391`)**; `is_prime` **PASS (11/11 runtime tests)**; strict JSON schema **valid content** `{tool:"search_docs", query:"KV-Q8 cache", limit:5, filters:["qwen4","b580"]}` (prefixed with `[Helper] `, same prefix behavior as Q3/Q4 in §8.6); C++20 `Cache` debug explains/fixes all 3 bugs (return by value, canonical `mu_a`→`mu_b` lock order, `std::size_t` cast; 1,334 chars).
 
 ### 11.3 Exact A/B Results (EXL3 2.0, `EXPERT_USAGE=0`, `DXGI=1`, `SPEC_MODE` as noted, `battlemage.exe --quant q4`, `q_fib_off.txt`)
 
