@@ -27,6 +27,7 @@ This directory is the primary index for Battlemage (`v1.0.5` Phase D, `experimen
 - [`docs/MEMORY_MAP.md`](MEMORY_MAP.md) — Exact Arc B580 VRAM map, 16 GB host RAM budget, `BMG-Q4`/`BMG-Q3` layouts, `.bmgq4` `BMGR0001`/`BMGE0001` cache specs.
 - [`docs/architecture-seams.md`](architecture-seams.md) — Shared Battlemage subsystems vs. model-specific modules for `Qwen4-35B-A3B` and `NemoChonk-Nano-95B-A7B` (the seam cleanup target for Phase 5).
 - [`docs/battletendency-bake.md`](battletendency-bake.md) — Path B baking recipe for `BattleTendency` (`NemoChonk-Nano-95B-A7B`, `CreeJee Arm H4` dense trunk + calibrated `Q4`/low-bit experts).
+- [`docs/battletendency-plan.md`](battletendency-plan.md) - Verified upstream NemoChonk architecture, seams, phased implementation plan, risks and first-week checklist for BattleTendency.
 
 ## Historical & Portal Docs
 

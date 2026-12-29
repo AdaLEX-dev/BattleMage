@@ -1,12 +1,13 @@
 # BattleTendency Baking Recipe (`NemoChonk-Nano-95B-A7B`)
 
 > **Status:** Planned for Phase 4. **Do not start implementation** until Phase 3 transcripts exist. Model: Mistral 5 Nano / `NemoChonk-Nano-95B-A7B-Preview` custom `.bmg` build.
+> **Full implementation plan + verified upstream architecture:** [`battletendency-plan.md`](battletendency-plan.md).
 
 ---
 
 ## 1. Chosen Path: Path B (Dense Trunk + Calibrated Low-Bit Experts)
 
-- **Base architecture:** `NemoChonk-Nano-95B-A7B` (44 blocks, `d_model=3,072`, 3 residual streams, 32 × 3-step GDP mixers, 8 sparse MQA layers, 28 shortcut latent MoEs `3,072 ↔ 768` with 512 routed top-10 + 1 shared, 4 dense MLPs, 262,144 vocab, compressed MTP drafter).
+- **Base architecture (verified against upstream `params.json`):** `NemoChonk-Nano-95B-A7B` - 40 blocks / 72 sublayers (`hybrid_layer_pattern`), `d_model=3,072`, 3-stream wide residual, 32 GDP-3 linear-attention mixers, 8 sparse MQA + DSA layers, 28 shortcut latent MoEs (`3,072 -> 768` squeeze, 512 routed top-10 + 1 shared, latent RMSNorm, routed scale 3.16) + 4 dense clamped-ReLU2 MLPs + 8 mixer-only blocks, 262,144 vocab (tekken), 1-layer sequential MoE MTP (depth 3, compressed drafter). See `battletendency-plan.md`.
 - **Target size on disk:** ~**35 GB**.
 
 ### 1.1 Exact Patched Dense Trunk (`CreeJee Arm H4`)

@@ -131,6 +131,7 @@ Battlemage panel, and hosted base prompt. Details: [`OpenCodeBattlemage/README.m
 - [`docs/qwen4-roadmap.md`](docs/qwen4-roadmap.md) — Verified Qwen4 baseline history, benchmarks, Heretic-v3 A/B, graph safety fix
 - [`docs/architecture-seams.md`](docs/architecture-seams.md) — Parameterization seams for `NemoChonk` / `BattleTendency`
 - [`docs/battletendency-bake.md`](docs/battletendency-bake.md) — Planned Mistral Neo (NemoChonk version) baking recipe
+- [`docs/battletendency-plan.md`](docs/battletendency-plan.md) ? BattleTendency architecture exploration, phased implementation plan and risks
 - [`docs/breakthrough-audit-200tps.md`](docs/breakthrough-audit-200tps.md) — B580 roofline math & competitive scoreboard
 - [`docs/excavation-audit.md`](docs/excavation-audit.md) — 5-repo architecture excavation & measured integrations
 - [`docs/roadmap.md`](docs/roadmap.md) — Master roadmap (Phases 1–9)

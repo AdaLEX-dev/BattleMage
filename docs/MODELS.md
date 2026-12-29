@@ -85,6 +85,7 @@ It is **planned, not implemented**:
   target ~35 GB package, compressed MTP drafter.
 - Architecture seams and model config plan: `docs/architecture-seams.md`.
 - Baking recipe + verification gates: `docs/battletendency-bake.md`.
+- Full implementation plan + verified upstream architecture: `docs/battletendency-plan.md`.
 - No model conversion or Battlemage kernels for NemoChonk exist yet; do not expect it to run on this branch.
 
 ## Other integration
