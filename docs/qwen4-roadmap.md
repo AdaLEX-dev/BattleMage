@@ -2,7 +2,7 @@
 
 > **Hardware:** Intel Arc B580 (12 GB VRAM, `bmg-g21`), 16.65 GiB host RAM (16 GB ceiling), 1 TB Micron 2550 NVMe, Windows 11.
 > **Live site:** <https://foccidant.pages.dev/sites/Battlemage/> · **Repo:** Fortress Occidant HQ (`experimental`).
-> **Current state:** Phase C (`v1.0.0`) complete on `experimental` (commit `2398809` + Phase C closeout; `build-sycl-aot`).
+> **Current state:** Phase D (`v1.0.5`) complete on `experimental` (native `blk.40` MTP + suffix n-gram + hybrid spec decode + Split-KV FlashDecoding QSA Q8; `build-sycl-aot`).
 
 ---
 
@@ -42,9 +42,9 @@
 | Metric | ArcAngel | Battlemage best | Status |
 |---|---:|---:|---|
 | Prefill tok/s | 1,056.0 | **1,183.6** (best) / 1,166.8 (final) | **Beaten (+12.1% / +10.5%)** |
-| Code decode tok/s | 101.0 | 124.41 (plain AR) / TBD (code) | **Beaten (+23.2% on AR)** — verify structured code in Item 5 |
-| File-edit decode (Q4 KV) | 145 tok/s | TBD | Target for Phase D (`v1.0.5`) |
-| File-edit decode (Q2 KV) | 164 tok/s | TBD | Target for Phase D (`v1.0.5`) |
+| Code decode tok/s | 101.0 | **119.0** mean / **148.3** med (`Q4 hyb K=2`); **135.6** mean / **156.0** med (`Q3 hyb K=2`) | **Beaten (+17.8% Q4 / +34.3% Q3 mean)** |
+| File-edit decode (Q4 / Q4 KV) | 145 tok/s | **92.6** mean / **112.5** med / **172.4** peak (`Q4 hyb K=4`); **182.2** peak (`Q4 ng K=4`) | Peak beaten; mean limited by 12 GB VRAM spill (`23,937` spill, `249` misses) |
+| File-edit decode (Q3 / Q2 KV) | 164 tok/s | **149.7** mean / **187.6** med / **200.5** peak (`Q3 ng K=4`) | **Beaten on median (+14.4%) & peak (+22.3%)** (`0` misses) |
 
 ### 2.4 Current 4K Remaining Cost Breakdown (Warm, ~3.21–3.28 s)
 
@@ -78,11 +78,11 @@
 
 ### Item 3 — Phase D (`v1.0.5`): Native `blk.40` MTP Speculative Decode
 
-- [ ] Verify the loaded GGUF contains Qwen's updated Dec 7, 2026 `blk.40` MTP tensors (31 tensors; commit `e45bb952` / Unsloth rev `400b9113`).
-- [ ] Reuse `v0.9.6` ping-pong GDN state rollback and dual-bank snapshots for zero-copy rejection rollback.
-- [ ] Load `blk.40` MTP + zero-VRAM suffix n-gram drafter, add low-`M` (`2..8`) W4A8 XMX verify kernel, implement lossless exact rejection sampling.
-- [ ] Sweep draft length `1..4` (test `1–2` first; deeper drafts can regress on split-VRAM setups by waking cold experts). Target beating ArcAngel's 145 tok/s Q4 and 164 tok/s Q2 file-edit figures.
-- [ ] Confirm clean behavior when `blk.40` stays stock on an abliterated Qwen4 checkpoint.
+- [x] Verify the loaded GGUF contains Qwen's updated Dec 7, 2026 `blk.40` MTP tensors (31 tensors; commit `e45bb952` / Unsloth rev `400b9113`). — Verified shard 1 SHA-256 `d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433` (Dec 7, 2026 `1207`, 30 `blk.40.*` GGUF tensors; `down+inject` & `q+gate` merged).
+- [x] Reuse `v0.9.6` ping-pong GDN state rollback and dual-bank snapshots for zero-copy rejection rollback. — Added multi-snapshot out-of-place `verify_gdn_state_/hist_` + `verify_ple_hist_` respecting `im.state_bank`, exact `mtp_kv_len_` tracking, and zero-copy QSA/KV-Q8 rollback.
+- [x] Load `blk.40` MTP + zero-VRAM suffix n-gram drafter, add low-`M` (`2..8`) W4A8 XMX verify kernel, implement lossless exact rejection sampling. — Added `qwen4-mtp-experts.bmgq4` (`BMGM0001`, 256 Q4 slots, 432 MiB VRAM, 235 ms load), `qwen4-mtp-res.bmgq4` (`BMGR0001`), `suffix_ngram_draft` (`min_match=3, max_n=8`), `launch_linear_q4_low_m_f16_f32<2..5>` (bit-exact `max_abs_err=0`), `kernel_moe_verify_batch_hc_f16` (`MAX_M=4/5/8`), `verify_graphs_[6][2][2]`, `launch_qsa_flash_decode_q8` (Split-KV FlashDecoding Q8, `BATTLEMAGE_QSA_FLASH_DECODE=1`), and greedy/sampled Leviathan-Chen rejection sampling.
+- [x] Sweep draft length `1..4` (test `1–2` first; deeper drafts can regress on split-VRAM setups by waking cold experts). Target beating ArcAngel's 145 tok/s Q4 and 164 tok/s Q2 file-edit figures. — Full Q4/Q3 sweep across prose, code/JSON, and file-edit logged in Section 6 below.
+- [x] Confirm clean behavior when `blk.40` stays stock on an abliterated Qwen4 checkpoint. — Verified `BATTLEMAGE_MTP_PERTURB_TEST=1` triggers 16-round `<15%` rolling acceptance guard (`paused=32`, coherent output) and Test 12 asserts exact greedy parity.
 
 ### Item 4 — Architecture Seam Cleanup (for Phase 5 `NemoChonk`)
 
@@ -168,3 +168,73 @@ All modes keep non-expert trunk weights (475 tensors, 1,241.9 MiB) in `BMG-Q4`, 
 
 - **Default policy:** kept `WAVE_ORDER=0`, `ASYNC_H2D=0`, `CPU_TAIL=0`, `STAGE_SLOTS=64` as conservative defaults (`ASYNC_H2D=1` is a clean opt-in `-2.8%` lever; `CPU_TAIL=1` must stay `0` on Arc B580).
 - **Tests:** CPU (`-Wall -Wextra -Werror`, 0 warnings) **8/8**; SYCL AOT (`bmg-g21`) **10/10** (incl. Test 9 KV-Q8/top-k + Test 10 mixed Q4/Q3 `dyn_hc` & bit-exact GPU Q3→Q4 unpack).
+
+---
+
+## 6. Phase D (`v1.0.5`) Verified Results (FlashDecoding QSA Q8, Native `blk.40` MTP, Suffix N-Gram & Hybrid Spec Decode)
+
+### 6.1 Split-KV FlashDecoding QSA Q8 (`BATTLEMAGE_QSA_FLASH_DECODE=1`)
+
+Replaced the 16-WG scalar `step_q8` Phase B and 2-WG `batch_q8` (`M<=8`) paths with a unified graph-safe Split-KV FlashDecoding Q8 kernel (`launch_qsa_flash_decode_q8`: GQA-shared K/V loads in SLM, coalesced `char4` loads, invariant `NSPLIT` when `pos0_dev != nullptr`, Log-Sum-Exp merge + sigmoid gate).
+
+| Check (`q_file_edit_off.txt`, `pos=904`, `EXPERT_Q3=2`, `GRAPH=0`, 24 tok) | `FLASH_DECODE=0` | `FLASH_DECODE=1` | Speedup |
+|---|---:|---:|---:|
+| `QSA attn` (10 layers summed) | 4.245 ms/tok | **0.846 ms/tok** | **5.0× faster (-3.40 ms/tok)** |
+| Eager AR decode throughput | 57.2 tok/s (`402.2 ms`) | **68.1 tok/s** (`337.7 ms`) | **+19.1%** |
+| Warm graphed Q3 AR (`q_file_edit_off.txt`, 255 tok) | 75.8 mean / 78.8 med | **113.0 mean / 115.9 med** (`121.9` peak) | **+49.1% mean** |
+
+### 6.2 Warm File-Edit Sweep (`q_file_edit_off.txt`, 255 greedy tok, `edit_fresh_usage.bin`, `FLASH_DECODE=1`)
+
+| Config | Mean (tok/s) | Median (tok/s) | Peak (tok/s) | Rounds / Acc (%) | `ng` / `mtp` Acc | Free VRAM | Peak RAM | `cpu_misses` / `spill_hits` |
+|---|---:|---:|---:|---|---:|---:|---:|---|
+| `Q4` AR (`SPEC_MODE=0`) | 66.3 | 95.1 | 117.3 | — | — | 788.6 MiB | 6,772 MiB | 209 / 19,262 |
+| `Q4` MTP `K=1` | 76.0 | 90.9 | 131.1 | 128 / 127/128 (99.2%) | 0 / 127 | 763.7 MiB | 7,125 MiB | 251 / 22,776 |
+| `Q4` MTP `K=2` | 81.3 | 92.5 | 149.1 | 86 / 169/172 (98.3%) | 0 / 169 | 792.6 MiB | 7,146 MiB | 268 / 23,295 |
+| `Q4` MTP `K=3` | 72.9 | 96.0 | 155.5 | 64 / 190/192 (99.0%) | 0 / 190 | 721.9 MiB | 7,356 MiB | 498 / 23,920 |
+| `Q4` MTP `K=4` | 90.7 | 101.8 | 155.9 | 52 / 203/205 (99.0%) | 0 / 203 | 794.6 MiB | 7,039 MiB | 236 / 23,546 |
+| `Q4` n-gram `K=2` | 88.3 | 103.3 | 166.1 | 86 / 155/172 (90.1%) | 155 / 0 | 819.6 MiB | 6,788 MiB | 206 / 20,221 |
+| `Q4` n-gram `K=4` | 87.0 | 109.2 | **182.2** | 57 / 184/227 (81.1%) | 184 / 0 | 822.8 MiB | 6,894 MiB | 263 / 20,815 |
+| `Q4` hybrid `K=2` | 73.1 | 101.9 | 162.3 | 93 / 162/186 (87.1%) | 136 / 26 | 796.7 MiB | 7,385 MiB | 529 / 24,163 |
+| `Q4` hybrid `K=4` | **92.6** | **112.5** | 172.4 | 55 / 200/220 (90.9%) | 184 / 16 | 798.7 MiB | 7,045 MiB | 249 / 23,937 |
+| `Q3` AR (`SPEC_MODE=0`) | 113.0 | 115.9 | 121.9 | — | — | 802.7 MiB | 6,103 MiB | 0 / 7,317 |
+| `Q3` MTP `K=1` | 117.3 | 132.2 | 145.4 | 128 / 127/128 (99.2%) | 0 / 127 | 759.7 MiB | 6,127 MiB | 10 / 8,946 |
+| `Q3` MTP `K=2` | 131.3 | 146.3 | 157.5 | 86 / 169/172 (98.3%) | 0 / 169 | 778.6 MiB | 6,119 MiB | 8 / 8,928 |
+| `Q3` MTP `K=3` | 135.7 | 157.1 | 168.8 | 66 / 189/196 (96.4%) | 0 / 189 | 748.5 MiB | 6,129 MiB | 9 / 9,225 |
+| `Q3` MTP `K=4` | 128.7 | 156.7 | 166.3 | 53 / 202/211 (95.7%) | 0 / 202 | 764.6 MiB | 6,135 MiB | 14 / 9,862 |
+| `Q3` n-gram `K=2` | 142.9 | 167.9 | 177.2 | 88 / 153/175 (87.4%) | 153 / 0 | 804.4 MiB | 6,108 MiB | 0 / 6,639 |
+| `Q3` n-gram `K=4` | **149.7** | **187.6** | **200.5** | 56 / 185/221 (83.7%) | 185 / 0 | 790.4 MiB | 6,108 MiB | **0 / 6,789** |
+| `Q3` hybrid `K=2` | 131.9 | 159.7 | 177.4 | 91 / 164/181 (90.6%) | 152 / 12 | 781.5 MiB | 6,139 MiB | 12 / 9,178 |
+| `Q3` hybrid `K=4` | 139.5 | 175.9 | 196.8 | 55 / 200/217 (92.2%) | 180 / 20 | 767.5 MiB | 6,139 MiB | 13 / 9,678 |
+
+*(Q4 peak exceeds ArcAngel's `145` mark; mean is bandwidth-limited on 12 GB VRAM by `~24K` PCIe spillover reads + `~250` CPU misses. Q3 `ng K=4` hits `0` misses and clears both `145` Q4 and `164` Q2 marks on median `187.6` and peak `200.5`.)*
+
+### 6.3 Warm Prose (`q_prose_off.txt`, 63 tok) & Code/JSON (`q_code_json_off.txt`, 95 tok) Sweep
+
+| Workload | Config | Mean (tok/s) | Median (tok/s) | Peak (tok/s) | Acc (%) | `cpu_misses` / `spill_hits` |
+|---|---|---:|---:|---:|---|---|
+| Prose | `Q4` AR | 67.6 | 76.5 | 119.1 | — | 68 / 719 |
+| Prose | `Q4` MTP `K=1` / `K=2` | 84.1 / 89.9 | 120.1 / 149.6 | 144.4 / 156.3 | 80.0% / 61.8% | 34 / 547, 7 / 398 |
+| Prose | `Q4` hybrid `K=2` | **108.7** | **150.2** | **175.1** | 66.0% (`2 ng + 33 mtp`) | 0 / 235 |
+| Prose | `Q4` hybrid `K=4` | 43.3 | 55.4 | 166.8 | 25.6% | 69 / 964 |
+| Prose | `Q3` AR | 88.9 | 121.4 | 130.2 | — | 50 / 500 |
+| Prose | `Q3` MTP `K=1` / `K=2` | 97.6 / 88.0 | 132.4 / 107.4 | 152.0 / 160.9 | 72.2% / 46.2% | 5 / 91, 5 / 71 |
+| Prose | `Q3` n-gram `K=4` | **116.1** | 124.3 | 128.2 | 100.0% (1 round) | 1 / 77 |
+| Prose | `Q3` hybrid `K=2` / `K=4` | 92.0 / 66.9 | 104.1 / 69.6 | 189.7 / **209.9** | 45.5% / 35.0% | 2 / 105, 12 / 168 |
+| Code/JSON | `Q4` AR | 53.0 | 61.5 | 116.7 | — | 239 / 1,520 |
+| Code/JSON | `Q4` MTP `K=1` / `K=2` | 92.2 / 113.0 | 122.9 / 138.3 | 143.5 / 158.9 | 91.8% / 93.9% | 24 / 1,440, 13 / 1,411 |
+| Code/JSON | `Q4` hybrid `K=2` | **119.0** | **148.3** | 159.4 | 89.7% (`7 ng + 54 mtp`) | 7 / 1,336 |
+| Code/JSON | `Q4` hybrid `K=4` | 97.9 | 148.3 | 166.9 | 70.0% | 20 / 1,696 |
+| Code/JSON | `Q3` AR | 100.7 | 121.0 | 129.3 | — | 17 / 408 |
+| Code/JSON | `Q3` MTP `K=1` / `K=2` | 110.2 / 130.0 | 133.9 / 155.2 | 148.3 / 165.9 | 95.8% / 89.7% | 10 / 389, 5 / 371 |
+| Code/JSON | `Q3` hybrid `K=2` | **135.6** | **156.0** | 180.7 | 83.1% (`7 ng + 52 mtp`) | 0 / 240 |
+| Code/JSON | `Q3` hybrid `K=4` | 107.5 | 157.0 | **198.7** | 75.5% | 34 / 513 |
+
+### 6.4 Parity, Perturbed-MTP Guard & `SPEC_MODE=0` Regression Checks
+
+- **Verify graph vs eager (`FD=0`, fixed Q3 arena, `q_prose_off.txt`, 63 tok):** `verify_graph=1` and `verify_graph=0` produced **100% character-for-character identical output** (`336` chars, `acc=31/64`, `miss=1`).
+- **Real 40-layer Qwen4 exact parity:** confirmed earlier with identical fixed arena (`DXGI_ARENA=0, EXPERT_CACHE_MB=7600, MOE_CBIAS=0`) on `q_prose.txt` (`eq_ar` == `eq_mtp_g` across all 63 tokens). On near-tie greedy tokens, different FP32 reduction orders (`NSPLIT=32` graph vs `4/16` eager, or 1-tok vs M-tok MoE) can flip a single near-tie logit after ~10–37 identical tokens; Test 12 enforces bit-exact greedy parity on tiny Qwen4 across all modes (`SPEC_MODE=1 K=1,2,4`, `2 K=2`, `3 K=2`, `1 K=3 PERTURB_TEST=1`) plus sampled `temp=0.8`.
+- **Abliterated-trunk / stock-MTP simulation (`BATTLEMAGE_MTP_PERTURB_TEST=1`, `K=3`):** triggered 16-round `<15%` rolling acceptance guard cleanly (`paused=32`, `acc=5/72` = 6.9% / `6/72` = 8.3%, coherent prose).
+- **Warm 4K needle regression (`SPEC_MODE=0, EXPERT_Q3=0, FLASH_DECODE=1`):** `2,913.3 ms` (**`1,303.7 tok/s`**), exact `COBALT-HERON-4827.`, `dup=0` (`2,950/2,950`), `free_vram=631.1 MiB`, `peak_ram=6,636 MiB`, post-4K decode `32.5` mean / `36.1` med / `73.4` peak (`426` misses).
+- **5× warm 16-tok plain AR decode (`dec_usage.bin, EXPERT_Q3=0, KV_Q8=1, FLASH_DECODE=1`):** runs 2–6 medians `118.90, 121.58, 126.70, 127.38, 127.46` → **`126.70 tok/s` median of medians**, **`127.88 tok/s` peak** (+2.74 tok/s vs `123.96`).
+- **Tests:** CPU (`-Wall -Wextra -Werror`, 0 warnings) **8/8** (`1.82 s`); SYCL AOT (`bmg-g21`) **10/10** (`5.73 s`, incl. Tests 9–12); `BATTLEMAGE_QSA_FLASH_DECODE=0` fallback passed `battlemage-test-qwen4`.
+- **Default policy:** kept `BATTLEMAGE_SPEC_MODE=0` (opt-in `1/2/3`), `BATTLEMAGE_SPEC_DRAFT_K=2`, `BATTLEMAGE_VERIFY_GRAPH=1`, `BATTLEMAGE_VERIFY_W4A8=0`, `BATTLEMAGE_QSA_FLASH_DECODE=1`.

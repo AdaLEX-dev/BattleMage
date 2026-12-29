@@ -869,6 +869,9 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
                     return false;
                 }
             }
+            if (backend_->has_mtp()) {
+                backend_->mtp_prefill_catchup(win_tokens, pos0, static_cast<int>(wn));
+            }
 
             // Advance sequence state for this macro-window.
             for (std::int32_t tok : win_tokens) {
@@ -966,6 +969,9 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
                                              moe_lam_, moe_prot_)) {
                 return false;
             }
+        }
+        if (backend_->has_mtp()) {
+            backend_->mtp_prefill_catchup(chunk_toks, pos0, static_cast<int>(mc));
         }
 
         // Advance sequence state (num_tokens, prev_tokens) after successful chunk.
@@ -1928,6 +1934,9 @@ bool Qwen4CpuEngine::forward_token_impl(int seq_id, std::int32_t token,
             }
         }
         advance_seq_state();
+        if (backend_ && backend_->has_mtp()) {
+            backend_->mtp_sync_last_trunk_h(pos);
+        }
         if (timing) {
             const auto t_end = std::chrono::high_resolution_clock::now();
             const double ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
@@ -2473,6 +2482,9 @@ run_eager:
     }
     if (force_safe) backend_->set_force_safe_moe(false);
 
+    if (backend_ && backend_->has_mtp() && res_on_dev) {
+        backend_->mtp_sync_last_trunk_h(pos);
+    }
     advance_seq_state();
     if (timing) {
         const double t_lm = now_ms() - t_lm_start;
@@ -2500,6 +2512,85 @@ run_eager:
                   << " ple_rest=" << g_ple_rest_ms << "\n";
         g_gdn_proj_ms = g_gdn_state_ms = g_gdn_out_ms = 0.0;
         g_ple_emb_ms = g_ple_rest_ms = 0.0;
+    }
+    return true;
+}
+
+bool Qwen4CpuEngine::has_mtp() const {
+    return backend_ && backend_->has_mtp();
+}
+
+int Qwen4CpuEngine::spec_mode() const {
+    return backend_ ? backend_->spec_mode() : 0;
+}
+
+int Qwen4CpuEngine::spec_draft_k() const {
+    return backend_ ? backend_->spec_draft_k() : 2;
+}
+
+std::int64_t Qwen4CpuEngine::mtp_kv_len() const {
+    return backend_ ? backend_->mtp_kv_len() : 0;
+}
+
+bool Qwen4CpuEngine::mtp_draft_step(const std::vector<std::int32_t>& catchup_tokens,
+                                    int n_catchup_from_verify,
+                                    std::int32_t draft_in_tok,
+                                    std::int64_t pos0,
+                                    bool use_last_mtp_h,
+                                    bool want_logits,
+                                    std::int32_t& out_tok,
+                                    std::vector<float>* out_logits) {
+    if (!backend_ || !backend_->has_mtp()) return false;
+    return backend_->mtp_draft_step(catchup_tokens, n_catchup_from_verify, draft_in_tok,
+                                    pos0, use_last_mtp_h, want_logits, out_tok, out_logits);
+}
+
+bool Qwen4CpuEngine::forward_verify_batch(int seq_id,
+                                          const std::vector<std::int32_t>& tokens,
+                                          bool want_argmax,
+                                          std::vector<std::int32_t>& out_argmax,
+                                          std::vector<float>* out_logits) {
+    if (!backend_ || !model_ || tokens.empty() || tokens.size() > 8) return false;
+    SeqState& st = ensure_seq(seq_id);
+    std::vector<std::int64_t> ple_rows_all;
+    if (!cfg_.ple_layers.empty()) {
+        const int n_heads_ple = static_cast<int>(cfg_.ple_n_heads);
+        const int ngram = static_cast<int>(cfg_.ple_ngram_size);
+        const int n_keep = std::max<int>(ngram - 1, 0);
+        ple_rows_all.resize(tokens.size() * static_cast<std::size_t>(n_heads_ple));
+        std::vector<std::int32_t> saved_prev = st.prev_tokens;
+        std::vector<std::int64_t> rr;
+        for (std::size_t t = 0; t < tokens.size(); ++t) {
+            compute_ple_rows(st, tokens[t], rr);
+            std::memcpy(ple_rows_all.data() + t * static_cast<std::size_t>(n_heads_ple),
+                        rr.data(), static_cast<std::size_t>(n_heads_ple) * sizeof(std::int64_t));
+            st.prev_tokens.push_back(tokens[t]);
+            if (static_cast<int>(st.prev_tokens.size()) > n_keep) {
+                st.prev_tokens.erase(st.prev_tokens.begin());
+            }
+        }
+        st.prev_tokens = std::move(saved_prev);
+    }
+    return backend_->verify_trunk_batch(tokens, st.num_tokens, ple_rows_all,
+                                        want_argmax, out_argmax, out_logits);
+}
+
+bool Qwen4CpuEngine::commit_verify_accept(int seq_id,
+                                          const std::vector<std::int32_t>& tokens,
+                                          int accepted_idx) {
+    if (!backend_ || tokens.empty() || accepted_idx < 0 ||
+        accepted_idx >= static_cast<int>(tokens.size())) return false;
+    SeqState& st = ensure_seq(seq_id);
+    if (!backend_->verify_commit_accept(accepted_idx, static_cast<int>(tokens.size()), st.num_tokens)) {
+        return false;
+    }
+    const int n_keep = std::max<int>(static_cast<int>(cfg_.ple_ngram_size) - 1, 0);
+    for (int i = 0; i <= accepted_idx; ++i) {
+        st.num_tokens++;
+        st.prev_tokens.push_back(tokens[static_cast<std::size_t>(i)]);
+        if (static_cast<int>(st.prev_tokens.size()) > n_keep) {
+            st.prev_tokens.erase(st.prev_tokens.begin());
+        }
     }
     return true;
 }

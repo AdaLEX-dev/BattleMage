@@ -71,6 +71,7 @@ void write_env_flags_json(std::ostream& os) {
         "BATTLEMAGE_GDN_WY_SCALAR",
         "BATTLEMAGE_QSA_XMX",
         "BATTLEMAGE_QSA_KV_Q8",
+        "BATTLEMAGE_QSA_FLASH_DECODE",
         "BATTLEMAGE_V095_ARGMAX",
         "BATTLEMAGE_GDN_FP32_STATE",
         "BATTLEMAGE_MOE_CBIAS",
@@ -89,6 +90,12 @@ void write_env_flags_json(std::ostream& os) {
         "BATTLEMAGE_PREFILL_WAVE_ORDER",
         "BATTLEMAGE_PREFILL_ASYNC_H2D",
         "BATTLEMAGE_PREFILL_CPU_TAIL",
+        "BATTLEMAGE_SPEC_MODE",
+        "BATTLEMAGE_SPEC_DRAFT_K",
+        "BATTLEMAGE_MTP_EXPERT_SLOTS",
+        "BATTLEMAGE_VERIFY_W4A8",
+        "BATTLEMAGE_VERIFY_GRAPH",
+        "BATTLEMAGE_MTP_PERTURB_TEST",
     };
     os << "{";
     bool first = true;
@@ -136,7 +143,7 @@ double query_peak_host_ram_mb() { return 0.0; }
 } // namespace
 
 int main(int argc, char** argv) {
-    std::cout << "Battlemage LLM Inference Engine v0.9.8 (Intel Arc Battlemage Xe2-HPG)\n";
+    std::cout << "Battlemage LLM Inference Engine v1.0.5 (Intel Arc Battlemage Xe2-HPG)\n";
     std::cout << "--------------------------------------------------------\n";
 
     std::string model_path = "models/example.gguf";
@@ -320,8 +327,20 @@ int main(int argc, char** argv) {
             const double peak_ram_mb = query_peak_host_ram_mb();
             jf << std::fixed << std::setprecision(4);
             jf << "{\n";
+            const auto& sp_stats = rt.last_spec_stats();
+            const double spec_acc_rate = (sp_stats.drafted > 0)
+                ? static_cast<double>(sp_stats.accepted) / static_cast<double>(sp_stats.drafted) : 0.0;
             jf << "  \"git_sha\": \"" << json_escape(git_sha) << "\",\n";
-            jf << "  \"mode\": \"ar\",\n";
+            jf << "  \"mode\": \"" << (sp_stats.rounds > 0 ? "spec" : "ar") << "\",\n";
+            jf << "  \"spec_rounds\": " << sp_stats.rounds << ",\n";
+            jf << "  \"spec_drafted\": " << sp_stats.drafted << ",\n";
+            jf << "  \"spec_accepted\": " << sp_stats.accepted << ",\n";
+            jf << "  \"spec_accept_rate\": " << spec_acc_rate << ",\n";
+            jf << "  \"spec_ngram_rounds\": " << sp_stats.ngram_rounds << ",\n";
+            jf << "  \"spec_ngram_accepted\": " << sp_stats.ngram_accepted << ",\n";
+            jf << "  \"spec_mtp_rounds\": " << sp_stats.mtp_rounds << ",\n";
+            jf << "  \"spec_mtp_accepted\": " << sp_stats.mtp_accepted << ",\n";
+            jf << "  \"spec_mtp_paused_tokens\": " << sp_stats.mtp_paused_tokens << ",\n";
             jf << "  \"model\": \"" << json_escape(model_path) << "\",\n";
             jf << "  \"prompt_tokens\": " << rt.last_prompt_tokens() << ",\n";
             jf << "  \"decode_tokens\": " << rt.last_decode_tokens() << ",\n";

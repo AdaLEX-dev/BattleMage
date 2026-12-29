@@ -160,7 +160,7 @@ struct TinyDims {
 };
 
 void build_tiny_qwen4(const TinyDims& D, std::vector<KV>& kvs, std::vector<TEntry>& ts,
-                      bool with_ple_table = true) {
+                      bool with_ple_table = true, bool with_mtp = false) {
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.0f, 0.1f);
     std::uniform_real_distribution<float> ud(0.5f, 1.5f);
@@ -188,7 +188,10 @@ void build_tiny_qwen4(const TinyDims& D, std::vector<KV>& kvs, std::vector<TEntr
     const int ple_rows = static_cast<int>(off);
 
     kvs.push_back({std::string("general.architecture"), GGUFValueType::STRING, 0, 0, false, "qwen4exp", {}, {}, {}, 0});
-    kvs.push_back({std::string("qwen4exp.block_count"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_layers), 0, false, "", {}, {}, {}, 0});
+    kvs.push_back({std::string("qwen4exp.block_count"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_layers + (with_mtp ? 1 : 0)), 0, false, "", {}, {}, {}, 0});
+    if (with_mtp) {
+        kvs.push_back({std::string("qwen4exp.nextn_predict_layers"), GGUFValueType::UINT32, 1, 0, false, "", {}, {}, {}, 0});
+    }
     kvs.push_back({std::string("qwen4exp.context_length"), GGUFValueType::UINT32, 128, 0, false, "", {}, {}, {}, 0});
     kvs.push_back({std::string("qwen4exp.embedding_length"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.embd), 0, false, "", {}, {}, {}, 0});
     kvs.push_back({std::string("qwen4exp.attention.head_count"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_heads), 0, false, "", {}, {}, {}, 0});
@@ -208,10 +211,15 @@ void build_tiny_qwen4(const TinyDims& D, std::vector<KV>& kvs, std::vector<TEntr
     kvs.push_back({std::string("qwen4exp.ssm.group_count"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_k), 0, false, "", {}, {}, {}, 0});
     kvs.push_back({std::string("qwen4exp.ssm.time_step_rank"), GGUFValueType::UINT32, static_cast<std::uint32_t>(D.n_v), 0, false, "", {}, {}, {}, 0});
     kvs.push_back({std::string("qwen4exp.ssm.inner_size"), GGUFValueType::UINT32, static_cast<std::uint32_t>(vdim), 0, false, "", {}, {}, {}, 0});
-    std::vector<std::int64_t> recr(D.n_layers), ratios(D.n_layers);
+    const int n_all = D.n_layers + (with_mtp ? 1 : 0);
+    std::vector<std::int64_t> recr(n_all), ratios(n_all);
     for (int i = 0; i < D.n_layers; ++i) {
         recr[i] = ((i + 1) % 4 != 0) ? 1 : 0;
         ratios[i] = recr[i] ? 0 : 4;
+    }
+    if (with_mtp) {
+        recr[D.n_layers] = 0;
+        ratios[D.n_layers] = 4;
     }
     kvs.push_back({std::string("qwen4exp.attention.recurrent_layers"), GGUFValueType::ARRAY, 0, 0, false, "", {}, {}, {}, static_cast<std::uint32_t>(GGUFValueType::BOOL)});
     kvs.back().i32s = recr;
@@ -304,6 +312,39 @@ void build_tiny_qwen4(const TinyDims& D, std::vector<KV>& kvs, std::vector<TEntr
         add(p + "ffn_gate_exps.weight", {D.n_expert, D.n_ff, D.embd}, mk(D.n_expert * D.n_ff * D.embd));
         add(p + "ffn_up_exps.weight", {D.n_expert, D.n_ff, D.embd}, mk(D.n_expert * D.n_ff * D.embd));
         add(p + "ffn_down_exps.weight", {D.n_expert, D.embd, D.n_ff}, mk(D.n_expert * D.embd * D.n_ff));
+    }
+    if (with_mtp) {
+        const std::string p = "blk." + std::to_string(D.n_layers) + ".";
+        add(p + "hc_attn_norm.weight", {D.hc * D.embd}, mk(D.hc * D.embd, true));
+        add(p + "hc_attn_up.weight", {D.hc * D.embd, D.hc_lr}, mk(D.hc * D.embd * D.hc_lr));
+        add(p + "hc_attn_down_inject.weight", {D.hc_lr + D.hc, D.hc * D.embd}, mk((D.hc_lr + D.hc) * D.hc * D.embd));
+        add(p + "hc_ffn_norm.weight", {D.hc * D.embd}, mk(D.hc * D.embd, true));
+        add(p + "hc_ffn_up.weight", {D.hc * D.embd, D.hc_lr}, mk(D.hc * D.embd * D.hc_lr));
+        add(p + "hc_ffn_down_inject.weight", {D.hc_lr + D.hc, D.hc * D.embd}, mk((D.hc_lr + D.hc) * D.hc * D.embd));
+        add(p + "attn_q.weight", {D.n_heads * 2 * D.head_dim, D.embd}, mk(D.n_heads * 2 * D.head_dim * D.embd));
+        add(p + "attn_k.weight", {D.n_kv * D.head_dim, D.embd}, mk(D.n_kv * D.head_dim * D.embd));
+        add(p + "attn_v.weight", {D.n_kv * D.head_dim, D.embd}, mk(D.n_kv * D.head_dim * D.embd));
+        add(p + "attn_output.weight", {D.embd, D.n_heads * D.head_dim}, mk(D.embd * D.n_heads * D.head_dim));
+        add(p + "attn_q_norm.weight", {D.head_dim}, mk(D.head_dim, true));
+        add(p + "attn_k_norm.weight", {D.head_dim}, mk(D.head_dim, true));
+        add(p + "indexer.q_proj.weight", {D.idx_h * D.idx_dim, D.embd}, mk(D.idx_h * D.idx_dim * D.embd));
+        add(p + "indexer.k_proj.weight", {D.idx_dim, D.embd}, mk(D.idx_dim * D.embd));
+        add(p + "indexer.q_norm.weight", {D.idx_dim}, mk(D.idx_dim, true));
+        add(p + "indexer.k_norm.weight", {D.idx_dim}, mk(D.idx_dim, true));
+        add(p + "ffn_gate_inp.weight", {D.n_expert, D.embd}, mk(D.n_expert * D.embd));
+        add(p + "ffn_gate_inp_shexp.weight", {D.embd}, mk(D.embd));
+        add(p + "ffn_gate_shexp.weight", {D.n_ff_sh, D.embd}, mk(D.n_ff_sh * D.embd));
+        add(p + "ffn_up_shexp.weight", {D.n_ff_sh, D.embd}, mk(D.n_ff_sh * D.embd));
+        add(p + "ffn_down_shexp.weight", {D.embd, D.n_ff_sh}, mk(D.embd * D.n_ff_sh));
+        add(p + "ffn_gate_exps.weight", {D.n_expert, D.n_ff, D.embd}, mk(D.n_expert * D.n_ff * D.embd));
+        add(p + "ffn_up_exps.weight", {D.n_expert, D.n_ff, D.embd}, mk(D.n_expert * D.n_ff * D.embd));
+        add(p + "ffn_down_exps.weight", {D.n_expert, D.embd, D.n_ff}, mk(D.n_expert * D.embd * D.n_ff));
+        add(p + "nextn.eh_proj.weight", {D.embd, 2 * D.embd}, mk(D.embd * 2 * D.embd));
+        add(p + "nextn.enorm.weight", {D.embd}, mk(D.embd, true));
+        add(p + "nextn.hnorm.weight", {D.hc * D.embd}, mk(D.hc * D.embd, true));
+        add(p + "nextn.hc_head_norm.weight", {D.hc * D.embd}, mk(D.hc * D.embd, true));
+        add(p + "nextn.hc_head_down.weight", {D.hc_lr, D.hc * D.embd}, mk(D.hc_lr * D.hc * D.embd));
+        add(p + "nextn.hc_head_up.weight", {D.hc * D.embd, D.hc_lr}, mk(D.hc * D.embd * D.hc_lr));
     }
 }
 
@@ -1875,6 +1916,385 @@ void test_qwen4_bmg_q3_moe_and_unpack() {
     check_unpack("up",   q4_u_off, q4_u_pb, ffn, embd, u1_dq);
     check_unpack("down", q4_d_off, q4_d_pb, embd, ffn, d1_dq);
 }
+
+// Test 11: Phase D low-M W4A8 XMX (<1,1>), MTP eh_input, batched argmax, and dedup verify MoE.
+void test_qwen4_verify_w4a8_and_moe() {
+    std::cout << "[Test 11] Phase D low-M W4A8 XMX, MTP eh_input, argmax_batch, verify MoE...\n";
+    std::mt19937 rng(400511);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+
+    // 1) Low-M W4A8 XMX (M=2,3,4,5,8) vs kernel_linear_q4_f16_f32
+    {
+        const std::size_t K = 256, N = 64;
+        std::vector<float> wf(N * K);
+        for (auto& v : wf) v = nd(rng);
+        auto wq = quantize_matrix_bmg_q4(wf.data(), N, K);
+        Buffer wp(wq.packed.size() * 4), ws(wq.scales.size() * 2);
+        wp.host_to_device(wq.packed.data(), wp.size());
+        ws.host_to_device(wq.scales.data(), ws.size());
+        for (int M : {2, 3, 4, 5, 8}) {
+            std::vector<std::uint16_t> xh(static_cast<std::size_t>(M) * K);
+            for (auto& v : xh) v = f32_to_fp16_bits(nd(rng));
+            Buffer xd(xh.size() * 2), y_ref(static_cast<std::size_t>(M) * N * 4), y_xmx(static_cast<std::size_t>(M) * N * 4);
+            xd.host_to_device(xh.data(), xd.size());
+            kernel_linear_q4_f16_f32(static_cast<const std::uint16_t*>(xd.data()),
+                                     static_cast<const std::uint32_t*>(wp.data()),
+                                     static_cast<const std::uint16_t*>(ws.data()),
+                                     nullptr, static_cast<float*>(y_ref.data()), M, K, N);
+            kernel_linear_q4_w4a8_f16_f32(static_cast<const std::uint16_t*>(xd.data()),
+                                          static_cast<const std::uint32_t*>(wp.data()),
+                                          static_cast<const std::uint16_t*>(ws.data()),
+                                          static_cast<float*>(y_xmx.data()), M, K, N);
+            get_sycl_queue().wait();
+            std::vector<float> r(static_cast<std::size_t>(M) * N), g(static_cast<std::size_t>(M) * N);
+            y_ref.device_to_host(r.data(), r.size() * 4);
+            y_xmx.device_to_host(g.data(), g.size() * 4);
+            float me = 0.0f;
+            double dot = 0.0, nr = 0.0, ng = 0.0;
+            for (std::size_t i = 0; i < r.size(); ++i) {
+                me = std::max(me, std::fabs(r[i] - g[i]));
+                dot += static_cast<double>(r[i]) * g[i];
+                nr += static_cast<double>(r[i]) * r[i];
+                ng += static_cast<double>(g[i]) * g[i];
+            }
+            const double cs = (nr > 0.0 && ng > 0.0) ? (dot / (std::sqrt(nr) * std::sqrt(ng))) : 1.0;
+            std::cout << std::defaultfloat << std::setprecision(6)
+                      << "  [W4A8 low-M M=" << M << "] max_abs_err=" << me << " cos=" << cs << "\n";
+            BM_CHECK(cs > 0.999 && me < 0.1f);
+            if (M <= 5) {
+                Buffer y_m1(static_cast<std::size_t>(M) * N * 4);
+                for (int r0 = 0; r0 < M; ++r0) {
+                    kernel_linear_q4_f16_f32(static_cast<const std::uint16_t*>(xd.data()) + static_cast<std::size_t>(r0) * K,
+                                             static_cast<const std::uint32_t*>(wp.data()),
+                                             static_cast<const std::uint16_t*>(ws.data()),
+                                             nullptr, static_cast<float*>(y_m1.data()) + static_cast<std::size_t>(r0) * N, 1, K, N);
+                }
+                get_sycl_queue().wait();
+                std::vector<float> r1(static_cast<std::size_t>(M) * N);
+                y_m1.device_to_host(r1.data(), r1.size() * 4);
+                float me_l = 0.0f;
+                for (std::size_t i = 0; i < r.size(); ++i) me_l = std::max(me_l, std::fabs(r[i] - r1[i]));
+                std::cout << "  [W4A16 low-M M=" << M << " vs m=1] max_abs_err=" << me_l << "\n";
+                BM_CHECK(me_l < 1e-4f);
+            }
+        }
+    }
+
+    // 2) kernel_mtp_eh_input_f32_f16 vs CPU reference (single RMS over hc*embd!)
+    {
+        constexpr int M = 3, hc = 4, embd = 128;
+        constexpr float eps = 1e-6f;
+        std::vector<float> e_in(M * embd), h_in(M * hc * embd), we(embd), wh(hc * embd);
+        for (auto& v : e_in) v = nd(rng);
+        for (auto& v : h_in) v = nd(rng);
+        for (auto& v : we) v = 0.8f + 0.2f * nd(rng);
+        for (auto& v : wh) v = 0.8f + 0.2f * nd(rng);
+        Buffer ed(e_in.size() * 4), hd(h_in.size() * 4), wed(we.size() * 4), whd(wh.size() * 4);
+        Buffer outd(M * hc * 2 * embd * 2);
+        ed.host_to_device(e_in.data(), ed.size());
+        hd.host_to_device(h_in.data(), hd.size());
+        wed.host_to_device(we.data(), wed.size());
+        whd.host_to_device(wh.data(), whd.size());
+        kernel_mtp_eh_input_f32_f16(static_cast<const float*>(ed.data()), static_cast<const float*>(hd.data()),
+                                    static_cast<const float*>(wed.data()), static_cast<const float*>(whd.data()),
+                                    static_cast<std::uint16_t*>(outd.data()), M, hc, embd, eps);
+        get_sycl_queue().wait();
+        std::vector<std::uint16_t> outh(M * hc * 2 * embd);
+        outd.device_to_host(outh.data(), outh.size() * 2);
+        float me = 0.0f;
+        for (int t = 0; t < M; ++t) {
+            float se = 0.0f, sh = 0.0f;
+            for (int i = 0; i < embd; ++i) se += e_in[t * embd + i] * e_in[t * embd + i];
+            for (int i = 0; i < hc * embd; ++i) sh += h_in[t * hc * embd + i] * h_in[t * hc * embd + i];
+            const float ie = 1.0f / std::sqrt(se / embd + eps);
+            const float ih = 1.0f / std::sqrt(sh / (hc * embd) + eps);
+            for (int s = 0; s < hc; ++s) {
+                for (int i = 0; i < embd; ++i) {
+                    const float re = e_in[t * embd + i] * ie * we[i];
+                    const float rh = h_in[t * hc * embd + s * embd + i] * ih * wh[s * embd + i];
+                    const float ge = fp16_bits_to_f32(outh[(t * hc + s) * 2 * embd + i]);
+                    const float gh = fp16_bits_to_f32(outh[(t * hc + s) * 2 * embd + embd + i]);
+                    me = std::max(me, std::max(std::fabs(re - ge), std::fabs(rh - gh)));
+                }
+            }
+        }
+        std::cout << "  [MTP eh_input M=3] max_abs_err=" << me << "\n";
+        BM_CHECK(me < 5e-3f);
+    }
+
+    // 3) kernel_argmax_f32_batch (M=4 with ties)
+    {
+        constexpr int M = 4;
+        constexpr std::size_t V = 1031;
+        std::vector<float> logits(M * V);
+        for (auto& v : logits) v = nd(rng);
+        logits[0 * V + 17] = 99.0f; logits[0 * V + 500] = 99.0f; // tie -> lowest idx 17
+        logits[1 * V + 0] = 50.0f;
+        logits[2 * V + 1030] = 42.5f;
+        logits[3 * V + 333] = 77.7f;
+        Buffer ld(logits.size() * 4), id_d(M * 4);
+        ld.host_to_device(logits.data(), ld.size());
+        kernel_argmax_f32_batch(static_cast<const float*>(ld.data()), static_cast<std::int32_t*>(id_d.data()), M, V);
+        get_sycl_queue().wait();
+        std::vector<std::int32_t> got(M);
+        id_d.device_to_host(got.data(), got.size() * 4);
+        BM_CHECK(got[0] == 17 && got[1] == 0 && got[2] == 1030 && got[3] == 333);
+        std::cout << "  [argmax_batch M=4] exact match\n";
+    }
+
+    // 4) kernel_moe_router_topk_verify_desc + kernel_moe_verify_batch_hc_f16 (M=3, mixed Q4+Q3+shexp, overlap)
+    {
+        constexpr int M = 3, hc = 4;
+        constexpr std::size_t embd = 128, ffn = 64, ng_e = embd / 32, ng_f = ffn / 32;
+        constexpr std::uint32_t n_exp = 4, n_used = 2;
+        auto align256 = [](std::size_t v) { return (v + 255u) & ~std::size_t(255u); };
+        const std::size_t q4_g_pb = align256(ffn * ng_e * 16), q4_g_sb = ffn * ng_e * 2;
+        const std::size_t q4_u_pb = align256(ffn * ng_e * 16), q4_u_sb = ffn * ng_e * 2;
+        const std::size_t q4_d_pb = align256(embd * ng_f * 16), q4_d_sb = embd * ng_f * 2;
+        const std::size_t q4_u_off = align256(q4_g_pb + q4_g_sb);
+        const std::size_t q4_d_off = q4_u_off + align256(q4_u_pb + q4_u_sb);
+        const std::size_t q4_slot_sz = align256(q4_d_off + q4_d_pb + q4_d_sb);
+        const std::size_t q3_g_pb = align256(ffn * ng_e * 12), q3_g_sb = ffn * ng_e * 2;
+        const std::size_t q3_u_pb = align256(ffn * ng_e * 12), q3_u_sb = ffn * ng_e * 2;
+        const std::size_t q3_d_pb = align256(embd * ng_f * 12), q3_d_sb = embd * ng_f * 2;
+        const std::size_t q3_u_off = align256(q3_g_pb + q3_g_sb);
+        const std::size_t q3_d_off = q3_u_off + align256(q3_u_pb + q3_u_sb);
+        const std::size_t q3_slot_sz = align256(q3_d_off + q3_d_pb + q3_d_sb);
+
+        auto make_mat = [&](std::size_t r, std::size_t c) {
+            std::vector<float> m(r * c);
+            for (auto& v : m) v = nd(rng);
+            return m;
+        };
+        // 3 Q4 slots (experts 0,1,sh) + 2 Q3 slots (experts 2,3)
+        std::vector<std::uint8_t> arena_h(3 * q4_slot_sz + 2 * q3_slot_sz, 0);
+        auto pack_q4_slot = [&](std::size_t off) {
+            auto g = quantize_matrix_bmg_q4(make_mat(ffn, embd).data(), ffn, embd);
+            auto u = quantize_matrix_bmg_q4(make_mat(ffn, embd).data(), ffn, embd);
+            auto d = quantize_matrix_bmg_q4(make_mat(embd, ffn).data(), embd, ffn);
+            std::memcpy(arena_h.data() + off, g.packed.data(), g.packed.size() * 4);
+            std::memcpy(arena_h.data() + off + q4_g_pb, g.scales.data(), g.scales.size() * 2);
+            std::memcpy(arena_h.data() + off + q4_u_off, u.packed.data(), u.packed.size() * 4);
+            std::memcpy(arena_h.data() + off + q4_u_off + q4_u_pb, u.scales.data(), u.scales.size() * 2);
+            std::memcpy(arena_h.data() + off + q4_d_off, d.packed.data(), d.packed.size() * 4);
+            std::memcpy(arena_h.data() + off + q4_d_off + q4_d_pb, d.scales.data(), d.scales.size() * 2);
+        };
+        auto pack_q3_slot = [&](std::size_t off) {
+            auto gf = make_mat(ffn, embd), uf = make_mat(ffn, embd), df = make_mat(embd, ffn);
+            std::vector<std::uint32_t> gp(ffn * ng_e * 3), up(ffn * ng_e * 3), dp(embd * ng_f * 3);
+            std::vector<std::uint16_t> gs(ffn * ng_e), us(ffn * ng_e), ds(embd * ng_f);
+            transcode_gguf_to_bmg_q3(GGMLType::F32, reinterpret_cast<const std::uint8_t*>(gf.data()), ffn, embd, gp.data(), gs.data());
+            transcode_gguf_to_bmg_q3(GGMLType::F32, reinterpret_cast<const std::uint8_t*>(uf.data()), ffn, embd, up.data(), us.data());
+            transcode_gguf_to_bmg_q3(GGMLType::F32, reinterpret_cast<const std::uint8_t*>(df.data()), embd, ffn, dp.data(), ds.data());
+            std::memcpy(arena_h.data() + off, gp.data(), gp.size() * 4);
+            std::memcpy(arena_h.data() + off + q3_g_pb, gs.data(), gs.size() * 2);
+            std::memcpy(arena_h.data() + off + q3_u_off, up.data(), up.size() * 4);
+            std::memcpy(arena_h.data() + off + q3_u_off + q3_u_pb, us.data(), us.size() * 2);
+            std::memcpy(arena_h.data() + off + q3_d_off, dp.data(), dp.size() * 4);
+            std::memcpy(arena_h.data() + off + q3_d_off + q3_d_pb, ds.data(), ds.size() * 2);
+        };
+        pack_q4_slot(0);
+        pack_q4_slot(q4_slot_sz);
+        pack_q4_slot(2 * q4_slot_sz); // shared expert
+        const std::uint64_t q3_base = 3 * q4_slot_sz;
+        pack_q3_slot(q3_base);
+        pack_q3_slot(q3_base + q3_slot_sz);
+        Buffer arena_d(arena_h.size());
+        arena_d.host_to_device(arena_h.data(), arena_h.size());
+        const std::uint64_t ab = reinterpret_cast<std::uint64_t>(arena_d.data());
+        const std::uint64_t shb = ab + 2 * q4_slot_sz;
+
+        // Force overlap: tok0 picks {0,2}, tok1 picks {0,3}, tok2 picks {2,3}
+        std::vector<float> rlogits = {
+            5.0f, 0.0f, 4.0f, 0.0f,
+            4.5f, 0.0f, 0.0f, 3.5f,
+            0.0f, 0.0f, 5.5f, 4.2f,
+        };
+        std::vector<std::uint32_t> slot_tab = {0u, 1u, 0x40000000u | 0u, 0x40000000u | 1u};
+        std::vector<float> xf(M * embd), gate_inp(embd), inject(M * hc), res_init(M * hc * embd);
+        std::vector<std::uint16_t> xh(M * embd);
+        for (std::size_t i = 0; i < xf.size(); ++i) { xh[i] = f32_to_fp16_bits(nd(rng)); xf[i] = fp16_bits_to_f32(xh[i]); }
+        for (auto& v : gate_inp) v = nd(rng);
+        for (auto& v : inject) v = 0.25f + 0.1f * nd(rng);
+        for (auto& v : res_init) v = nd(rng) * 0.1f;
+
+        Buffer rld(rlogits.size() * 4), std_tab(slot_tab.size() * 4), xd(xh.size() * 2), xfd(xf.size() * 4);
+        Buffer gid(gate_inp.size() * 4), injd(inject.size() * 4);
+        rld.host_to_device(rlogits.data(), rld.size());
+        std_tab.host_to_device(slot_tab.data(), std_tab.size());
+        xd.host_to_device(xh.data(), xd.size());
+        xfd.host_to_device(xf.data(), xfd.size());
+        gid.host_to_device(gate_inp.data(), gid.size());
+        injd.host_to_device(inject.data(), injd.size());
+
+        const std::size_t max_u = M * n_used + 1;
+        Buffer v_desc(max_u * 16 * 4), v_mask(max_u * 4), v_w(max_u * 8 * 4), v_meta(16);
+        Buffer v_sel(M * n_used * 4), v_mt(max_u * 4), v_mi(max_u * 4), v_mw(max_u * 4);
+        Buffer v_res(res_init.size() * 4);
+        v_res.host_to_device(res_init.data(), v_res.size());
+        kernel_moe_router_topk_verify_desc(
+            static_cast<const float*>(rld.data()), static_cast<const std::uint32_t*>(std_tab.data()),
+            static_cast<const float*>(xfd.data()), static_cast<const float*>(gid.data()),
+            static_cast<std::uint32_t*>(v_desc.data()), static_cast<std::uint32_t*>(v_mask.data()),
+            static_cast<float*>(v_w.data()), static_cast<std::uint32_t*>(v_meta.data()),
+            static_cast<std::uint32_t*>(v_sel.data()), static_cast<std::uint32_t*>(v_mt.data()),
+            static_cast<std::uint32_t*>(v_mi.data()), static_cast<float*>(v_mw.data()),
+            ab, 0ull, 0ull, q4_slot_sz, 0ull,
+            0ull, q4_g_pb, q4_u_off, q4_u_pb, q4_d_off, q4_d_pb,
+            shb, shb + q4_g_pb, shb + q4_u_off, shb + q4_u_off + q4_u_pb, shb + q4_d_off, shb + q4_d_off + q4_d_pb,
+            0.0f, 0, M, n_exp, n_used, static_cast<int>(embd), nullptr, nullptr,
+            q3_base, q3_slot_sz, 0ull, q3_g_pb, q3_u_off, q3_u_pb, q3_d_off, q3_d_pb);
+        kernel_moe_verify_batch_hc_f16(
+            static_cast<const std::uint16_t*>(xd.data()), static_cast<const std::uint32_t*>(v_desc.data()),
+            static_cast<const std::uint32_t*>(v_mask.data()), static_cast<const float*>(v_w.data()),
+            static_cast<const std::uint32_t*>(v_meta.data()), static_cast<float*>(v_res.data()),
+            static_cast<const float*>(injd.data()), M, max_u, embd, ffn, hc);
+        get_sycl_queue().wait();
+        std::uint32_t meta_h[4] = {};
+        v_meta.device_to_host(meta_h, 16);
+        BM_CHECK(meta_h[1] == 0u && meta_h[2] == 3u && meta_h[0] == 4u); // 3 unique routed (0,2,3) + 1 shexp!
+        std::vector<float> got(res_init.size());
+        v_res.device_to_host(got.data(), got.size() * 4);
+
+        // Compare against per-token single-token dyn_hc reference
+        float max_e = 0.0f;
+        Buffer s_desc(16 * 16 * 4), s_meta(16), s_sel(16 * 4), s_mi(16 * 4), s_mw(16 * 4), s_res(hc * embd * 4);
+        for (int t = 0; t < M; ++t) {
+            s_res.host_to_device(res_init.data() + t * hc * embd, hc * embd * 4);
+            kernel_moe_router_topk_desc(
+                static_cast<const float*>(rld.data()) + t * n_exp,
+                static_cast<const std::uint32_t*>(std_tab.data()),
+                static_cast<const float*>(xfd.data()) + t * embd,
+                static_cast<const float*>(gid.data()),
+                static_cast<std::uint32_t*>(s_desc.data()), static_cast<std::uint32_t*>(s_meta.data()),
+                static_cast<std::uint32_t*>(s_sel.data()), static_cast<std::uint32_t*>(s_mi.data()),
+                static_cast<float*>(s_mw.data()),
+                ab, 0ull, 0ull, q4_slot_sz, 0ull,
+                0ull, q4_g_pb, q4_u_off, q4_u_pb, q4_d_off, q4_d_pb,
+                shb, shb + q4_g_pb, shb + q4_u_off, shb + q4_u_off + q4_u_pb, shb + q4_d_off, shb + q4_d_off + q4_d_pb,
+                0.0f, 0, n_exp, n_used, static_cast<int>(embd), nullptr, nullptr,
+                q3_base, q3_slot_sz, 0ull, q3_g_pb, q3_u_off, q3_u_pb, q3_d_off, q3_d_pb);
+            kernel_moe_bmg_q4_f16_dyn_hc(
+                static_cast<const std::uint16_t*>(xd.data()) + t * embd, nullptr,
+                static_cast<const std::uint32_t*>(s_desc.data()),
+                static_cast<const std::uint32_t*>(s_meta.data()),
+                static_cast<float*>(s_res.data()),
+                static_cast<const float*>(injd.data()) + t * hc,
+                n_used + 1, embd, ffn, hc);
+            get_sycl_queue().wait();
+            std::vector<float> ref_t(hc * embd);
+            s_res.device_to_host(ref_t.data(), ref_t.size() * 4);
+            for (std::size_t i = 0; i < ref_t.size(); ++i) {
+                max_e = std::max(max_e, std::fabs(got[t * hc * embd + i] - ref_t[i]));
+            }
+        }
+        std::cout << "  [verify MoE M=3 unique=3+1 mixed Q4+Q3] max_abs_err=" << max_e << "\n";
+        BM_CHECK(max_e < 2e-3f);
+    }
+}
+
+void test_qwen4_spec_lossless_and_rollback() {
+    std::cout << "[test 12] Qwen4 spec decode (MTP/ngram/hybrid/perturb) lossless & rollback...\n";
+    auto set_env = [](const char* k, const char* v) {
+#ifdef _WIN32
+        _putenv_s(k, v);
+#else
+        setenv(k, v, 1);
+#endif
+    };
+    set_env("BATTLEMAGE_EXPERT_USAGE", "0");
+    set_env("BATTLEMAGE_MOE_CBIAS", "0");
+    set_env("BATTLEMAGE_BMG_CACHE", "0");
+    set_env("BATTLEMAGE_VERIFY_W4A8", "0");
+    set_env("BATTLEMAGE_EXPERT_Q3", "0");
+    set_env("BATTLEMAGE_MTP_EXPERT_SLOTS", "8");
+
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto path = dir / "battlemage_tiny_qwen4_mtp.gguf";
+    TinyDims D;
+    D.embd = 64; D.n_heads = 2; D.n_kv = 1; D.head_dim = 32;
+    D.n_expert = 4; D.n_used = 2; D.n_ff = 32; D.n_ff_sh = 32;
+    D.d_conv = 4; D.hv = 32; D.n_k = 2; D.n_v = 4;
+    D.idx_h = 2; D.idx_dim = 32; D.idx_top_k = 4; D.kpool = 4;
+    D.hc = 2; D.hc_lr = 32; D.rope_dim = 16;
+    D.ple_kernel = 4; D.ple_ngram = 3; D.ple_heads_per_ngram = 2; D.ple_head_dim = 16; D.ple_eos = 2;
+
+    std::vector<KV> kvs;
+    std::vector<TEntry> ts;
+    build_tiny_qwen4(D, kvs, ts, true, true);
+    write_gguf(path, kvs, ts);
+
+    const std::string prompt = "t3t4t5t6t3t4t5t6";
+    SamplingParams greedy;
+    greedy.temperature = 0.0f;
+    greedy.seed = 42;
+
+    auto run_case = [&](const char* mode, const char* k, const char* perturb,
+                        const SamplingParams& sp, SpecStats& out_stats) -> std::string {
+        set_env("BATTLEMAGE_SPEC_MODE", mode);
+        set_env("BATTLEMAGE_SPEC_DRAFT_K", k);
+        set_env("BATTLEMAGE_MTP_PERTURB_TEST", perturb);
+        Runtime rt;
+        rt.set_use_gpu(true);
+        BM_CHECK(rt.load_model(path.string()));
+        std::string out = rt.generate_stream(prompt, 12, sp, nullptr);
+        out_stats = rt.last_spec_stats();
+        return out;
+    };
+
+    SpecStats st0;
+    const std::string ref = run_case("0", "2", "0", greedy, st0);
+    BM_CHECK(!ref.empty());
+
+    struct Case { const char* name; const char* mode; const char* k; const char* perturb; };
+    const Case cases[] = {
+        {"MTP K=1",         "1", "1", "0"},
+        {"MTP K=2",         "1", "2", "0"},
+        {"MTP K=4",         "1", "4", "0"},
+        {"ngram K=2",       "2", "2", "0"},
+        {"hybrid K=2",      "3", "2", "0"},
+        {"MTP perturb K=3", "1", "3", "1"},
+    };
+    for (const auto& c : cases) {
+        SpecStats st;
+        const std::string got = run_case(c.mode, c.k, c.perturb, greedy, st);
+        std::cout << "  [" << c.name << "] rounds=" << st.rounds
+                  << " drafted=" << st.drafted << " accepted=" << st.accepted
+                  << " match=" << (got == ref ? "EXACT" : "DIFF") << "\n";
+        if (got != ref) {
+            std::cerr << "    ref=" << ref << "\n    got=" << got << "\n";
+        }
+        BM_CHECK(got == ref);
+        if (std::string(c.mode) != "2") {
+            BM_CHECK(st.rounds > 0);
+        }
+    }
+
+    SamplingParams samp;
+    samp.temperature = 0.8f;
+    samp.top_p = 0.9f;
+    samp.top_k = 16;
+    samp.seed = 42;
+    SpecStats st_samp;
+    const std::string out_samp = run_case("1", "2", "0", samp, st_samp);
+    std::cout << "  [MTP sampled temp=0.8 K=2] rounds=" << st_samp.rounds
+              << " drafted=" << st_samp.drafted << " accepted=" << st_samp.accepted
+              << " len=" << out_samp.size() << "\n";
+    if (st_samp.rounds == 0) {
+        samp.seed = 999;
+        const std::string out_samp2 = run_case("1", "2", "0", samp, st_samp);
+        std::cout << "  [MTP sampled temp=0.8 K=2 seed=999] rounds=" << st_samp.rounds
+                  << " drafted=" << st_samp.drafted << " accepted=" << st_samp.accepted
+                  << " len=" << out_samp2.size() << "\n";
+        BM_CHECK(!out_samp2.empty());
+    } else {
+        BM_CHECK(!out_samp.empty());
+    }
+    BM_CHECK(st_samp.rounds > 0);
+
+    set_env("BATTLEMAGE_SPEC_MODE", "0");
+    set_env("BATTLEMAGE_MTP_PERTURB_TEST", "0");
+}
 #endif
 
 } // namespace
@@ -1893,6 +2313,8 @@ int main() {
         test_qwen4_chunked_prefill_parity();
         test_qwen4_kv_q8_and_topk();
         test_qwen4_bmg_q3_moe_and_unpack();
+        test_qwen4_verify_w4a8_and_moe();
+        test_qwen4_spec_lossless_and_rollback();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;

@@ -570,12 +570,14 @@ void kernel_gdn_norm_gate_batch_f16(const float* oh, const float* z_base, int z_
 
 void kernel_qsa_copy_idx_raw(const float* idx_kraw, float* idx_raw_cache,
                              int M, std::size_t pos0, int idx_dim,
-                             std::size_t idx_raw_ring_tok = 0);
+                             std::size_t idx_raw_ring_tok = 0,
+                             const std::int64_t* pos0_dev = nullptr);
 void kernel_qsa_pool_batch_f32(const float* idx_raw_cache, float* idx_pool_cache,
                                const float* idx_k_norm,
                                std::size_t pos0, int M, int idx_dim, int kpool,
                                int rope_dim, float rope_theta, float rms_eps,
-                               std::size_t idx_raw_ring_tok = 0);
+                               std::size_t idx_raw_ring_tok = 0,
+                               const std::int64_t* pos0_dev = nullptr);
 void kernel_qsa_norm_rope_batch_f32(const float* idx_q_raw, float* idx_q_norm_out,
                                     const float* qgate, float* qnorm_q, float* gate_q,
                                     const float* kcur, float* knorm_k,
@@ -584,18 +586,21 @@ void kernel_qsa_norm_rope_batch_f32(const float* idx_q_raw, float* idx_q_norm_ou
                                     int M, std::size_t pos0,
                                     int n_heads, int n_kv, int hd,
                                     int idx_h, int idx_dim, int rope_dim,
-                                    float rope_theta, float rms_eps);
+                                    float rope_theta, float rms_eps,
+                                    const std::int64_t* pos0_dev = nullptr);
 void kernel_qsa_index_topk_mask_batch_f32(const float* idx_q_norm, const float* idx_pool_cache,
                                           std::uint8_t* keep_mask_out, float* scores_scratch,
                                           int M, std::size_t pos0,
                                           std::size_t max_tok, std::size_t max_pool,
-                                          int idx_h, int idx_dim, int kpool, int top_k);
+                                          int idx_h, int idx_dim, int kpool, int top_k,
+                                          const std::int64_t* pos0_dev = nullptr);
 void kernel_qsa_attention_batch_f32(float* kcache, float* vcache, std::size_t max_tok,
                                     const float* q_norm, const float* k_new, const float* v_new,
                                     const float* gate_q, const std::uint8_t* keep_mask,
                                     std::uint16_t* out_gated_f16,
                                     int M, std::size_t pos0,
-                                    int n_heads, int n_kv, int hd);
+                                    int n_heads, int n_kv, int hd,
+                                    const std::int64_t* pos0_dev = nullptr);
 // Phase C (v1.0.0): Quantized QSA KV-Q8 batch append + attention.
 // k_code/v_code: [max_tok, kv_dim] int8; k_scale/v_scale: [max_tok, n_kv * (hd/G)] fp16.
 void kernel_qsa_attention_batch_q8(std::int8_t* k_code, std::int8_t* v_code,
@@ -605,7 +610,8 @@ void kernel_qsa_attention_batch_q8(std::int8_t* k_code, std::int8_t* v_code,
                                    const float* gate_q, const std::uint8_t* keep_mask,
                                    std::uint16_t* out_gated_f16,
                                    int M, std::size_t pos0,
-                                   int n_heads, int n_kv, int hd);
+                                   int n_heads, int n_kv, int hd,
+                                   const std::int64_t* pos0_dev = nullptr);
 void kernel_qsa_attention_step_q8(std::int8_t* k_code, std::int8_t* v_code,
                                   std::uint16_t* k_scale, std::uint16_t* v_scale,
                                   std::size_t max_tok,
@@ -674,5 +680,70 @@ void kernel_moe_accum_batch_f32(const float* down_rows,
 
 void kernel_cast_f32_to_f16(const float* src, std::uint16_t* dst, std::size_t n);
 void kernel_cast_f16_to_f32(const std::uint16_t* src, float* dst, std::size_t n);
+
+// ----- Phase D (v1.0.5): Native blk.40 MTP & low-M speculative verify kernels -----
+// Builds [M * hc, 2 * embd] FP16 input for blk.40.nextn.eh_proj:
+//   e_norm[t] = RMSNorm(tok_embd[t], w_enorm, embd, eps)
+//   h_norm[t] = RMSNorm(h_in[t], w_hnorm, hc * embd, eps)   (single RMS over all hc*embd)
+//   eh_out[(t*hc + s)*(2*embd) + 0..embd-1] = fp16(e_norm[t])
+//   eh_out[(t*hc + s)*(2*embd) + embd..2*embd-1] = fp16(h_norm[t, s*embd..])
+void kernel_mtp_eh_input_f32_f16(const float* tok_embd,
+                                 const float* h_in,
+                                 const float* w_enorm,
+                                 const float* w_hnorm,
+                                 std::uint16_t* eh_out_f16,
+                                 int M, int hc, int embd, float eps);
+
+// Batched greedy argmax: writes out_ids_dev[t] = argmax(logits[t * vocab .. (t+1) * vocab]).
+void kernel_argmax_f32_batch(const float* logits, std::int32_t* out_ids_dev,
+                             int M, std::size_t vocab);
+
+// Deduplicated MoE router + descriptor builder for low-M (M <= 8) speculative verify.
+// Deduplicates resident experts (VRAM Q4 / bit-30 Q3 / bit-31 spill) across all M tokens
+// and emits per-expert token bitmasks + per-token weights so Phase 1/2 load each weight once.
+void kernel_moe_router_topk_verify_desc(const float* logits,
+                                        const std::uint32_t* slot_table,
+                                        const float* x_f32,
+                                        const float* gate_inp,
+                                        std::uint32_t* desc_out,
+                                        std::uint32_t* exp_tok_mask,
+                                        float* exp_tok_w,
+                                        std::uint32_t* out_meta_dev,
+                                        std::uint32_t* out_sel_ids,
+                                        std::uint32_t* out_miss_tok,
+                                        std::uint32_t* out_miss_ids,
+                                        float* out_miss_w,
+                                        std::uint64_t vram_arena_base,
+                                        std::uint64_t spill_base,
+                                        std::uint64_t layer_base_off,
+                                        std::uint64_t slot_size,
+                                        std::uint64_t spill_slot_size,
+                                        std::uint64_t g_off, std::uint64_t g_pb,
+                                        std::uint64_t u_off, std::uint64_t u_pb,
+                                        std::uint64_t d_off, std::uint64_t d_pb,
+                                        std::uint64_t sh_gp, std::uint64_t sh_gs,
+                                        std::uint64_t sh_up, std::uint64_t sh_us,
+                                        std::uint64_t sh_dp, std::uint64_t sh_ds,
+                                        float lam, int prot,
+                                        int M, std::uint32_t n_exp, std::uint32_t n_used, int embd,
+                                        std::uint32_t* miss_flag_host = nullptr,
+                                        std::uint32_t* meta_host_out = nullptr,
+                                        std::uint64_t q3_layer_base_off = 0,
+                                        std::uint64_t q3_slot_size = 0,
+                                        std::uint64_t q3_g_off = 0, std::uint64_t q3_g_pb = 0,
+                                        std::uint64_t q3_u_off = 0, std::uint64_t q3_u_pb = 0,
+                                        std::uint64_t q3_d_off = 0, std::uint64_t q3_d_pb = 0);
+
+// Low-M (M <= 8) deduplicated MoE verify kernel (Q4 + Q3 + shared expert, fused HC combine).
+// Loads each unique expert's weights once across all active tokens in exp_tok_mask[ei].
+void kernel_moe_verify_batch_hc_f16(const std::uint16_t* x_f16,
+                                    const std::uint32_t* desc,
+                                    const std::uint32_t* exp_tok_mask,
+                                    const float* exp_tok_w,
+                                    const std::uint32_t* n_exp_dev,
+                                    float* res_hc,
+                                    const float* inject,
+                                    int M, std::size_t max_exp,
+                                    std::size_t embd, std::size_t ffn, int hc);
 
 } // namespace battlemage

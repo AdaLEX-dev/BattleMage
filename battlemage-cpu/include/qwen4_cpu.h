@@ -316,6 +316,33 @@ public:
     virtual void add_prefill_ple_rows_ms(double /*ms*/) {}
     virtual void add_prefill_wall_ms(double /*ms*/) {}
     virtual void drain_promotions() {}
+
+    // Phase D (v1.0.5): Native blk.40 MTP & low-M speculative verify hooks.
+    virtual bool has_mtp() const { return false; }
+    virtual int spec_mode() const { return 0; }
+    virtual int spec_draft_k() const { return 2; }
+    virtual std::int64_t mtp_kv_len() const { return 0; }
+    virtual bool mtp_prefill_catchup(const std::vector<std::int32_t>& /*tokens*/,
+                                     std::int64_t /*pos0*/, int /*N*/) { return false; }
+    virtual bool mtp_draft_step(const std::vector<std::int32_t>& /*catchup_tokens*/,
+                                int /*n_catchup_from_verify*/,
+                                std::int32_t /*draft_in_tok*/,
+                                std::int64_t /*pos0*/,
+                                bool /*use_last_mtp_h*/,
+                                bool /*want_logits*/,
+                                std::int32_t& /*out_tok*/,
+                                std::vector<float>* /*out_logits*/) { return false; }
+    virtual bool verify_trunk_batch(const std::vector<std::int32_t>& /*tokens*/,
+                                    std::int64_t /*pos0*/,
+                                    const std::vector<std::int64_t>& /*ple_rows_all*/,
+                                    bool /*want_argmax*/,
+                                    std::vector<std::int32_t>& /*out_argmax*/,
+                                    std::vector<float>* /*out_logits*/) { return false; }
+    virtual bool verify_commit_accept(int /*accepted_idx*/, int /*M*/, std::int64_t /*pos0*/) {
+        return false;
+    }
+    virtual void mtp_sync_last_trunk_h(std::int64_t /*pos*/) {}
+    virtual void mtp_reset_state() {}
 };
 
 // Complete CPU reference implementation for Qwen4 (qwen4exp) inference:
@@ -369,6 +396,28 @@ public:
     void get_backend_subprofile(Qwen4Subprofile& out) const;
     void reset_backend_subprofile();
     void drain_backend_promotions();
+
+    // Phase D (v1.0.5): Native blk.40 MTP & speculative verification helpers.
+    bool has_mtp() const;
+    int spec_mode() const;
+    int spec_draft_k() const;
+    std::int64_t mtp_kv_len() const;
+    bool mtp_draft_step(const std::vector<std::int32_t>& catchup_tokens,
+                        int n_catchup_from_verify,
+                        std::int32_t draft_in_tok,
+                        std::int64_t pos0,
+                        bool use_last_mtp_h,
+                        bool want_logits,
+                        std::int32_t& out_tok,
+                        std::vector<float>* out_logits);
+    bool forward_verify_batch(int seq_id,
+                              const std::vector<std::int32_t>& tokens,
+                              bool want_argmax,
+                              std::vector<std::int32_t>& out_argmax,
+                              std::vector<float>* out_logits);
+    bool commit_verify_accept(int seq_id,
+                              const std::vector<std::int32_t>& tokens,
+                              int accepted_idx);
 
 private:
     struct LayerWeights;

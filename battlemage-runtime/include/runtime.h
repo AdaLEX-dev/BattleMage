@@ -38,6 +38,17 @@ inline const char* quant_mode_name(QuantMode mode) {
     return "Unknown";
 }
 
+struct SpecStats {
+    std::size_t rounds = 0;
+    std::size_t drafted = 0;
+    std::size_t accepted = 0;
+    std::size_t ngram_rounds = 0;
+    std::size_t ngram_accepted = 0;
+    std::size_t mtp_rounds = 0;
+    std::size_t mtp_accepted = 0;
+    std::size_t mtp_paused_tokens = 0;
+};
+
 struct BatchStepInput {
     std::vector<int> seq_ids;
     std::vector<std::vector<std::int32_t>> token_chunks;
@@ -136,6 +147,7 @@ public:
     std::size_t last_decode_tokens() const { return last_decode_tokens_; }
     std::size_t last_prompt_tokens() const { return last_prompt_tokens_; }
     const std::vector<double>& last_decode_step_ms() const { return last_decode_step_ms_; }
+    const SpecStats& last_spec_stats() const { return last_spec_stats_; }
     bool get_qwen4_stats(Qwen4BackendStats& out) const;
     bool get_qwen4_subprofile(Qwen4Subprofile& out) const;
     void drain_backend_promotions();
@@ -185,6 +197,7 @@ private:
     std::size_t last_decode_tokens_ = 0;
     std::size_t last_prompt_tokens_ = 0;
     std::vector<double> last_decode_step_ms_;
+    SpecStats last_spec_stats_;
 
     bool ensure_gpu_weights();
     bool ensure_kv_cache();

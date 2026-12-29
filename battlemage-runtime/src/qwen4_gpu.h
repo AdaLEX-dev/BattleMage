@@ -177,6 +177,31 @@ public:
     bool prefill_full_layer_moe(int il, int N, const float* hc_ffn_norm, float lam, int prot) override;
     bool prefill_full_end(int N, int hc, int embd, std::vector<float>& last_logits) override;
 
+    // Phase D (v1.0.5): Native blk.40 MTP & low-M speculative verify.
+    bool has_mtp() const override;
+    int spec_mode() const override;
+    int spec_draft_k() const override;
+    std::int64_t mtp_kv_len() const override;
+    bool mtp_prefill_catchup(const std::vector<std::int32_t>& tokens,
+                             std::int64_t pos0, int N) override;
+    bool mtp_draft_step(const std::vector<std::int32_t>& catchup_tokens,
+                        int n_catchup_from_verify,
+                        std::int32_t draft_in_tok,
+                        std::int64_t pos0,
+                        bool use_last_mtp_h,
+                        bool want_logits,
+                        std::int32_t& out_tok,
+                        std::vector<float>* out_logits) override;
+    bool verify_trunk_batch(const std::vector<std::int32_t>& tokens,
+                            std::int64_t pos0,
+                            const std::vector<std::int64_t>& ple_rows_all,
+                            bool want_argmax,
+                            std::vector<std::int32_t>& out_argmax,
+                            std::vector<float>* out_logits) override;
+    bool verify_commit_accept(int accepted_idx, int M, std::int64_t pos0) override;
+    void mtp_sync_last_trunk_h(std::int64_t pos) override;
+    void mtp_reset_state() override;
+
     std::size_t resident_bytes() const;
     std::size_t expert_cache_bytes() const;
     std::size_t expert_misses() const;

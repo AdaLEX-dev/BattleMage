@@ -1259,16 +1259,20 @@ void kernel_gdn_norm_gate_batch_f16(const float* oh, const float* z_base, int z_
 }
 void kernel_qsa_copy_idx_raw(const float* idx_kraw, float* idx_raw_cache,
                              int M, std::size_t pos0, int idx_dim,
-                             std::size_t idx_raw_ring_tok) {
-    (void)idx_kraw; (void)idx_raw_cache; (void)M; (void)pos0; (void)idx_dim; (void)idx_raw_ring_tok;
+                             std::size_t idx_raw_ring_tok,
+                             const std::int64_t* pos0_dev) {
+    (void)idx_kraw; (void)idx_raw_cache; (void)M; (void)pos0; (void)idx_dim;
+    (void)idx_raw_ring_tok; (void)pos0_dev;
 }
 void kernel_qsa_pool_batch_f32(const float* idx_raw_cache, float* idx_pool_cache,
                                const float* idx_k_norm,
                                std::size_t pos0, int M, int idx_dim, int kpool,
                                int rope_dim, float rope_theta, float rms_eps,
-                               std::size_t idx_raw_ring_tok) {
+                               std::size_t idx_raw_ring_tok,
+                               const std::int64_t* pos0_dev) {
     (void)idx_raw_cache; (void)idx_pool_cache; (void)idx_k_norm; (void)pos0; (void)M;
-    (void)idx_dim; (void)kpool; (void)rope_dim; (void)rope_theta; (void)rms_eps; (void)idx_raw_ring_tok;
+    (void)idx_dim; (void)kpool; (void)rope_dim; (void)rope_theta; (void)rms_eps;
+    (void)idx_raw_ring_tok; (void)pos0_dev;
 }
 void kernel_qsa_norm_rope_batch_f32(const float* idx_q_raw, float* idx_q_norm_out,
                                     const float* qgate, float* qnorm_q, float* gate_q,
@@ -1278,30 +1282,33 @@ void kernel_qsa_norm_rope_batch_f32(const float* idx_q_raw, float* idx_q_norm_ou
                                     int M, std::size_t pos0,
                                     int n_heads, int n_kv, int hd,
                                     int idx_h, int idx_dim, int rope_dim,
-                                    float rope_theta, float rms_eps) {
+                                    float rope_theta, float rms_eps,
+                                    const std::int64_t* pos0_dev) {
     (void)idx_q_raw; (void)idx_q_norm_out; (void)qgate; (void)qnorm_q; (void)gate_q;
     (void)kcur; (void)knorm_k; (void)idx_q_norm_w; (void)attn_q_norm; (void)attn_k_norm;
     (void)M; (void)pos0; (void)n_heads; (void)n_kv; (void)hd; (void)idx_h; (void)idx_dim;
-    (void)rope_dim; (void)rope_theta; (void)rms_eps;
+    (void)rope_dim; (void)rope_theta; (void)rms_eps; (void)pos0_dev;
 }
 void kernel_qsa_index_topk_mask_batch_f32(const float* idx_q_norm, const float* idx_pool_cache,
                                           std::uint8_t* keep_mask_out, float* scores_scratch,
                                           int M, std::size_t pos0,
                                           std::size_t max_tok, std::size_t max_pool,
-                                          int idx_h, int idx_dim, int kpool, int top_k) {
+                                          int idx_h, int idx_dim, int kpool, int top_k,
+                                          const std::int64_t* pos0_dev) {
     (void)idx_q_norm; (void)idx_pool_cache; (void)keep_mask_out; (void)scores_scratch;
     (void)M; (void)pos0; (void)max_tok; (void)max_pool; (void)idx_h; (void)idx_dim;
-    (void)kpool; (void)top_k;
+    (void)kpool; (void)top_k; (void)pos0_dev;
 }
 void kernel_qsa_attention_batch_f32(float* kcache, float* vcache, std::size_t max_tok,
                                     const float* q_norm, const float* k_new, const float* v_new,
                                     const float* gate_q, const std::uint8_t* keep_mask,
                                     std::uint16_t* out_gated_f16,
                                     int M, std::size_t pos0,
-                                    int n_heads, int n_kv, int hd) {
+                                    int n_heads, int n_kv, int hd,
+                                    const std::int64_t* pos0_dev) {
     (void)kcache; (void)vcache; (void)max_tok; (void)q_norm; (void)k_new; (void)v_new;
     (void)gate_q; (void)keep_mask; (void)out_gated_f16; (void)M; (void)pos0;
-    (void)n_heads; (void)n_kv; (void)hd;
+    (void)n_heads; (void)n_kv; (void)hd; (void)pos0_dev;
 }
 
 void kernel_qsa_attention_batch_q8(std::int8_t* k_code, std::int8_t* v_code,
@@ -1311,10 +1318,11 @@ void kernel_qsa_attention_batch_q8(std::int8_t* k_code, std::int8_t* v_code,
                                    const float* gate_q, const std::uint8_t* keep_mask,
                                    std::uint16_t* out_gated_f16,
                                    int M, std::size_t pos0,
-                                   int n_heads, int n_kv, int hd) {
+                                   int n_heads, int n_kv, int hd,
+                                   const std::int64_t* pos0_dev) {
     (void)k_code; (void)v_code; (void)k_scale; (void)v_scale; (void)max_tok;
     (void)q_norm; (void)k_new; (void)v_new; (void)gate_q; (void)keep_mask;
-    (void)out_gated_f16; (void)M; (void)pos0; (void)n_heads; (void)n_kv; (void)hd;
+    (void)out_gated_f16; (void)M; (void)pos0; (void)n_heads; (void)n_kv; (void)hd; (void)pos0_dev;
 }
 
 void kernel_qsa_attention_step_q8(std::int8_t* k_code, std::int8_t* v_code,
@@ -1420,6 +1428,78 @@ void kernel_qsa_attention_step_f32(float* kcache, float* vcache, std::size_t max
     (void)kcache; (void)vcache; (void)max_tok; (void)q_norm; (void)k_new; (void)v_new;
     (void)gate_q; (void)keep_mask; (void)out_gated; (void)pos;
     (void)n_heads; (void)n_kv; (void)hd; (void)out_gated_f16; (void)pos_dev;
+}
+
+void kernel_mtp_eh_input_f32_f16(const float* tok_embd,
+                                 const float* h_in,
+                                 const float* w_enorm,
+                                 const float* w_hnorm,
+                                 std::uint16_t* eh_out_f16,
+                                 int M, int hc, int embd, float eps) {
+    (void)tok_embd; (void)h_in; (void)w_enorm; (void)w_hnorm; (void)eh_out_f16;
+    (void)M; (void)hc; (void)embd; (void)eps;
+}
+
+void kernel_argmax_f32_batch(const float* logits, std::int32_t* out_ids_dev,
+                             int M, std::size_t vocab) {
+    (void)logits; (void)out_ids_dev; (void)M; (void)vocab;
+}
+
+void kernel_moe_router_topk_verify_desc(const float* logits,
+                                        const std::uint32_t* slot_table,
+                                        const float* x_f32,
+                                        const float* gate_inp,
+                                        std::uint32_t* desc_out,
+                                        std::uint32_t* exp_tok_mask,
+                                        float* exp_tok_w,
+                                        std::uint32_t* out_meta_dev,
+                                        std::uint32_t* out_sel_ids,
+                                        std::uint32_t* out_miss_tok,
+                                        std::uint32_t* out_miss_ids,
+                                        float* out_miss_w,
+                                        std::uint64_t vram_arena_base,
+                                        std::uint64_t spill_base,
+                                        std::uint64_t layer_base_off,
+                                        std::uint64_t slot_size,
+                                        std::uint64_t spill_slot_size,
+                                        std::uint64_t g_off, std::uint64_t g_pb,
+                                        std::uint64_t u_off, std::uint64_t u_pb,
+                                        std::uint64_t d_off, std::uint64_t d_pb,
+                                        std::uint64_t sh_gp, std::uint64_t sh_gs,
+                                        std::uint64_t sh_up, std::uint64_t sh_us,
+                                        std::uint64_t sh_dp, std::uint64_t sh_ds,
+                                        float lam, int prot,
+                                        int M, std::uint32_t n_exp, std::uint32_t n_used, int embd,
+                                        std::uint32_t* miss_flag_host,
+                                        std::uint32_t* meta_host_out,
+                                        std::uint64_t q3_layer_base_off,
+                                        std::uint64_t q3_slot_size,
+                                        std::uint64_t q3_g_off, std::uint64_t q3_g_pb,
+                                        std::uint64_t q3_u_off, std::uint64_t q3_u_pb,
+                                        std::uint64_t q3_d_off, std::uint64_t q3_d_pb) {
+    (void)logits; (void)slot_table; (void)x_f32; (void)gate_inp;
+    (void)desc_out; (void)exp_tok_mask; (void)exp_tok_w; (void)out_meta_dev;
+    (void)out_sel_ids; (void)out_miss_tok; (void)out_miss_ids; (void)out_miss_w;
+    (void)vram_arena_base; (void)spill_base; (void)layer_base_off; (void)slot_size; (void)spill_slot_size;
+    (void)g_off; (void)g_pb; (void)u_off; (void)u_pb; (void)d_off; (void)d_pb;
+    (void)sh_gp; (void)sh_gs; (void)sh_up; (void)sh_us; (void)sh_dp; (void)sh_ds;
+    (void)lam; (void)prot; (void)M; (void)n_exp; (void)n_used; (void)embd;
+    (void)miss_flag_host; (void)meta_host_out;
+    (void)q3_layer_base_off; (void)q3_slot_size;
+    (void)q3_g_off; (void)q3_g_pb; (void)q3_u_off; (void)q3_u_pb; (void)q3_d_off; (void)q3_d_pb;
+}
+
+void kernel_moe_verify_batch_hc_f16(const std::uint16_t* x_f16,
+                                    const std::uint32_t* desc,
+                                    const std::uint32_t* exp_tok_mask,
+                                    const float* exp_tok_w,
+                                    const std::uint32_t* n_exp_dev,
+                                    float* res_hc,
+                                    const float* inject,
+                                    int M, std::size_t max_exp,
+                                    std::size_t embd, std::size_t ffn, int hc) {
+    (void)x_f16; (void)desc; (void)exp_tok_mask; (void)exp_tok_w; (void)n_exp_dev;
+    (void)res_hc; (void)inject; (void)M; (void)max_exp; (void)embd; (void)ffn; (void)hc;
 }
 
 } // namespace battlemage

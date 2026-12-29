@@ -16,6 +16,8 @@
 #include <initializer_list>
 #include <iomanip>
 #include <iostream>
+#include <numeric>
+#include <random>
 #include <vector>
 
 namespace battlemage {
@@ -1929,6 +1931,122 @@ bool Runtime::prefill_prompt(int seq_id, const std::vector<std::int32_t>& prompt
     return true;
 }
 
+std::vector<std::int32_t> suffix_ngram_draft(const std::vector<std::int32_t>& history,
+                                             int draft_k, int min_match = 3, int max_n = 8) {
+    std::vector<std::int32_t> out;
+    if (draft_k <= 0 || static_cast<int>(history.size()) <= min_match) return out;
+    const int len = static_cast<int>(history.size());
+    const int upper_n = std::min(max_n, len - 1);
+    for (int n = upper_n; n >= min_match; --n) {
+        for (int pos = len - n - 1; pos >= 0; --pos) {
+            bool match = true;
+            for (int k = 0; k < n; ++k) {
+                if (history[static_cast<std::size_t>(pos + k)] !=
+                    history[static_cast<std::size_t>(len - n + k)]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                const int avail = std::min(draft_k, len - (pos + n));
+                if (avail > 0) {
+                    out.reserve(static_cast<std::size_t>(avail));
+                    for (int d = 0; d < avail; ++d) {
+                        out.push_back(history[static_cast<std::size_t>(pos + n + d)]);
+                    }
+                    return out;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+void compute_target_probs(const float* logits, int vocab, const SamplingParams& params,
+                          std::vector<float>& probs) {
+    probs.assign(static_cast<std::size_t>(vocab), 0.0f);
+    if (vocab <= 0) return;
+    if (params.temperature <= 0.0f) {
+        int best = 0;
+        for (int i = 1; i < vocab; ++i) {
+            if (logits[i] > logits[best]) best = i;
+        }
+        probs[static_cast<std::size_t>(best)] = 1.0f;
+        return;
+    }
+    const float inv_t = 1.0f / params.temperature;
+    float mx = logits[0] * inv_t;
+    for (int i = 1; i < vocab; ++i) {
+        const float v = logits[i] * inv_t;
+        if (v > mx) mx = v;
+    }
+    double sum = 0.0;
+    for (int i = 0; i < vocab; ++i) {
+        const float e = std::exp(logits[i] * inv_t - mx);
+        probs[static_cast<std::size_t>(i)] = e;
+        sum += e;
+    }
+    if (sum <= 0.0) { probs[0] = 1.0f; return; }
+    const float inv_s = static_cast<float>(1.0 / sum);
+    for (int i = 0; i < vocab; ++i) probs[static_cast<std::size_t>(i)] *= inv_s;
+    if (params.top_k > 0 && params.top_k < vocab) {
+        std::vector<int> idx(static_cast<std::size_t>(vocab));
+        std::iota(idx.begin(), idx.end(), 0);
+        std::partial_sort(idx.begin(), idx.begin() + params.top_k, idx.end(),
+                          [&](int a, int b) { return probs[static_cast<std::size_t>(a)] > probs[static_cast<std::size_t>(b)]; });
+        std::vector<float> kept(static_cast<std::size_t>(vocab), 0.0f);
+        double ksum = 0.0;
+        for (int i = 0; i < params.top_k; ++i) {
+            const int id = idx[static_cast<std::size_t>(i)];
+            kept[static_cast<std::size_t>(id)] = probs[static_cast<std::size_t>(id)];
+            ksum += probs[static_cast<std::size_t>(id)];
+        }
+        if (ksum > 0.0) {
+            const float ik = static_cast<float>(1.0 / ksum);
+            for (int i = 0; i < params.top_k; ++i) {
+                kept[static_cast<std::size_t>(idx[static_cast<std::size_t>(i)])] *= ik;
+            }
+        }
+        probs.swap(kept);
+    }
+    if (params.top_p > 0.0f && params.top_p < 1.0f) {
+        std::vector<int> idx(static_cast<std::size_t>(vocab));
+        std::iota(idx.begin(), idx.end(), 0);
+        std::sort(idx.begin(), idx.end(),
+                  [&](int a, int b) { return probs[static_cast<std::size_t>(a)] > probs[static_cast<std::size_t>(b)]; });
+        std::vector<float> kept(static_cast<std::size_t>(vocab), 0.0f);
+        double cum = 0.0;
+        for (int i = 0; i < vocab; ++i) {
+            const int id = idx[static_cast<std::size_t>(i)];
+            const float pv = probs[static_cast<std::size_t>(id)];
+            if (pv <= 0.0f) break;
+            kept[static_cast<std::size_t>(id)] = pv;
+            cum += pv;
+            if (cum >= static_cast<double>(params.top_p)) break;
+        }
+        if (cum > 0.0) {
+            const float ic = static_cast<float>(1.0 / cum);
+            for (float& x : kept) x *= ic;
+        }
+        probs.swap(kept);
+    }
+}
+
+int sample_from_probs(const std::vector<float>& probs, std::mt19937& rng) {
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    const double r = u01(rng);
+    double cum = 0.0;
+    int last_nz = 0;
+    for (std::size_t i = 0; i < probs.size(); ++i) {
+        if (probs[i] > 0.0f) {
+            last_nz = static_cast<int>(i);
+            cum += probs[i];
+            if (r <= cum) return static_cast<int>(i);
+        }
+    }
+    return last_nz;
+}
+
 std::string Runtime::generate_stream(const std::string& prompt, int max_new_tokens,
                                      const SamplingParams& params,
                                      const std::function<void(const std::string&)>& on_text) {
@@ -1954,6 +2072,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
     last_prompt_tokens_ = tokens.size();
     last_decode_step_ms_.clear();
     last_decode_step_ms_.reserve(static_cast<std::size_t>(max_new_tokens));
+    last_spec_stats_ = SpecStats{};
     if (qwen4_engine_) qwen4_engine_->reset_backend_subprofile();
 
     const std::size_t shared = reuse_prefix_cache(seq_id, tokens);
@@ -1961,6 +2080,330 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
     std::vector<std::int32_t> step_tokens(
         tokens.begin() + static_cast<std::ptrdiff_t>(shared), tokens.end());
     SamplingParams cur_params = params;
+
+    const bool is_qwen4_gpu = (model_ && model_->is_qwen4() && qwen4_engine_ &&
+                               qwen4_engine_->has_backend() && using_gpu());
+    const int spec_mode = is_qwen4_gpu ? qwen4_engine_->spec_mode() : 0;
+    const int spec_k_cfg = is_qwen4_gpu ? std::clamp(qwen4_engine_->spec_draft_k(), 1, 4) : 1;
+
+    if (spec_mode > 0) {
+        // ---- Phase D (v1.0.5): Speculative Decode (MTP / suffix n-gram / hybrid) ----
+        const int eos_id = tokenizer_->eos_id();
+        std::mt19937 rng(static_cast<std::uint32_t>(params.seed));
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        const bool want_logits = (cur_params.temperature > 0.0f);
+        const int vocab = static_cast<int>(qwen4_engine_->config().vocab_size);
+
+        // Prefill + first emitted token via existing path.
+        int first_tok = -1;
+        {
+            const auto t0 = std::chrono::high_resolution_clock::now();
+            if (!want_logits) {
+                bool ok = true;
+                if (step_tokens.size() > 1) {
+                    std::vector<std::int32_t> prefix(step_tokens.begin(), step_tokens.end() - 1);
+                    ok = qwen4_engine_->forward_prefill_only(seq_id, prefix);
+                }
+                if (ok) {
+                    std::int32_t got = -1;
+                    ok = qwen4_engine_->forward_token_argmax(seq_id, step_tokens.back(), std::span<float>(), got);
+                    first_tok = got;
+                }
+                if (!ok || first_tok < 0) {
+                    std::cerr << "Runtime: qwen4 spec prefill failed\n";
+                    free_sequence(seq_id);
+                    return "";
+                }
+            } else {
+                BatchStepInput batch;
+                batch.seq_ids.push_back(seq_id);
+                batch.token_chunks.push_back(step_tokens);
+                std::vector<std::vector<float>> logits_per_seq;
+                if (!forward_batch_paged(batch, logits_per_seq) || logits_per_seq.empty()) {
+                    std::cerr << "Runtime: qwen4 spec prefill failed\n";
+                    free_sequence(seq_id);
+                    return "";
+                }
+                cur_params.seed = params.seed;
+                first_tok = sample_token(logits_per_seq[0].data(),
+                                         static_cast<int>(logits_per_seq[0].size()), cur_params);
+            }
+            const auto t1 = std::chrono::high_resolution_clock::now();
+            last_prefill_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+        if (shared < tokens.size()) commit_prefix_cache(seq_id, tokens);
+        if (first_tok == eos_id) {
+            free_sequence(seq_id);
+            return full_output;
+        }
+        std::string piece0 = tokenizer_->decode({first_tok}, true);
+        full_output += piece0;
+        if (on_text && !piece0.empty()) on_text(piece0);
+
+        std::vector<std::int32_t> history = tokens;
+        history.push_back(first_tok);
+        int emitted = 1;
+
+        // 16-round rolling acceptance guard for MTP.
+        std::size_t mtp_ring_d[16] = {};
+        std::size_t mtp_ring_a[16] = {};
+        std::size_t mtp_ring_n = 0;
+        int mtp_pause = 0;
+        std::vector<float> p_probs, q_probs, res_probs;
+
+        auto emit_one_ar = [&]() -> bool {
+            const auto st0 = std::chrono::high_resolution_clock::now();
+            int nt = -1;
+            if (!want_logits) {
+                std::int32_t got = -1;
+                if (!qwen4_engine_->forward_token_argmax(seq_id, history.back(), std::span<float>(), got) || got < 0) {
+                    return false;
+                }
+                nt = got;
+            } else {
+                BatchStepInput batch;
+                batch.seq_ids.push_back(seq_id);
+                batch.token_chunks.push_back({history.back()});
+                std::vector<std::vector<float>> logits_per_seq;
+                if (!forward_batch_paged(batch, logits_per_seq) || logits_per_seq.empty()) return false;
+                cur_params.seed = params.seed + emitted;
+                nt = sample_token(logits_per_seq[0].data(),
+                                  static_cast<int>(logits_per_seq[0].size()), cur_params);
+            }
+            const auto st1 = std::chrono::high_resolution_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(st1 - st0).count();
+            last_decode_ms_ += ms;
+            last_decode_step_ms_.push_back(ms);
+            ++last_decode_tokens_;
+            if (nt == eos_id) { emitted = max_new_tokens; return true; }
+            std::string piece = tokenizer_->decode({nt}, true);
+            full_output += piece;
+            if (on_text && !piece.empty()) on_text(piece);
+            history.push_back(nt);
+            ++emitted;
+            return true;
+        };
+
+        while (emitted < max_new_tokens) {
+            const int draft_k = std::min(spec_k_cfg, max_new_tokens - emitted - 1);
+            if (draft_k <= 0) {
+                if (!emit_one_ar()) break;
+                continue;
+            }
+
+            const auto st0 = std::chrono::high_resolution_clock::now();
+            const std::int64_t draft_pos = static_cast<std::int64_t>(history.size()) - 1;
+            std::vector<std::int32_t> drafts;
+            std::vector<std::vector<float>> q_logits;
+            bool used_ngram = false;
+            bool used_mtp = false;
+
+            if (spec_mode == 2 || spec_mode == 3) {
+                drafts = suffix_ngram_draft(history, draft_k, 3, 8);
+                if (!drafts.empty()) {
+                    used_ngram = true;
+                    // Keep the 64-slot MTP h ring fresh in hybrid mode.
+                    if (spec_mode == 3 && qwen4_engine_->has_mtp()) {
+                        const std::int64_t kv_len = qwen4_engine_->mtp_kv_len();
+                        if (draft_pos - kv_len >= 48) {
+                            std::vector<std::int32_t> cu(
+                                history.begin() + static_cast<std::ptrdiff_t>(kv_len),
+                                history.begin() + static_cast<std::ptrdiff_t>(draft_pos));
+                            std::int32_t dummy_tok = 0;
+                            qwen4_engine_->mtp_draft_step(cu, 0, history.back(), kv_len, false, false, dummy_tok, nullptr);
+                        }
+                    }
+                }
+            }
+
+            if (drafts.empty() && (spec_mode == 1 || spec_mode == 3) && qwen4_engine_->has_mtp()) {
+                if (mtp_pause > 0) {
+                    --mtp_pause;
+                    ++last_spec_stats_.mtp_paused_tokens;
+                } else {
+                    const std::int64_t kv_len = qwen4_engine_->mtp_kv_len();
+                    if (kv_len >= 0 && kv_len <= draft_pos) {
+                        std::vector<std::int32_t> cu;
+                        if (kv_len < draft_pos) {
+                            cu.assign(history.begin() + static_cast<std::ptrdiff_t>(kv_len),
+                                      history.begin() + static_cast<std::ptrdiff_t>(draft_pos));
+                        }
+                        drafts.reserve(static_cast<std::size_t>(draft_k));
+                        if (want_logits) q_logits.resize(static_cast<std::size_t>(draft_k));
+                        bool ok_d = true;
+                        std::int32_t d0 = -1;
+                        ok_d = qwen4_engine_->mtp_draft_step(
+                            cu, 0, history.back(), kv_len, false, want_logits, d0,
+                            want_logits ? &q_logits[0] : nullptr);
+                        if (ok_d && d0 >= 0) {
+                            if (want_logits && static_cast<int>(q_logits[0].size()) == vocab) {
+                                compute_target_probs(q_logits[0].data(), vocab, cur_params, q_probs);
+                                d0 = sample_from_probs(q_probs, rng);
+                            }
+                            drafts.push_back(d0);
+                            for (int d = 1; d < draft_k; ++d) {
+                                std::int32_t dj = -1;
+                                if (!qwen4_engine_->mtp_draft_step(
+                                        {}, 0, drafts.back(), draft_pos + d, true, want_logits, dj,
+                                        want_logits ? &q_logits[static_cast<std::size_t>(d)] : nullptr) || dj < 0) {
+                                    ok_d = false;
+                                    break;
+                                }
+                                if (want_logits && static_cast<int>(q_logits[static_cast<std::size_t>(d)].size()) == vocab) {
+                                    compute_target_probs(q_logits[static_cast<std::size_t>(d)].data(), vocab, cur_params, q_probs);
+                                    dj = sample_from_probs(q_probs, rng);
+                                }
+                                drafts.push_back(dj);
+                            }
+                        }
+                        if (ok_d && !drafts.empty()) {
+                            used_mtp = true;
+                        } else {
+                            drafts.clear();
+                        }
+                    }
+                }
+            }
+
+            if (drafts.empty()) {
+                if (!emit_one_ar()) break;
+                continue;
+            }
+
+            // Build verification batch [current_tok, draft_0, ..., draft_{k-1}].
+            std::vector<std::int32_t> v_tokens;
+            v_tokens.reserve(1 + drafts.size());
+            v_tokens.push_back(history.back());
+            for (std::int32_t dt : drafts) v_tokens.push_back(dt);
+
+            std::vector<std::int32_t> v_argmax;
+            std::vector<float> v_logits;
+            if (!qwen4_engine_->forward_verify_batch(
+                    seq_id, v_tokens, !want_logits, v_argmax, want_logits ? &v_logits : nullptr)) {
+                std::cerr << "Runtime: forward_verify_batch failed; falling back to AR\n";
+                if (!emit_one_ar()) break;
+                continue;
+            }
+
+            int n_acc = 0;
+            std::int32_t t_bonus = -1;
+            const int k_drafted = static_cast<int>(drafts.size());
+            if (!want_logits) {
+                while (n_acc < k_drafted && v_argmax[static_cast<std::size_t>(n_acc)] == drafts[static_cast<std::size_t>(n_acc)]) {
+                    ++n_acc;
+                }
+                t_bonus = v_argmax[static_cast<std::size_t>(n_acc)];
+            } else {
+                // Exact Leviathan/Chen rejection sampling.
+                bool rejected = false;
+                for (int j = 0; j < k_drafted; ++j) {
+                    const float* pl = v_logits.data() + static_cast<std::size_t>(j) * static_cast<std::size_t>(vocab);
+                    compute_target_probs(pl, vocab, cur_params, p_probs);
+                    const std::int32_t dj = drafts[static_cast<std::size_t>(j)];
+                    if (used_mtp && static_cast<std::size_t>(j) < q_logits.size() &&
+                        static_cast<int>(q_logits[static_cast<std::size_t>(j)].size()) == vocab) {
+                        compute_target_probs(q_logits[static_cast<std::size_t>(j)].data(), vocab, cur_params, q_probs);
+                    } else {
+                        q_probs.assign(static_cast<std::size_t>(vocab), 0.0f);
+                        if (dj >= 0 && dj < vocab) q_probs[static_cast<std::size_t>(dj)] = 1.0f;
+                    }
+                    const double pj = (dj >= 0 && dj < vocab) ? p_probs[static_cast<std::size_t>(dj)] : 0.0;
+                    const double qj = (dj >= 0 && dj < vocab) ? q_probs[static_cast<std::size_t>(dj)] : 0.0;
+                    const double alpha = (qj > 0.0) ? std::min(1.0, pj / qj) : 0.0;
+                    if (u01(rng) < alpha) {
+                        ++n_acc;
+                    } else {
+                        res_probs.assign(static_cast<std::size_t>(vocab), 0.0f);
+                        double rsum = 0.0;
+                        for (int v = 0; v < vocab; ++v) {
+                            const float d = p_probs[static_cast<std::size_t>(v)] - q_probs[static_cast<std::size_t>(v)];
+                            if (d > 0.0f) { res_probs[static_cast<std::size_t>(v)] = d; rsum += d; }
+                        }
+                        if (rsum > 0.0) {
+                            const float ir = static_cast<float>(1.0 / rsum);
+                            for (float& x : res_probs) x *= ir;
+                            t_bonus = sample_from_probs(res_probs, rng);
+                        } else {
+                            t_bonus = sample_from_probs(p_probs, rng);
+                        }
+                        rejected = true;
+                        break;
+                    }
+                }
+                if (!rejected) {
+                    const float* pl = v_logits.data() + static_cast<std::size_t>(k_drafted) * static_cast<std::size_t>(vocab);
+                    compute_target_probs(pl, vocab, cur_params, p_probs);
+                    t_bonus = sample_from_probs(p_probs, rng);
+                }
+            }
+
+            if (!qwen4_engine_->commit_verify_accept(seq_id, v_tokens, n_acc)) {
+                std::cerr << "Runtime: commit_verify_accept failed\n";
+                break;
+            }
+            const auto st1 = std::chrono::high_resolution_clock::now();
+            const double round_ms = std::chrono::duration<double, std::milli>(st1 - st0).count();
+
+            last_spec_stats_.rounds++;
+            last_spec_stats_.drafted += static_cast<std::size_t>(k_drafted);
+            last_spec_stats_.accepted += static_cast<std::size_t>(n_acc);
+            if (used_ngram) {
+                last_spec_stats_.ngram_rounds++;
+                last_spec_stats_.ngram_accepted += static_cast<std::size_t>(n_acc);
+            }
+            if (used_mtp) {
+                last_spec_stats_.mtp_rounds++;
+                last_spec_stats_.mtp_accepted += static_cast<std::size_t>(n_acc);
+                const std::size_t idx = mtp_ring_n & 15u;
+                mtp_ring_d[idx] = static_cast<std::size_t>(k_drafted);
+                mtp_ring_a[idx] = static_cast<std::size_t>(n_acc);
+                ++mtp_ring_n;
+                if (mtp_ring_n >= 16) {
+                    std::size_t sd = 0, sa = 0;
+                    for (int i = 0; i < 16; ++i) { sd += mtp_ring_d[i]; sa += mtp_ring_a[i]; }
+                    if (sd > 0 && static_cast<double>(sa) / static_cast<double>(sd) < 0.15) {
+                        mtp_pause = 32;
+                        mtp_ring_n = 0;
+                    }
+                }
+            }
+
+            int emitted_this = 0;
+            bool hit_eos = false;
+            for (int j = 0; j < n_acc && emitted < max_new_tokens; ++j) {
+                const std::int32_t tk = drafts[static_cast<std::size_t>(j)];
+                if (tk == eos_id) { hit_eos = true; break; }
+                std::string piece = tokenizer_->decode({tk}, true);
+                full_output += piece;
+                if (on_text && !piece.empty()) on_text(piece);
+                history.push_back(tk);
+                ++emitted;
+                ++emitted_this;
+            }
+            if (!hit_eos && emitted < max_new_tokens) {
+                if (t_bonus == eos_id) {
+                    hit_eos = true;
+                } else {
+                    std::string piece = tokenizer_->decode({t_bonus}, true);
+                    full_output += piece;
+                    if (on_text && !piece.empty()) on_text(piece);
+                    history.push_back(t_bonus);
+                    ++emitted;
+                    ++emitted_this;
+                }
+            }
+            last_decode_ms_ += round_ms;
+            if (emitted_this > 0) {
+                const double per_tok = round_ms / static_cast<double>(emitted_this);
+                for (int j = 0; j < emitted_this; ++j) last_decode_step_ms_.push_back(per_tok);
+                last_decode_tokens_ += static_cast<std::size_t>(emitted_this);
+            }
+            if (hit_eos) break;
+        }
+
+        free_sequence(seq_id);
+        return full_output;
+    }
 
     for (int i = 0; i < max_new_tokens; ++i) {
         const auto step_t0 = std::chrono::high_resolution_clock::now();

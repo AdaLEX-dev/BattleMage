@@ -2017,6 +2017,106 @@ void launch_w4a16_gate_up_swiglu_f16(sycl::queue& q,
 
 } // namespace
 
+namespace {
+template <int M_FIXED>
+void launch_linear_q4_low_m_f16_f32(sycl::queue& q,
+                                    const sycl::half* xh,
+                                    const std::uint32_t* w_packed,
+                                    const sycl::half* scales_h,
+                                    const float* bias,
+                                    float* y,
+                                    std::size_t in_features,
+                                    std::size_t out_features) {
+    constexpr std::size_t SG_SIZE = 16;
+    const std::size_t num_groups = in_features / 32;
+    const std::size_t pairs_per_wg = (out_features >= 2048) ? 8u : 4u;
+    const std::size_t local_size = SG_SIZE * pairs_per_wg;
+    const std::size_t num_pairs = out_features / 2;
+    const std::size_t num_wg = ceil_div(num_pairs, pairs_per_wg);
+    sycl::nd_range<1> range(sycl::range<1>(num_wg * local_size), sycl::range<1>(local_size));
+    q.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+        auto sg = item.get_sub_group();
+        const std::size_t sg_id = sg.get_group_id()[0];
+        const std::size_t lane = sg.get_local_id()[0];
+        const std::size_t row0 = (item.get_group(0) * pairs_per_wg + sg_id) * 2;
+        if (row0 >= out_features) return;
+        const std::uint32_t* p0 = w_packed + row0 * num_groups * 4;
+        const sycl::half* s0 = scales_h + row0 * num_groups;
+        const std::uint32_t* p1 = p0 + num_groups * 4;
+        const sycl::half* s1 = s0 + num_groups;
+        float sum0[M_FIXED], sum1[M_FIXED];
+        #pragma unroll
+        for (int r = 0; r < M_FIXED; ++r) { sum0[r] = 0.0f; sum1[r] = 0.0f; }
+        for (std::size_t g = lane; g < num_groups; g += SG_SIZE) {
+            const float sc0 = static_cast<float>(s0[g]);
+            const float sc1 = static_cast<float>(s1[g]);
+            const auto pw0 = *reinterpret_cast<const sycl::uint4*>(p0 + g * 4);
+            const auto pw1 = *reinterpret_cast<const sycl::uint4*>(p1 + g * 4);
+            const std::uint32_t w0[4] = {pw0.x(), pw0.y(), pw0.z(), pw0.w()};
+            const std::uint32_t w1[4] = {pw1.x(), pw1.y(), pw1.z(), pw1.w()};
+            float gd0[M_FIXED], gd1[M_FIXED], xs[M_FIXED];
+            #pragma unroll
+            for (int r = 0; r < M_FIXED; ++r) { gd0[r] = 0.0f; gd1[r] = 0.0f; xs[r] = 0.0f; }
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const std::uint32_t q0 = w0[w];
+                const std::uint32_t q1 = w1[w];
+                const float f0_0 = static_cast<float>((q0 >> 0) & 0xFu);
+                const float f0_1 = static_cast<float>((q0 >> 4) & 0xFu);
+                const float f0_2 = static_cast<float>((q0 >> 8) & 0xFu);
+                const float f0_3 = static_cast<float>((q0 >> 12) & 0xFu);
+                const float f0_4 = static_cast<float>((q0 >> 16) & 0xFu);
+                const float f0_5 = static_cast<float>((q0 >> 20) & 0xFu);
+                const float f0_6 = static_cast<float>((q0 >> 24) & 0xFu);
+                const float f0_7 = static_cast<float>((q0 >> 28) & 0xFu);
+                const float f1_0 = static_cast<float>((q1 >> 0) & 0xFu);
+                const float f1_1 = static_cast<float>((q1 >> 4) & 0xFu);
+                const float f1_2 = static_cast<float>((q1 >> 8) & 0xFu);
+                const float f1_3 = static_cast<float>((q1 >> 12) & 0xFu);
+                const float f1_4 = static_cast<float>((q1 >> 16) & 0xFu);
+                const float f1_5 = static_cast<float>((q1 >> 20) & 0xFu);
+                const float f1_6 = static_cast<float>((q1 >> 24) & 0xFu);
+                const float f1_7 = static_cast<float>((q1 >> 28) & 0xFu);
+                #pragma unroll
+                for (int r = 0; r < M_FIXED; ++r) {
+                    const auto* xv = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(
+                        xh + static_cast<std::size_t>(r) * in_features + g * 32);
+                    const auto x0 = xv[w * 2];
+                    const auto x1 = xv[w * 2 + 1];
+                    const float xf0 = static_cast<float>(x0[0]), xf1 = static_cast<float>(x0[1]);
+                    const float xf2 = static_cast<float>(x0[2]), xf3 = static_cast<float>(x0[3]);
+                    const float xf4 = static_cast<float>(x1[0]), xf5 = static_cast<float>(x1[1]);
+                    const float xf6 = static_cast<float>(x1[2]), xf7 = static_cast<float>(x1[3]);
+                    xs[r] += xf0 + xf1 + xf2 + xf3 + xf4 + xf5 + xf6 + xf7;
+                    gd0[r] += f0_0 * xf0 + f0_1 * xf1 + f0_2 * xf2 + f0_3 * xf3 +
+                              f0_4 * xf4 + f0_5 * xf5 + f0_6 * xf6 + f0_7 * xf7;
+                    gd1[r] += f1_0 * xf0 + f1_1 * xf1 + f1_2 * xf2 + f1_3 * xf3 +
+                              f1_4 * xf4 + f1_5 * xf5 + f1_6 * xf6 + f1_7 * xf7;
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < M_FIXED; ++r) {
+                const float z = 8.0f * xs[r];
+                sum0[r] += (gd0[r] - z) * sc0;
+                sum1[r] += (gd1[r] - z) * sc1;
+            }
+        }
+        const float b0 = bias ? bias[row0] : 0.0f;
+        const float b1 = bias ? bias[row0 + 1] : 0.0f;
+        #pragma unroll
+        for (int r = 0; r < M_FIXED; ++r) {
+            const float r0 = sycl::reduce_over_group(sg, sum0[r], sycl::plus<float>());
+            const float r1 = sycl::reduce_over_group(sg, sum1[r], sycl::plus<float>());
+            if (lane == 0) {
+                float* yr = y + static_cast<std::size_t>(r) * out_features + row0;
+                yr[0] = r0 + b0;
+                yr[1] = r1 + b1;
+            }
+        }
+    });
+}
+} // namespace
+
 void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_packed,
                               const std::uint16_t* w_scales, const float* bias, float* y,
                               std::size_t m, std::size_t in_features, std::size_t out_features) {
@@ -2162,6 +2262,16 @@ void kernel_linear_q4_f16_f32(const std::uint16_t* x, const std::uint32_t* w_pac
             }
         });
         return;
+    }
+
+    if (m >= 2 && m <= 5 && (out_features % 2) == 0 && out_features >= 64) {
+        switch (m) {
+            case 2: launch_linear_q4_low_m_f16_f32<2>(q, xh, w_packed, scales_h, bias, y, in_features, out_features); return;
+            case 3: launch_linear_q4_low_m_f16_f32<3>(q, xh, w_packed, scales_h, bias, y, in_features, out_features); return;
+            case 4: launch_linear_q4_low_m_f16_f32<4>(q, xh, w_packed, scales_h, bias, y, in_features, out_features); return;
+            case 5: launch_linear_q4_low_m_f16_f32<5>(q, xh, w_packed, scales_h, bias, y, in_features, out_features); return;
+            default: break;
+        }
     }
 
     if (m <= 8) {
@@ -2581,15 +2691,18 @@ void w4a8_gemm_launch(const std::uint16_t* x_f16, const std::uint32_t* w_packed,
     const std::size_t tm = (M + 7) / 8;
     const std::size_t ng = K / 32;
     const std::size_t tn = (N + 15) / 16;
+    const bool use_1x1 = (tm == 1 && N >= 16);
     bool use_3x3 = false;
-    if (tm % 3 == 0 && tn % 3 == 0 && M >= 96) {
-        use_3x3 = true;
-    } else if (!(tm % 4 == 0 && tn % 2 == 0) && tm >= 3 && tn >= 3 && M >= 96) {
-        use_3x3 = true;
+    if (!use_1x1) {
+        if (tm % 3 == 0 && tn % 3 == 0 && M >= 96) {
+            use_3x3 = true;
+        } else if (!(tm % 4 == 0 && tn % 2 == 0) && tm >= 3 && tn >= 3 && M >= 96) {
+            use_3x3 = true;
+        }
     }
-    const std::size_t tx = use_3x3 ? ((tm + 2) / 3) : ((tm + 3) / 4);
-    const std::size_t mt = use_3x3 ? 3 : 4;
-    const std::size_t nt = use_3x3 ? 3 : 2;
+    const std::size_t mt = use_1x1 ? 1 : (use_3x3 ? 3 : 4);
+    const std::size_t nt = use_1x1 ? 1 : (use_3x3 ? 3 : 2);
+    const std::size_t tx = use_1x1 ? 1 : (use_3x3 ? ((tm + 2) / 3) : ((tm + 3) / 4));
     const std::size_t ty = (tn + nt - 1) / nt;
     const std::size_t tm_pad = tx * mt;
     const bool exact_bounds = ((M % (mt * 8)) == 0 && (N % (nt * 16)) == 0);
@@ -2609,7 +2722,17 @@ void w4a8_gemm_launch(const std::uint16_t* x_f16, const std::uint32_t* w_packed,
     const std::size_t nwg = (total + wg - 1) / wg;
     const int M_i = static_cast<int>(M), N_i = static_cast<int>(N), K_i = static_cast<int>(K);
     const int tm_pad_i = static_cast<int>(tm_pad), tx_i = static_cast<int>(tx), ty_i = static_cast<int>(ty);
-    if (use_3x3) {
+    if (use_1x1) {
+        if (exact_bounds) {
+            q.parallel_for(sycl::nd_range<1>(nwg * wg, wg),
+                           W4A8DirectKernel<1, 1, false>{x_tile, w_packed, x_scales, w_scales, y,
+                                                         M_i, N_i, K_i, tm_pad_i, tx_i, ty_i});
+        } else {
+            q.parallel_for(sycl::nd_range<1>(nwg * wg, wg),
+                           W4A8DirectKernel<1, 1, true>{x_tile, w_packed, x_scales, w_scales, y,
+                                                        M_i, N_i, K_i, tm_pad_i, tx_i, ty_i});
+        }
+    } else if (use_3x3) {
         if (exact_bounds) {
             q.parallel_for(sycl::nd_range<1>(nwg * wg, wg),
                            W4A8DirectKernel<3, 3, false>{x_tile, w_packed, x_scales, w_scales, y,
@@ -6380,7 +6503,7 @@ void kernel_moe_router_topk_desc(const float* logits,
                 const std::uint32_t e = sel[k];
                 const float w = sycl::exp(logits[e] - mx) * inv_se * inv_w;
                 wts[k] = w;
-                out_sel_ids[k] = e;
+                if (out_sel_ids) out_sel_ids[k] = e;
                 const std::uint32_t sl = slot_table[e];
                 if (sl != 0xFFFFFFFFu) {
                     std::uint32_t* d = desc_out + n_gpu * 16;
@@ -6404,8 +6527,8 @@ void kernel_moe_router_topk_desc(const float* logits,
                     }
                     ++n_gpu;
                 } else {
-                    out_miss_ids[n_miss] = e;
-                    out_miss_w[n_miss] = w;
+                    if (out_miss_ids) out_miss_ids[n_miss] = e;
+                    if (out_miss_w) out_miss_w[n_miss] = w;
                     ++n_miss;
                 }
             }
@@ -6498,7 +6621,7 @@ void kernel_moe_router_topk_desc(const float* logits,
                 for (std::uint32_t k = 0; k < nf_cap; ++k) {
                     const std::uint32_t e = sm_sel[k];
                     const float w = sm_p[e] * inv_se * inv_w;
-                    out_sel_ids[k] = e;
+                    if (out_sel_ids) out_sel_ids[k] = e;
                     const std::uint32_t sl = slot_table[e];
                     if (sl != 0xFFFFFFFFu) {
                         std::uint32_t* d = desc_out + n_gpu * 16;
@@ -6526,8 +6649,8 @@ void kernel_moe_router_topk_desc(const float* logits,
                         }
                         ++n_gpu;
                     } else {
-                        out_miss_ids[n_miss] = e;
-                        out_miss_w[n_miss] = w;
+                        if (out_miss_ids) out_miss_ids[n_miss] = e;
+                        if (out_miss_w) out_miss_w[n_miss] = w;
                         ++n_miss;
                     }
                 }
@@ -9000,14 +9123,16 @@ void kernel_gdn_norm_gate_batch_f16(const float* oh, const float* z_base, int z_
 
 void kernel_qsa_copy_idx_raw(const float* idx_kraw, float* idx_raw_cache,
                              int M, std::size_t pos0, int idx_dim,
-                             std::size_t idx_raw_ring_tok) {
+                             std::size_t idx_raw_ring_tok,
+                             const std::int64_t* pos0_dev) {
     if (M <= 0 || idx_dim <= 0) return;
     auto& q = get_sycl_queue();
     const std::size_t total = static_cast<std::size_t>(M) * static_cast<std::size_t>(idx_dim);
     q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+        const std::size_t base_pos = pos0_dev ? static_cast<std::size_t>(*pos0_dev) : pos0;
         const std::size_t t = idx[0] / static_cast<std::size_t>(idx_dim);
         const std::size_t d = idx[0] % static_cast<std::size_t>(idx_dim);
-        const std::size_t tok = pos0 + t;
+        const std::size_t tok = base_pos + t;
         const std::size_t ridx = (idx_raw_ring_tok > 0) ? (tok % idx_raw_ring_tok) : tok;
         idx_raw_cache[ridx * static_cast<std::size_t>(idx_dim) + d] =
             idx_kraw[t * static_cast<std::size_t>(idx_dim) + d];
@@ -9018,21 +9143,31 @@ void kernel_qsa_pool_batch_f32(const float* idx_raw_cache, float* idx_pool_cache
                                const float* idx_k_norm,
                                std::size_t pos0, int M, int idx_dim, int kpool,
                                int rope_dim, float rope_theta, float rms_eps,
-                               std::size_t idx_raw_ring_tok) {
+                               std::size_t idx_raw_ring_tok,
+                               const std::int64_t* pos0_dev) {
     if (M <= 0 || idx_dim <= 0 || kpool <= 0) return;
     auto& q = get_sycl_queue();
-    const std::size_t tt_end = pos0 + static_cast<std::size_t>(M);
-    const std::size_t blk_start = pos0 / static_cast<std::size_t>(kpool);
-    const std::size_t blk_end = tt_end / static_cast<std::size_t>(kpool);
-    if (blk_end <= blk_start) return;
-    const std::size_t n_blk = blk_end - blk_start;
+    const std::size_t kp = static_cast<std::size_t>(kpool);
+    std::size_t n_blk = 0;
+    if (pos0_dev) {
+        n_blk = (static_cast<std::size_t>(M) + kp - 1u) / kp + 1u;
+    } else {
+        const std::size_t tt_end = pos0 + static_cast<std::size_t>(M);
+        const std::size_t blk_start = pos0 / kp;
+        const std::size_t blk_end = tt_end / kp;
+        if (blk_end <= blk_start) return;
+        n_blk = blk_end - blk_start;
+    }
     const std::size_t wg = 128;
     const int half_r = rope_dim / 2;
     const double inv_base = 1.0 / static_cast<double>(rope_theta);
-    const std::size_t kp = static_cast<std::size_t>(kpool);
     const float inv_k = 1.0f / static_cast<float>(kpool);
     q.parallel_for(sycl::nd_range<1>(n_blk * wg, wg), [=](sycl::nd_item<1> item) {
+        const std::size_t base_pos = pos0_dev ? static_cast<std::size_t>(*pos0_dev) : pos0;
+        const std::size_t blk_start = base_pos / kp;
+        const std::size_t blk_end = (base_pos + static_cast<std::size_t>(M)) / kp;
         const std::size_t blk = blk_start + item.get_group(0);
+        if (blk >= blk_end) return;
         const std::size_t tid = item.get_local_id(0);
         const std::size_t tok0 = blk * kp;
         float* row = idx_pool_cache + blk * static_cast<std::size_t>(idx_dim);
@@ -9076,7 +9211,8 @@ void kernel_qsa_norm_rope_batch_f32(const float* idx_q_raw, float* idx_q_norm_ou
                                     int M, std::size_t pos0,
                                     int n_heads, int n_kv, int hd,
                                     int idx_h, int idx_dim, int rope_dim,
-                                    float rope_theta, float rms_eps) {
+                                    float rope_theta, float rms_eps,
+                                    const std::int64_t* pos0_dev) {
     if (M <= 0) return;
     auto& q = get_sycl_queue();
     const std::size_t wg = 128;
@@ -9085,11 +9221,12 @@ void kernel_qsa_norm_rope_batch_f32(const float* idx_q_raw, float* idx_q_norm_ou
     const double inv_base = 1.0 / static_cast<double>(rope_theta);
     q.parallel_for(sycl::nd_range<1>(static_cast<std::size_t>(M) * static_cast<std::size_t>(heads_per_tok) * wg, wg),
                    [=](sycl::nd_item<1> item) {
+        const std::size_t base_pos = pos0_dev ? static_cast<std::size_t>(*pos0_dev) : pos0;
         const std::size_t gid = item.get_group(0);
         const std::size_t t = gid / static_cast<std::size_t>(heads_per_tok);
         const int idx = static_cast<int>(gid % static_cast<std::size_t>(heads_per_tok));
         const std::size_t tid = item.get_local_id(0);
-        const double rpos = static_cast<double>(pos0 + t);
+        const double rpos = static_cast<double>(base_pos + t);
         const float* src = nullptr;
         const float* weight = nullptr;
         float* dst = nullptr;
@@ -9145,7 +9282,8 @@ void kernel_qsa_index_topk_mask_batch_f32(const float* idx_q_norm, const float* 
                                           std::uint8_t* keep_mask_out, float* scores_scratch,
                                           int M, std::size_t pos0,
                                           std::size_t max_tok, std::size_t max_pool,
-                                          int idx_h, int idx_dim, int kpool, int top_k) {
+                                          int idx_h, int idx_dim, int kpool, int top_k,
+                                          const std::int64_t* pos0_dev) {
     if (M <= 0 || !keep_mask_out) return;
     auto& q = get_sycl_queue();
     const float inv_sqrt_d = 1.0f / sycl::sqrt(static_cast<float>(idx_dim));
@@ -9157,9 +9295,10 @@ void kernel_qsa_index_topk_mask_batch_f32(const float* idx_q_norm, const float* 
         sycl::local_accessor<std::uint32_t, 1> sm_ctrl(4, ch);
         ch.parallel_for(sycl::nd_range<1>(static_cast<std::size_t>(M) * 128, 128),
                         [=](sycl::nd_item<1> item) {
+            const std::size_t base_pos = pos0_dev ? static_cast<std::size_t>(*pos0_dev) : pos0;
             const std::size_t t = item.get_group(0);
             const std::size_t tid = item.get_local_id(0);
-            const std::size_t pp = pos0 + t;
+            const std::size_t pp = base_pos + t;
             const std::size_t tt = pp + 1;
             const std::size_t n_pool = tt / kp;
             const std::size_t n_cells = n_pool * kp;
@@ -9513,7 +9652,8 @@ void kernel_qsa_attention_batch_f32(float* kcache, float* vcache, std::size_t ma
                                     const float* gate_q, const std::uint8_t* keep_mask,
                                     std::uint16_t* out_gated_f16,
                                     int M, std::size_t pos0,
-                                    int n_heads, int n_kv, int hd) {
+                                    int n_heads, int n_kv, int hd,
+                                    const std::int64_t* pos0_dev) {
     if (M <= 0 || n_heads <= 0 || n_kv <= 0 || hd <= 0) return;
     auto& q = get_sycl_queue();
     const std::size_t kv_dim = static_cast<std::size_t>(n_kv) * static_cast<std::size_t>(hd);
@@ -9521,14 +9661,16 @@ void kernel_qsa_attention_batch_f32(float* kcache, float* vcache, std::size_t ma
     auto* out16 = reinterpret_cast<sycl::half*>(out_gated_f16);
     // 1) Append new K/V rows to cache.
     q.parallel_for(sycl::range<1>(static_cast<std::size_t>(M) * kv_dim), [=](sycl::id<1> idx) {
+        const std::size_t base_pos = pos0_dev ? static_cast<std::size_t>(*pos0_dev) : pos0;
         const std::size_t t = idx[0] / kv_dim;
         const std::size_t d = idx[0] % kv_dim;
-        const std::size_t off = (pos0 + t) * kv_dim + d;
+        const std::size_t off = (base_pos + t) * kv_dim + d;
         kcache[off] = k_new[idx[0]];
         vcache[off] = v_new[idx[0]];
     });
-    // 2) Direct-global XMX/DPAS FlashQSA (FP16 Q/K/V scratch + FP32 accum).
+    // 2) Direct-global XMX/DPAS FlashQSA (bypassed for low-M verify and graph capture).
     const bool qsa_xmx = [&]() {
+        if (pos0_dev != nullptr || M <= 8) return false;
         const char* env = std::getenv("BATTLEMAGE_QSA_XMX");
         if (env && env[0] == '0') return false;
         if ((hd % 16) != 0 || hd > 256 || n_kv <= 0 || (n_heads % n_kv) != 0) return false;
@@ -9603,8 +9745,9 @@ void kernel_qsa_attention_batch_f32(float* kcache, float* vcache, std::size_t ma
                 const int t = t_base + local_t;
                 const int h = kv_h * gqa + local_h;
                 const bool active = (t < M);
-                const std::size_t pp = pos0 + static_cast<std::size_t>(active ? t : 0);
-                const std::size_t max_tt = pos0 + static_cast<std::size_t>(std::min(M, t_base + Bq));
+                const std::size_t base_pos = pos0_dev ? static_cast<std::size_t>(*pos0_dev) : pos0;
+                const std::size_t pp = base_pos + static_cast<std::size_t>(active ? t : 0);
+                const std::size_t max_tt = base_pos + static_cast<std::size_t>(std::min(M, t_base + Bq));
 
                 float q_reg[16];
                 float o_reg[16];
@@ -9633,7 +9776,7 @@ void kernel_qsa_attention_batch_f32(float* kcache, float* vcache, std::size_t ma
                             const int lj = static_cast<int>(idx % static_cast<std::size_t>(cur_bk));
                             const std::size_t t_chk = static_cast<std::size_t>(t_base + lt);
                             const std::size_t j_chk = j0 + static_cast<std::size_t>(lj);
-                            if (j_chk <= pos0 + t_chk && keep_mask[t_chk * max_tok + j_chk]) {
+                            if (j_chk <= base_pos + t_chk && keep_mask[t_chk * max_tok + j_chk]) {
                                 any_keep = true;
                                 break;
                             }
@@ -9710,7 +9853,8 @@ void kernel_qsa_attention_batch_f32(float* kcache, float* vcache, std::size_t ma
             const int h = static_cast<int>(gid % static_cast<std::size_t>(n_heads));
             const int t = t0 + b;
             const std::size_t tid = item.get_local_id(0);
-            const std::size_t pp = pos0 + static_cast<std::size_t>(t);
+            const std::size_t base_pos = pos0_dev ? static_cast<std::size_t>(*pos0_dev) : pos0;
+            const std::size_t pp = base_pos + static_cast<std::size_t>(t);
             const std::size_t tt = pp + 1;
             const std::size_t kv_h = static_cast<std::size_t>(h) / gqa_z;
             const float* qh = q_norm + (static_cast<std::size_t>(t) * static_cast<std::size_t>(n_heads) + static_cast<std::size_t>(h)) * hd_z;
@@ -9799,6 +9943,258 @@ inline void qsa_q8_dequant_to_f16(sycl::queue& q,
     }
 }
 
+void launch_qsa_flash_decode_q8(sycl::queue& q,
+                                const std::int8_t* k_code, const std::int8_t* v_code,
+                                const std::uint16_t* k_scale, const std::uint16_t* v_scale,
+                                std::size_t max_tok,
+                                const float* q_norm, const float* gate_q,
+                                const std::uint8_t* keep_mask,
+                                float* out_f32, std::uint16_t* out_f16,
+                                int M, std::size_t pos0,
+                                int n_heads, int n_kv, int hd,
+                                const std::int64_t* pos0_dev) {
+    if (M < 1 || M > 8 || hd <= 0 || hd > 256 || n_kv <= 0 || (n_heads % n_kv) != 0) return;
+    const int gqa = n_heads / n_kv;
+    const std::size_t hd_z = static_cast<std::size_t>(hd);
+    const std::size_t kv_dim = static_cast<std::size_t>(n_kv) * hd_z;
+    const std::size_t ng = (hd_z + 63u) / 64u;
+    const std::size_t scale_tok = static_cast<std::size_t>(n_kv) * ng;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+    int nsplit = 32;
+    if (pos0_dev != nullptr) {
+        nsplit = (M == 1 && max_tok <= 512u) ? 16 : 32;
+    } else {
+        const std::size_t tt_e = pos0 + static_cast<std::size_t>(M);
+        nsplit = (tt_e <= 32u) ? 4 : (tt_e <= 512u ? 16 : (tt_e >= 4096u ? 64 : 32));
+    }
+    const int NSPLIT = nsplit;
+    const std::size_t nsplit_z = static_cast<std::size_t>(NSPLIT);
+    const std::size_t q_total = static_cast<std::size_t>(M) * static_cast<std::size_t>(n_heads);
+    const std::size_t m_bytes = ((q_total * nsplit_z * sizeof(float)) + 255u) & ~std::size_t(255u);
+    const std::size_t l_bytes = m_bytes;
+    const std::size_t o_bytes = q_total * nsplit_z * hd_z * sizeof(float);
+    auto* base_ptr = static_cast<std::uint8_t*>(get_sycl_scratch(m_bytes + l_bytes + o_bytes));
+    auto* partial_m = reinterpret_cast<float*>(base_ptr);
+    auto* partial_l = reinterpret_cast<float*>(base_ptr + m_bytes);
+    auto* partial_o = reinterpret_cast<float*>(base_ptr + m_bytes + l_bytes);
+
+    // Pass 1: Split-KV online softmax with GQA-shared K/V loads in SLM.
+    const int Bq = std::min(M, std::max(1, 32 / gqa));
+    const int n_tb = (M + Bq - 1) / Bq;
+    const int n_sg = Bq * gqa;
+    const std::size_t WG = static_cast<std::size_t>(n_sg) * 16u;
+    constexpr int Bk = 8;
+    const std::size_t total_wg = static_cast<std::size_t>(n_kv) * static_cast<std::size_t>(n_tb) * nsplit_z;
+    const bool use_char4 = ((hd % 4) == 0) && ((kv_dim % 4) == 0);
+
+    q.submit([&](sycl::handler& ch) {
+        sycl::local_accessor<float, 1> K_slm(static_cast<std::size_t>(Bk) * hd_z, ch);
+        sycl::local_accessor<float, 1> V_slm(static_cast<std::size_t>(Bk) * hd_z, ch);
+        ch.parallel_for(sycl::nd_range<1>(total_wg * WG, WG),
+                        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            auto grp = item.get_group();
+            auto sg = item.get_sub_group();
+            const std::size_t wg_id = item.get_group(0);
+            const std::size_t split_id = wg_id % nsplit_z;
+            const std::size_t rem = wg_id / nsplit_z;
+            const int tb = static_cast<int>(rem % static_cast<std::size_t>(n_tb));
+            const int kv_h = static_cast<int>(rem / static_cast<std::size_t>(n_tb));
+            const int t_base = tb * Bq;
+            const std::size_t tid = item.get_local_id(0);
+            const int sg_id = static_cast<int>(sg.get_group_id()[0]);
+            const int lane = static_cast<int>(sg.get_local_id()[0]);
+            const int local_t = sg_id / gqa;
+            const int local_h = sg_id % gqa;
+            const int t = t_base + local_t;
+            const int h = kv_h * gqa + local_h;
+            const bool active = (t < M);
+            const std::size_t base_pos = pos0_dev ? static_cast<std::size_t>(*pos0_dev) : pos0;
+            const std::size_t pp = base_pos + static_cast<std::size_t>(active ? t : 0);
+            const std::size_t tt_max = base_pos + static_cast<std::size_t>(std::min(M, t_base + Bq));
+            const std::size_t chunk = (tt_max + nsplit_z - 1u) / nsplit_z;
+            const std::size_t j_begin = split_id * chunk;
+            const std::size_t j_end = sycl::min(tt_max, j_begin + chunk);
+            const std::size_t qidx = static_cast<std::size_t>(active ? t : 0) * static_cast<std::size_t>(n_heads) +
+                                     static_cast<std::size_t>(h);
+
+            if (j_begin >= j_end) {
+                if (active && lane == 0) {
+                    partial_m[qidx * nsplit_z + split_id] = -1e30f;
+                    partial_l[qidx * nsplit_z + split_id] = 0.0f;
+                }
+                return;
+            }
+
+            float q_reg[16];
+            float o_reg[16];
+            #pragma unroll
+            for (int u = 0; u < 16; ++u) { q_reg[u] = 0.0f; o_reg[u] = 0.0f; }
+            float m_i = -1e30f;
+            float l_i = 0.0f;
+            if (active) {
+                const float* qh = q_norm + qidx * hd_z;
+                #pragma unroll
+                for (int u = 0; u < 16; ++u) {
+                    const int d = lane + u * 16;
+                    if (d < hd) q_reg[u] = qh[d];
+                }
+            }
+
+            const std::size_t hd4 = hd_z / 4u;
+            const int cur_bq = std::min(Bq, M - t_base);
+            for (std::size_t j0 = j_begin; j0 < j_end; j0 += static_cast<std::size_t>(Bk)) {
+                const int cur_bk = static_cast<int>(sycl::min<std::size_t>(static_cast<std::size_t>(Bk), j_end - j0));
+                if (keep_mask) {
+                    bool any_keep = false;
+                    const std::size_t check_n = static_cast<std::size_t>(cur_bq) * static_cast<std::size_t>(cur_bk);
+                    for (std::size_t idx = tid; idx < check_n; idx += WG) {
+                        const int lt = static_cast<int>(idx / static_cast<std::size_t>(cur_bk));
+                        const int lj = static_cast<int>(idx % static_cast<std::size_t>(cur_bk));
+                        const std::size_t t_chk = static_cast<std::size_t>(t_base + lt);
+                        const std::size_t j_chk = j0 + static_cast<std::size_t>(lj);
+                        if (j_chk <= base_pos + t_chk && keep_mask[t_chk * max_tok + j_chk]) {
+                            any_keep = true;
+                            break;
+                        }
+                    }
+                    if (!sycl::any_of_group(grp, any_keep)) continue;
+                }
+                if (use_char4) {
+                    const std::size_t load_n = static_cast<std::size_t>(cur_bk) * hd4;
+                    for (std::size_t idx = tid; idx < load_n; idx += WG) {
+                        const std::size_t jj = idx / hd4;
+                        const std::size_t d4 = idx % hd4;
+                        const std::size_t d = d4 * 4u;
+                        const std::size_t j = j0 + jj;
+                        const std::size_t kv_off = j * kv_dim + static_cast<std::size_t>(kv_h) * hd_z + d;
+                        const std::size_t g = d >> 6;
+                        const std::size_t s_idx = j * scale_tok + static_cast<std::size_t>(kv_h) * ng + g;
+                        const float sk = static_cast<float>(sycl::bit_cast<sycl::half>(k_scale[s_idx]));
+                        const float sv = static_cast<float>(sycl::bit_cast<sycl::half>(v_scale[s_idx]));
+                        const sycl::char4 kc = *reinterpret_cast<const sycl::char4*>(k_code + kv_off);
+                        const sycl::char4 vc = *reinterpret_cast<const sycl::char4*>(v_code + kv_off);
+                        const std::size_t loc = jj * hd_z + d;
+                        K_slm[loc + 0] = static_cast<float>(kc.x()) * sk;
+                        K_slm[loc + 1] = static_cast<float>(kc.y()) * sk;
+                        K_slm[loc + 2] = static_cast<float>(kc.z()) * sk;
+                        K_slm[loc + 3] = static_cast<float>(kc.w()) * sk;
+                        V_slm[loc + 0] = static_cast<float>(vc.x()) * sv;
+                        V_slm[loc + 1] = static_cast<float>(vc.y()) * sv;
+                        V_slm[loc + 2] = static_cast<float>(vc.z()) * sv;
+                        V_slm[loc + 3] = static_cast<float>(vc.w()) * sv;
+                    }
+                } else {
+                    const std::size_t load_n = static_cast<std::size_t>(cur_bk) * hd_z;
+                    for (std::size_t idx = tid; idx < load_n; idx += WG) {
+                        const std::size_t jj = idx / hd_z;
+                        const std::size_t d = idx % hd_z;
+                        const std::size_t j = j0 + jj;
+                        const std::size_t kv_off = j * kv_dim + static_cast<std::size_t>(kv_h) * hd_z + d;
+                        const std::size_t g = d / 64u;
+                        const std::size_t s_idx = j * scale_tok + static_cast<std::size_t>(kv_h) * ng + g;
+                        const float sk = static_cast<float>(sycl::bit_cast<sycl::half>(k_scale[s_idx]));
+                        const float sv = static_cast<float>(sycl::bit_cast<sycl::half>(v_scale[s_idx]));
+                        const std::size_t loc = jj * hd_z + d;
+                        K_slm[loc] = static_cast<float>(k_code[kv_off]) * sk;
+                        V_slm[loc] = static_cast<float>(v_code[kv_off]) * sv;
+                    }
+                }
+                sycl::group_barrier(grp);
+                if (active) {
+                    for (int jj = 0; jj < cur_bk; ++jj) {
+                        const std::size_t j = j0 + static_cast<std::size_t>(jj);
+                        if (j > pp) break;
+                        if (keep_mask && !keep_mask[static_cast<std::size_t>(t) * max_tok + j]) continue;
+                        const std::size_t base = static_cast<std::size_t>(jj) * hd_z;
+                        float dot = 0.0f;
+                        #pragma unroll
+                        for (int u = 0; u < 16; ++u) {
+                            const int d = lane + u * 16;
+                            if (d < hd) dot += q_reg[u] * K_slm[base + static_cast<std::size_t>(d)];
+                        }
+                        dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
+                        const float m_new = sycl::fmax(m_i, dot);
+                        const float alpha = (m_i <= -1e29f) ? 0.0f : sycl::native::exp2((m_i - m_new) * 1.4426950408889634f);
+                        const float p = sycl::native::exp2((dot - m_new) * 1.4426950408889634f);
+                        l_i = l_i * alpha + p;
+                        m_i = m_new;
+                        #pragma unroll
+                        for (int u = 0; u < 16; ++u) {
+                            const int d = lane + u * 16;
+                            if (d < hd) o_reg[u] = o_reg[u] * alpha + p * V_slm[base + static_cast<std::size_t>(d)];
+                        }
+                    }
+                }
+                sycl::group_barrier(grp);
+            }
+
+            if (active) {
+                if (lane == 0) {
+                    partial_m[qidx * nsplit_z + split_id] = m_i;
+                    partial_l[qidx * nsplit_z + split_id] = l_i;
+                }
+                if (l_i > 0.0f) {
+                    float* od = partial_o + (qidx * nsplit_z + split_id) * hd_z;
+                    #pragma unroll
+                    for (int u = 0; u < 16; ++u) {
+                        const int d = lane + u * 16;
+                        if (d < hd) od[d] = o_reg[u];
+                    }
+                }
+            }
+        });
+    });
+
+    // Pass 2: Log-Sum-Exp merge across splits + sigmoid output gate.
+    constexpr std::size_t WGR = 256;
+    q.submit([&](sycl::handler& ch) {
+        sycl::local_accessor<float, 1> slm_w(64, ch);
+        ch.parallel_for(sycl::nd_range<1>(q_total * WGR, WGR),
+                        [=](sycl::nd_item<1> item) {
+            auto grp = item.get_group();
+            const std::size_t qidx = item.get_group(0);
+            const std::size_t tid = item.get_local_id(0);
+            if (tid == 0) {
+                float m_max = -1e30f;
+                for (std::size_t s = 0; s < nsplit_z; ++s) {
+                    if (partial_l[qidx * nsplit_z + s] > 0.0f) {
+                        m_max = sycl::fmax(m_max, partial_m[qidx * nsplit_z + s]);
+                    }
+                }
+                float l_tot = 0.0f;
+                for (std::size_t s = 0; s < nsplit_z; ++s) {
+                    const float ls = partial_l[qidx * nsplit_z + s];
+                    const float ws = (ls > 0.0f) ? sycl::exp(partial_m[qidx * nsplit_z + s] - m_max) : 0.0f;
+                    slm_w[s] = ws;
+                    l_tot += ls * ws;
+                }
+                const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+                for (std::size_t s = 0; s < nsplit_z; ++s) {
+                    slm_w[s] *= inv_l;
+                }
+            }
+            sycl::group_barrier(grp);
+            auto* out16 = out_f16 ? (reinterpret_cast<sycl::half*>(out_f16) + qidx * hd_z) : nullptr;
+            float* out32 = out_f32 ? (out_f32 + qidx * hd_z) : nullptr;
+            const float* gq = gate_q + qidx * hd_z;
+            for (std::size_t d = tid; d < hd_z; d += WGR) {
+                float acc = 0.0f;
+                for (std::size_t s = 0; s < nsplit_z; ++s) {
+                    const float w = slm_w[s];
+                    if (w != 0.0f) {
+                        acc += w * partial_o[(qidx * nsplit_z + s) * hd_z + d];
+                    }
+                }
+                const float g = 1.0f / (1.0f + sycl::exp(-gq[d]));
+                const float val = acc * g;
+                if (out32) out32[d] = val;
+                if (out16) out16[d] = static_cast<sycl::half>(val);
+            }
+        });
+    });
+}
+
 } // namespace
 
 void kernel_qsa_attention_batch_q8(std::int8_t* k_code, std::int8_t* v_code,
@@ -9808,7 +10204,8 @@ void kernel_qsa_attention_batch_q8(std::int8_t* k_code, std::int8_t* v_code,
                                    const float* gate_q, const std::uint8_t* keep_mask,
                                    std::uint16_t* out_gated_f16,
                                    int M, std::size_t pos0,
-                                   int n_heads, int n_kv, int hd) {
+                                   int n_heads, int n_kv, int hd,
+                                   const std::int64_t* pos0_dev) {
     if (M <= 0 || n_heads <= 0 || n_kv <= 0 || hd <= 0) return;
     auto& q = get_sycl_queue();
     const std::size_t kv_dim = static_cast<std::size_t>(n_kv) * static_cast<std::size_t>(hd);
@@ -9831,7 +10228,8 @@ void kernel_qsa_attention_batch_q8(std::int8_t* k_code, std::int8_t* v_code,
             const std::size_t g = rest % ng;
             const std::size_t h = (rest / ng) % static_cast<std::size_t>(n_kv);
             const std::size_t r = rest / (ng * static_cast<std::size_t>(n_kv));
-            const std::size_t tok = pos0 + r;
+            const std::size_t base_pos = pos0_dev ? static_cast<std::size_t>(*pos0_dev) : pos0;
+            const std::size_t tok = base_pos + r;
             const std::size_t d0 = g * 64;
             const std::size_t d1 = sycl::min(hd_z, d0 + 64);
             const std::size_t count = d1 - d0;
@@ -9875,6 +10273,7 @@ void kernel_qsa_attention_batch_q8(std::int8_t* k_code, std::int8_t* v_code,
     // Guard total_tok <= 8192 to cap FP16 mirror scratch at <= 16 MiB and avoid O(N^2) dequant at 96K.
     const std::size_t total_tok_all = pos0 + static_cast<std::size_t>(M);
     const bool qsa_xmx = [&]() {
+        if (pos0_dev != nullptr || M <= 8) return false;
         const char* env = std::getenv("BATTLEMAGE_QSA_XMX");
         if (env && env[0] == '0') return false;
         if (total_tok_all > 8192u) return false;
@@ -9912,9 +10311,21 @@ void kernel_qsa_attention_batch_q8(std::int8_t* k_code, std::int8_t* v_code,
         return;
     }
 
-    // 3) Scalar fallback for hd not multiple of 16 or QSA_XMX=0.
-    const float scale = 1.0f / sycl::sqrt(static_cast<float>(hd));
+    // 3) Split-KV FlashDecoding Q8 for low-M verify / decode.
     const int gqa = n_heads / n_kv;
+    static const bool use_flash_dec = []() {
+        const char* e = std::getenv("BATTLEMAGE_QSA_FLASH_DECODE");
+        return !e || e[0] != '0';
+    }();
+    if (use_flash_dec && M <= 8 && hd <= 256 && gqa > 0 && (n_heads % n_kv) == 0) {
+        launch_qsa_flash_decode_q8(q, k_code, v_code, k_scale, v_scale, max_tok,
+                                   q_norm, gate_q, keep_mask, nullptr, out_gated_f16,
+                                   M, pos0, n_heads, n_kv, hd, pos0_dev);
+        return;
+    }
+
+    // 4) Scalar fallback for hd not multiple of 16 or QSA_XMX=0 / FLASH_DECODE=0.
+    const float scale = 1.0f / sycl::sqrt(static_cast<float>(hd));
     if (hd <= 256 && gqa > 0) {
         const int Bq = std::max(1, std::min(8, 64 / gqa));
         constexpr int Bk = 16;
@@ -9941,8 +10352,9 @@ void kernel_qsa_attention_batch_q8(std::int8_t* k_code, std::int8_t* v_code,
                 const int t = t_base + local_t;
                 const int h = kv_h * gqa + local_h;
                 const bool active = (t < M);
-                const std::size_t pp = pos0 + static_cast<std::size_t>(active ? t : 0);
-                const std::size_t max_tt = pos0 + static_cast<std::size_t>(std::min(M, t_base + Bq));
+                const std::size_t base_pos = pos0_dev ? static_cast<std::size_t>(*pos0_dev) : pos0;
+                const std::size_t pp = base_pos + static_cast<std::size_t>(active ? t : 0);
+                const std::size_t max_tt = base_pos + static_cast<std::size_t>(std::min(M, t_base + Bq));
                 float q_reg[16];
                 float o_reg[16];
                 #pragma unroll
@@ -9970,7 +10382,7 @@ void kernel_qsa_attention_batch_q8(std::int8_t* k_code, std::int8_t* v_code,
                             const int lj = static_cast<int>(idx % static_cast<std::size_t>(cur_bk));
                             const std::size_t t_chk = static_cast<std::size_t>(t_base + lt);
                             const std::size_t j_chk = j0 + static_cast<std::size_t>(lj);
-                            if (j_chk <= pos0 + t_chk && keep_mask[t_chk * max_tok + j_chk]) {
+                            if (j_chk <= base_pos + t_chk && keep_mask[t_chk * max_tok + j_chk]) {
                                 any_keep = true;
                                 break;
                             }
@@ -10108,6 +10520,18 @@ void kernel_qsa_attention_step_q8(std::int8_t* k_code, std::int8_t* v_code,
                 }
             }
         });
+    }
+
+    static const bool use_flash_dec = []() {
+        const char* e = std::getenv("BATTLEMAGE_QSA_FLASH_DECODE");
+        return !e || e[0] != '0';
+    }();
+    if (use_flash_dec && hd <= 256 && n_kv > 0 && (n_heads % n_kv) == 0) {
+        launch_qsa_flash_decode_q8(q, k_code, v_code, k_scale, v_scale, cap_tok,
+                                   q_norm, gate_q, keep_mask, out_gated, out_gated_f16,
+                                   1, pos_static, static_cast<int>(n_heads),
+                                   static_cast<int>(n_kv), static_cast<int>(hd), pdev);
+        return;
     }
 
     const float scale = 1.0f / sycl::sqrt(static_cast<float>(hd));
@@ -11058,6 +11482,647 @@ void kernel_moe_accum_batch_f32(const float* down_rows,
             }
         }
     });
+}
+
+// ----- Phase D (v1.0.5): Native blk.40 MTP & low-M speculative verify kernels -----
+
+void kernel_mtp_eh_input_f32_f16(const float* tok_embd,
+                                 const float* h_in,
+                                 const float* w_enorm,
+                                 const float* w_hnorm,
+                                 std::uint16_t* eh_out_f16,
+                                 int M, int hc, int embd, float eps) {
+    if (M <= 0 || hc <= 0 || embd <= 0) return;
+    auto& q = get_sycl_queue();
+    constexpr std::size_t WG = 256;
+    const std::size_t e = static_cast<std::size_t>(embd);
+    const std::size_t hc_z = static_cast<std::size_t>(hc);
+    const std::size_t hc_dim = hc_z * e;
+    const std::size_t two_e = 2 * e;
+    auto* out_h = reinterpret_cast<sycl::half*>(eh_out_f16);
+    q.parallel_for(sycl::nd_range<1>(static_cast<std::size_t>(M) * WG, WG),
+                   [=](sycl::nd_item<1> item) {
+        auto grp = item.get_group();
+        const std::size_t t = item.get_group(0);
+        const std::size_t tid = item.get_local_id(0);
+        const float* erow = tok_embd + t * e;
+        const float* hrow = h_in + t * hc_dim;
+        float se = 0.0f;
+        for (std::size_t i = tid; i < e; i += WG) {
+            const float v = erow[i];
+            se += v * v;
+        }
+        se = sycl::reduce_over_group(grp, se, sycl::plus<float>());
+        const float inv_e = sycl::rsqrt(se / static_cast<float>(e) + eps);
+        float sh = 0.0f;
+        for (std::size_t i = tid; i < hc_dim; i += WG) {
+            const float v = hrow[i];
+            sh += v * v;
+        }
+        sh = sycl::reduce_over_group(grp, sh, sycl::plus<float>());
+        const float inv_h = sycl::rsqrt(sh / static_cast<float>(hc_dim) + eps);
+        for (std::size_t i = tid; i < e; i += WG) {
+            const sycl::half ev = static_cast<sycl::half>(erow[i] * inv_e * w_enorm[i]);
+            for (std::size_t s = 0; s < hc_z; ++s) {
+                sycl::half* dst = out_h + (t * hc_z + s) * two_e;
+                dst[i] = ev;
+                const std::size_t hi = s * e + i;
+                dst[e + i] = static_cast<sycl::half>(hrow[hi] * inv_h * w_hnorm[hi]);
+            }
+        }
+    });
+}
+
+void kernel_argmax_f32_batch(const float* logits, std::int32_t* out_ids_dev,
+                             int M, std::size_t vocab) {
+    if (M <= 0 || vocab == 0) return;
+    auto& q = get_sycl_queue();
+    constexpr std::size_t WG = 256;
+    q.parallel_for(sycl::nd_range<1>(static_cast<std::size_t>(M) * WG, WG),
+                   [=](sycl::nd_item<1> item) {
+        auto grp = item.get_group();
+        const std::size_t t = item.get_group(0);
+        const std::size_t tid = item.get_local_id(0);
+        const float* row = logits + t * vocab;
+        std::uint64_t best_key = 0;
+        for (std::size_t i = tid; i < vocab; i += WG) {
+            const float v = row[i];
+            const std::uint32_t bits = sycl::bit_cast<std::uint32_t>(v);
+            const std::uint32_t ord = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+            const std::uint64_t key = (static_cast<std::uint64_t>(ord) << 32) |
+                                      (0xFFFFFFFFu - static_cast<std::uint32_t>(i));
+            if (key > best_key) best_key = key;
+        }
+        const std::uint64_t gkey = sycl::reduce_over_group(grp, best_key, sycl::maximum<std::uint64_t>());
+        if (tid == 0) {
+            out_ids_dev[t] = static_cast<std::int32_t>(0xFFFFFFFFu - static_cast<std::uint32_t>(gkey & 0xFFFFFFFFull));
+        }
+    });
+}
+
+void kernel_moe_router_topk_verify_desc(const float* logits,
+                                        const std::uint32_t* slot_table,
+                                        const float* x_f32,
+                                        const float* gate_inp,
+                                        std::uint32_t* desc_out,
+                                        std::uint32_t* exp_tok_mask,
+                                        float* exp_tok_w,
+                                        std::uint32_t* out_meta_dev,
+                                        std::uint32_t* out_sel_ids,
+                                        std::uint32_t* out_miss_tok,
+                                        std::uint32_t* out_miss_ids,
+                                        float* out_miss_w,
+                                        std::uint64_t vram_arena_base,
+                                        std::uint64_t spill_base,
+                                        std::uint64_t layer_base_off,
+                                        std::uint64_t slot_size,
+                                        std::uint64_t spill_slot_size,
+                                        std::uint64_t g_off, std::uint64_t g_pb,
+                                        std::uint64_t u_off, std::uint64_t u_pb,
+                                        std::uint64_t d_off, std::uint64_t d_pb,
+                                        std::uint64_t sh_gp, std::uint64_t sh_gs,
+                                        std::uint64_t sh_up, std::uint64_t sh_us,
+                                        std::uint64_t sh_dp, std::uint64_t sh_ds,
+                                        float lam, int prot,
+                                        int M, std::uint32_t n_exp, std::uint32_t n_used, int embd,
+                                        std::uint32_t* miss_flag_host,
+                                        std::uint32_t* meta_host_out,
+                                        std::uint64_t q3_layer_base_off,
+                                        std::uint64_t q3_slot_size,
+                                        std::uint64_t q3_g_off, std::uint64_t q3_g_pb,
+                                        std::uint64_t q3_u_off, std::uint64_t q3_u_pb,
+                                        std::uint64_t q3_d_off, std::uint64_t q3_d_pb) {
+    if (M <= 0 || M > 8 || n_exp == 0 || n_used == 0) return;
+    auto& q = get_sycl_queue();
+    constexpr std::size_t WG = 256;
+    const std::uint32_t nf_cap = n_used <= 16 ? n_used : 16;
+    const int M_i = M;
+    const std::size_t e_z = static_cast<std::size_t>(embd);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sm_p(static_cast<std::size_t>(8) * WG, h);
+        sycl::local_accessor<std::uint8_t, 1> sm_res(WG, h);
+        sycl::local_accessor<std::uint32_t, 1> sm_sel(static_cast<std::size_t>(8) * 16, h);
+        sycl::local_accessor<float, 1> sm_wts(static_cast<std::size_t>(8) * 16, h);
+        sycl::local_accessor<float, 1> sm_share(8, h);
+        h.parallel_for(sycl::nd_range<1>(WG, WG), [=](sycl::nd_item<1> item) {
+            auto grp = item.get_group();
+            const std::size_t tid = item.get_local_id(0);
+            const std::uint32_t e0 = static_cast<std::uint32_t>(tid);
+            const bool valid = e0 < n_exp;
+            const std::uint32_t sl0 = valid ? slot_table[e0] : 0xFFFFFFFFu;
+            const std::uint8_t rk = valid
+                ? ((sl0 == 0xFFFFFFFFu) ? 0u : ((sl0 & 0x80000000u) ? 1u : 2u))
+                : 0u;
+            if (tid < WG) sm_res[tid] = rk;
+
+            for (int t = 0; t < M_i; ++t) {
+                const float* row = logits + static_cast<std::size_t>(t) * static_cast<std::size_t>(n_exp);
+                const float lv = valid ? row[e0] : -1e30f;
+                const float mx = sycl::reduce_over_group(grp, lv, sycl::maximum<float>());
+                const float pv = valid ? sycl::exp(lv - mx) : 0.0f;
+                sm_p[static_cast<std::size_t>(t) * WG + tid] = pv;
+                const float total_se = sycl::reduce_over_group(grp, pv, sycl::plus<float>());
+                const float total_lo = sycl::reduce_over_group(grp, valid ? pv : 1e30f, sycl::minimum<float>());
+                const float total_hi = sycl::reduce_over_group(grp, valid ? pv : -1e30f, sycl::maximum<float>());
+
+                float sg_dot = 0.0f;
+                if (gate_inp && x_f32) {
+                    const float* xt = x_f32 + static_cast<std::size_t>(t) * e_z;
+                    for (int k = static_cast<int>(tid); k < embd; k += static_cast<int>(WG)) {
+                        sg_dot += xt[k] * gate_inp[k];
+                    }
+                    sg_dot = sycl::reduce_over_group(grp, sg_dot, sycl::plus<float>());
+                }
+                if (tid == 0) {
+                    sm_share[t] = (gate_inp && x_f32) ? (1.0f / (1.0f + sycl::exp(-sg_dot))) : 1.0f;
+                }
+
+                const float inv_se = total_se > 0.0f ? (1.0f / total_se) : 0.0f;
+                const std::uint32_t keep = (lam > 0.0f && n_used > 1 &&
+                                            static_cast<std::uint32_t>(prot) < n_used &&
+                                            total_hi > total_lo)
+                    ? static_cast<std::uint32_t>(prot) : n_used;
+                const float bias = (lam > 0.0f && keep < n_used && total_hi > total_lo)
+                    ? (lam * (total_hi - total_lo)) : 0.0f;
+
+                bool used = false;
+                for (std::uint32_t k = 0; k < nf_cap; ++k) {
+                    float sc = -1e30f;
+                    if (valid && !used) {
+                        sc = pv;
+                        if (k >= keep) {
+                            sc += (rk == 2u) ? bias : ((rk == 1u) ? (0.35f * bias) : 0.0f);
+                        }
+                    }
+                    const std::uint32_t bits = sycl::bit_cast<std::uint32_t>(sc);
+                    const std::uint32_t ord = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+                    const std::uint64_t key = (static_cast<std::uint64_t>(ord) << 32) | (0xFFFFFFFFu - e0);
+                    const std::uint64_t gkey = sycl::reduce_over_group(grp, key, sycl::maximum<std::uint64_t>());
+                    const int best = static_cast<int>(0xFFFFFFFFu - static_cast<std::uint32_t>(gkey & 0xFFFFFFFFull));
+                    if (tid == 0) sm_sel[t * 16 + k] = static_cast<std::uint32_t>(best);
+                    if (static_cast<int>(e0) == best) used = true;
+                }
+                sycl::group_barrier(grp);
+                if (tid == 0) {
+                    float wsum = 0.0f;
+                    for (std::uint32_t k = 0; k < nf_cap; ++k) {
+                        wsum += sm_p[static_cast<std::size_t>(t) * WG + sm_sel[t * 16 + k]] * inv_se;
+                    }
+                    const float inv_w = wsum > 0.0f ? (1.0f / wsum) : 1.0f;
+                    for (std::uint32_t k = 0; k < nf_cap; ++k) {
+                        const std::uint32_t e = sm_sel[t * 16 + k];
+                        sm_wts[t * 16 + k] = sm_p[static_cast<std::size_t>(t) * WG + e] * inv_se * inv_w;
+                    }
+                }
+                sycl::group_barrier(grp);
+            }
+
+            if (tid == 0) {
+                std::uint32_t n_gpu = 0;
+                std::uint32_t n_miss = 0;
+                auto put64 = [&](std::uint32_t* d, int at, std::uint64_t v) {
+                    d[at] = static_cast<std::uint32_t>(v & 0xFFFFFFFFu);
+                    d[at + 1] = static_cast<std::uint32_t>(v >> 32);
+                };
+                for (int t = 0; t < M_i; ++t) {
+                    for (std::uint32_t k = 0; k < nf_cap; ++k) {
+                        const std::uint32_t e = sm_sel[t * 16 + k];
+                        const float w = sm_wts[t * 16 + k];
+                        if (out_sel_ids) {
+                            out_sel_ids[static_cast<std::size_t>(t) * static_cast<std::size_t>(n_used) + k] = e;
+                        }
+                        const std::uint32_t sl = slot_table[e];
+                        if (sl != 0xFFFFFFFFu) {
+                            // Linear dedup over unique resident experts emitted so far.
+                            std::uint32_t found = n_gpu;
+                            for (std::uint32_t u = 0; u < n_gpu; ++u) {
+                                if (desc_out[u * 16 + 12] == e) { found = u; break; }
+                            }
+                            if (found == n_gpu) {
+                                std::uint32_t* d = desc_out + n_gpu * 16;
+                                const bool is_spill = (sl & 0x80000000u) != 0;
+                                const bool is_q3 = !is_spill && ((sl & 0x40000000u) != 0);
+                                if (is_q3) {
+                                    const std::uint64_t sbase = vram_arena_base + q3_layer_base_off +
+                                        static_cast<std::uint64_t>(sl & 0x3FFFFFFFu) * q3_slot_size;
+                                    put64(d, 0, sbase + q3_g_off); put64(d, 2, sbase + q3_g_off + q3_g_pb);
+                                    put64(d, 4, sbase + q3_u_off); put64(d, 6, sbase + q3_u_off + q3_u_pb);
+                                    put64(d, 8, sbase + q3_d_off); put64(d, 10, sbase + q3_d_off + q3_d_pb);
+                                    d[12] = e; d[13] = 0u; d[14] = 1u; d[15] = 0u;
+                                } else {
+                                    const std::uint64_t sbase = is_spill
+                                        ? (spill_base + static_cast<std::uint64_t>(sl & 0x7FFFFFFFu) * spill_slot_size)
+                                        : (vram_arena_base + layer_base_off + static_cast<std::uint64_t>(sl) * slot_size);
+                                    put64(d, 0, sbase + g_off); put64(d, 2, sbase + g_off + g_pb);
+                                    put64(d, 4, sbase + u_off); put64(d, 6, sbase + u_off + u_pb);
+                                    put64(d, 8, sbase + d_off); put64(d, 10, sbase + d_off + d_pb);
+                                    d[12] = e; d[13] = 0u; d[14] = 0u; d[15] = 0u;
+                                }
+                                exp_tok_mask[n_gpu] = 0u;
+                                for (int tt = 0; tt < 8; ++tt) exp_tok_w[n_gpu * 8 + tt] = 0.0f;
+                                ++n_gpu;
+                            }
+                            exp_tok_mask[found] |= (1u << static_cast<std::uint32_t>(t));
+                            exp_tok_w[found * 8 + t] += w;
+                        } else {
+                            if (out_miss_tok) out_miss_tok[n_miss] = static_cast<std::uint32_t>(t);
+                            if (out_miss_ids) out_miss_ids[n_miss] = e;
+                            if (out_miss_w) out_miss_w[n_miss] = w;
+                            ++n_miss;
+                        }
+                    }
+                }
+                // Append shared expert at index n_gpu active for all M tokens.
+                {
+                    std::uint32_t* d = desc_out + n_gpu * 16;
+                    put64(d, 0, sh_gp); put64(d, 2, sh_gs);
+                    put64(d, 4, sh_up); put64(d, 6, sh_us);
+                    put64(d, 8, sh_dp); put64(d, 10, sh_ds);
+                    d[12] = 0xFFFFFFFEu; d[13] = 0u; d[14] = 0u; d[15] = 0u;
+                    exp_tok_mask[n_gpu] = (1u << static_cast<std::uint32_t>(M_i)) - 1u;
+                    for (int tt = 0; tt < 8; ++tt) {
+                        exp_tok_w[n_gpu * 8 + tt] = (tt < M_i) ? sm_share[tt] : 0.0f;
+                    }
+                }
+                out_meta_dev[0] = n_gpu + 1;
+                out_meta_dev[1] = n_miss;
+                out_meta_dev[2] = n_gpu;
+                out_meta_dev[3] = static_cast<std::uint32_t>(M_i);
+                if (miss_flag_host && n_miss > 0) *miss_flag_host = 1u;
+                if (meta_host_out) {
+                    meta_host_out[0] = n_gpu + 1;
+                    meta_host_out[1] = n_miss;
+                    meta_host_out[2] = n_gpu;
+                    meta_host_out[3] = static_cast<std::uint32_t>(M_i);
+                }
+            }
+        });
+    });
+}
+
+namespace {
+template <int MAX_M>
+void launch_moe_verify_batch_hc_f16_impl(const std::uint16_t* x_f16,
+                                         const std::uint32_t* desc,
+                                         const std::uint32_t* exp_tok_mask,
+                                         const float* exp_tok_w,
+                                         const std::uint32_t* n_exp_dev,
+                                         float* res_hc,
+                                         const float* inject,
+                                         int M, std::size_t max_exp,
+                                         std::size_t embd, std::size_t ffn, int hc) {
+    auto& q = get_sycl_queue();
+    const auto* xh = reinterpret_cast<const sycl::half*>(x_f16);
+    const std::size_t ng_e = embd / 32;
+    const std::size_t ng_f = ffn / 32;
+    const std::size_t M_z = static_cast<std::size_t>(M);
+    const std::size_t ne_cap = max_exp;
+    auto* act = static_cast<sycl::half*>(get_sycl_scratch(ne_cap * M_z * ffn * sizeof(sycl::half)));
+    constexpr std::size_t SG = 16;
+    constexpr std::size_t PAIRS_PER_WG = 8;
+
+    // Phase 1: gate + up + SwiGLU for each unique expert pair (r0, r0+1); load weights ONCE per group.
+    if ((ffn % 2) == 0) {
+        const std::size_t half_ffn = ffn / 2;
+        const std::size_t total_pairs = ne_cap * half_ffn;
+        const std::size_t num_wg = ceil_div(total_pairs, PAIRS_PER_WG);
+        q.parallel_for(sycl::nd_range<1>(num_wg * SG * PAIRS_PER_WG, SG * PAIRS_PER_WG),
+                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = item.get_sub_group();
+            const std::size_t lane = sg.get_local_id()[0];
+            const std::size_t pair = item.get_group(0) * PAIRS_PER_WG + sg.get_group_id()[0];
+            const std::size_t ne = *n_exp_dev <= ne_cap ? *n_exp_dev : ne_cap;
+            if (pair >= ne * half_ffn) return;
+            const std::size_t ei = pair / half_ffn;
+            const std::uint32_t mask = exp_tok_mask[ei];
+            if (mask == 0u) return;
+            const std::size_t r0 = (pair % half_ffn) * 2;
+            const std::uint32_t* d = desc + ei * 16;
+            const std::uint64_t pg = static_cast<std::uint64_t>(d[0]) | (static_cast<std::uint64_t>(d[1]) << 32);
+            const std::uint64_t psg = static_cast<std::uint64_t>(d[2]) | (static_cast<std::uint64_t>(d[3]) << 32);
+            const std::uint64_t pu = static_cast<std::uint64_t>(d[4]) | (static_cast<std::uint64_t>(d[5]) << 32);
+            const std::uint64_t psu = static_cast<std::uint64_t>(d[6]) | (static_cast<std::uint64_t>(d[7]) << 32);
+            const bool is_q3 = (d[14] & 1u) != 0;
+            const auto* gsc0 = reinterpret_cast<const sycl::half*>(psg) + r0 * ng_e;
+            const auto* gsc1 = gsc0 + ng_e;
+            const auto* usc0 = reinterpret_cast<const sycl::half*>(psu) + r0 * ng_e;
+            const auto* usc1 = usc0 + ng_e;
+            float sg0[MAX_M], sg1[MAX_M], su0[MAX_M], su1[MAX_M];
+            #pragma unroll
+            for (int t = 0; t < MAX_M; ++t) { sg0[t] = 0.0f; sg1[t] = 0.0f; su0[t] = 0.0f; su1[t] = 0.0f; }
+
+            if (is_q3) {
+                const auto* gpack0 = reinterpret_cast<const std::uint32_t*>(pg) + r0 * ng_e * 3;
+                const auto* gpack1 = gpack0 + ng_e * 3;
+                const auto* upack0 = reinterpret_cast<const std::uint32_t*>(pu) + r0 * ng_e * 3;
+                const auto* upack1 = upack0 + ng_e * 3;
+                for (std::size_t g = lane; g < ng_e; g += SG) {
+                    const float sc_g0 = static_cast<float>(gsc0[g]);
+                    const float sc_g1 = static_cast<float>(gsc1[g]);
+                    const float sc_u0 = static_cast<float>(usc0[g]);
+                    const float sc_u1 = static_cast<float>(usc1[g]);
+                    const std::uint32_t* gp0 = gpack0 + g * 3;
+                    const std::uint32_t* gp1 = gpack1 + g * 3;
+                    const std::uint32_t* up0 = upack0 + g * 3;
+                    const std::uint32_t* up1 = upack1 + g * 3;
+                    #pragma unroll
+                    for (int t = 0; t < MAX_M; ++t) {
+                        if (t < M && ((mask >> static_cast<std::uint32_t>(t)) & 1u)) {
+                            const sycl::half* xg = xh + static_cast<std::size_t>(t) * embd + g * 32;
+                            sg0[t] += bmgq3_group32_dot_f16(gp0, sc_g0, xg);
+                            sg1[t] += bmgq3_group32_dot_f16(gp1, sc_g1, xg);
+                            su0[t] += bmgq3_group32_dot_f16(up0, sc_u0, xg);
+                            su1[t] += bmgq3_group32_dot_f16(up1, sc_u1, xg);
+                        }
+                    }
+                }
+            } else {
+                const auto* gpack0 = reinterpret_cast<const std::uint32_t*>(pg) + r0 * ng_e * 4;
+                const auto* gpack1 = gpack0 + ng_e * 4;
+                const auto* upack0 = reinterpret_cast<const std::uint32_t*>(pu) + r0 * ng_e * 4;
+                const auto* upack1 = upack0 + ng_e * 4;
+                for (std::size_t g = lane; g < ng_e; g += SG) {
+                    const float sc_g0 = static_cast<float>(gsc0[g]);
+                    const float sc_g1 = static_cast<float>(gsc1[g]);
+                    const float sc_u0 = static_cast<float>(usc0[g]);
+                    const float sc_u1 = static_cast<float>(usc1[g]);
+                    const auto pwg0 = *reinterpret_cast<const sycl::uint4*>(gpack0 + g * 4);
+                    const auto pwg1 = *reinterpret_cast<const sycl::uint4*>(gpack1 + g * 4);
+                    const auto pwu0 = *reinterpret_cast<const sycl::uint4*>(upack0 + g * 4);
+                    const auto pwu1 = *reinterpret_cast<const sycl::uint4*>(upack1 + g * 4);
+                    const std::uint32_t wg0[4] = {pwg0.x(), pwg0.y(), pwg0.z(), pwg0.w()};
+                    const std::uint32_t wg1[4] = {pwg1.x(), pwg1.y(), pwg1.z(), pwg1.w()};
+                    const std::uint32_t wu0[4] = {pwu0.x(), pwu0.y(), pwu0.z(), pwu0.w()};
+                    const std::uint32_t wu1[4] = {pwu1.x(), pwu1.y(), pwu1.z(), pwu1.w()};
+                    #pragma unroll
+                    for (int t = 0; t < MAX_M; ++t) {
+                        if (t < M && ((mask >> static_cast<std::uint32_t>(t)) & 1u)) {
+                            const auto* xv = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(
+                                xh + static_cast<std::size_t>(t) * embd + g * 32);
+                            float dg0 = 0.0f, dg1 = 0.0f, du0 = 0.0f, du1 = 0.0f, xsum = 0.0f;
+                            #pragma unroll
+                            for (int ww = 0; ww < 4; ++ww) {
+                                const auto x0 = xv[ww * 2];
+                                const auto x1 = xv[ww * 2 + 1];
+                                const float xf0 = static_cast<float>(x0[0]), xf1 = static_cast<float>(x0[1]);
+                                const float xf2 = static_cast<float>(x0[2]), xf3 = static_cast<float>(x0[3]);
+                                const float xf4 = static_cast<float>(x1[0]), xf5 = static_cast<float>(x1[1]);
+                                const float xf6 = static_cast<float>(x1[2]), xf7 = static_cast<float>(x1[3]);
+                                xsum += xf0 + xf1 + xf2 + xf3 + xf4 + xf5 + xf6 + xf7;
+                                const std::uint32_t a0 = wg0[ww], a1 = wg1[ww], b0 = wu0[ww], b1 = wu1[ww];
+                                dg0 += static_cast<float>((a0 >> 0) & 0xFu) * xf0 + static_cast<float>((a0 >> 4) & 0xFu) * xf1 +
+                                       static_cast<float>((a0 >> 8) & 0xFu) * xf2 + static_cast<float>((a0 >> 12) & 0xFu) * xf3 +
+                                       static_cast<float>((a0 >> 16) & 0xFu) * xf4 + static_cast<float>((a0 >> 20) & 0xFu) * xf5 +
+                                       static_cast<float>((a0 >> 24) & 0xFu) * xf6 + static_cast<float>((a0 >> 28) & 0xFu) * xf7;
+                                dg1 += static_cast<float>((a1 >> 0) & 0xFu) * xf0 + static_cast<float>((a1 >> 4) & 0xFu) * xf1 +
+                                       static_cast<float>((a1 >> 8) & 0xFu) * xf2 + static_cast<float>((a1 >> 12) & 0xFu) * xf3 +
+                                       static_cast<float>((a1 >> 16) & 0xFu) * xf4 + static_cast<float>((a1 >> 20) & 0xFu) * xf5 +
+                                       static_cast<float>((a1 >> 24) & 0xFu) * xf6 + static_cast<float>((a1 >> 28) & 0xFu) * xf7;
+                                du0 += static_cast<float>((b0 >> 0) & 0xFu) * xf0 + static_cast<float>((b0 >> 4) & 0xFu) * xf1 +
+                                       static_cast<float>((b0 >> 8) & 0xFu) * xf2 + static_cast<float>((b0 >> 12) & 0xFu) * xf3 +
+                                       static_cast<float>((b0 >> 16) & 0xFu) * xf4 + static_cast<float>((b0 >> 20) & 0xFu) * xf5 +
+                                       static_cast<float>((b0 >> 24) & 0xFu) * xf6 + static_cast<float>((b0 >> 28) & 0xFu) * xf7;
+                                du1 += static_cast<float>((b1 >> 0) & 0xFu) * xf0 + static_cast<float>((b1 >> 4) & 0xFu) * xf1 +
+                                       static_cast<float>((b1 >> 8) & 0xFu) * xf2 + static_cast<float>((b1 >> 12) & 0xFu) * xf3 +
+                                       static_cast<float>((b1 >> 16) & 0xFu) * xf4 + static_cast<float>((b1 >> 20) & 0xFu) * xf5 +
+                                       static_cast<float>((b1 >> 24) & 0xFu) * xf6 + static_cast<float>((b1 >> 28) & 0xFu) * xf7;
+                            }
+                            const float z = 8.0f * xsum;
+                            sg0[t] += (dg0 - z) * sc_g0;
+                            sg1[t] += (dg1 - z) * sc_g1;
+                            su0[t] += (du0 - z) * sc_u0;
+                            su1[t] += (du1 - z) * sc_u1;
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < MAX_M; ++t) {
+                if (t < M && ((mask >> static_cast<std::uint32_t>(t)) & 1u)) {
+                    const float g0 = sycl::reduce_over_group(sg, sg0[t], sycl::plus<float>());
+                    const float g1 = sycl::reduce_over_group(sg, sg1[t], sycl::plus<float>());
+                    const float u0 = sycl::reduce_over_group(sg, su0[t], sycl::plus<float>());
+                    const float u1 = sycl::reduce_over_group(sg, su1[t], sycl::plus<float>());
+                    if (lane == 0) {
+                        const std::size_t abase = (ei * M_z + static_cast<std::size_t>(t)) * ffn;
+                        act[abase + r0] = static_cast<sycl::half>((g0 / (1.0f + sycl::exp(-g0))) * u0);
+                        act[abase + r0 + 1] = static_cast<sycl::half>((g1 / (1.0f + sycl::exp(-g1))) * u1);
+                    }
+                }
+            }
+        });
+    } else {
+        const std::size_t total_rows = ne_cap * ffn;
+        const std::size_t num_wg = ceil_div(total_rows, PAIRS_PER_WG);
+        q.parallel_for(sycl::nd_range<1>(num_wg * SG * PAIRS_PER_WG, SG * PAIRS_PER_WG),
+                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = item.get_sub_group();
+            const std::size_t lane = sg.get_local_id()[0];
+            const std::size_t row = item.get_group(0) * PAIRS_PER_WG + sg.get_group_id()[0];
+            const std::size_t ne = *n_exp_dev <= ne_cap ? *n_exp_dev : ne_cap;
+            if (row >= ne * ffn) return;
+            const std::size_t ei = row / ffn;
+            const std::uint32_t mask = exp_tok_mask[ei];
+            if (mask == 0u) return;
+            const std::size_t r = row % ffn;
+            const std::uint32_t* d = desc + ei * 16;
+            const std::uint64_t pg = static_cast<std::uint64_t>(d[0]) | (static_cast<std::uint64_t>(d[1]) << 32);
+            const std::uint64_t psg = static_cast<std::uint64_t>(d[2]) | (static_cast<std::uint64_t>(d[3]) << 32);
+            const std::uint64_t pu = static_cast<std::uint64_t>(d[4]) | (static_cast<std::uint64_t>(d[5]) << 32);
+            const std::uint64_t psu = static_cast<std::uint64_t>(d[6]) | (static_cast<std::uint64_t>(d[7]) << 32);
+            const bool is_q3 = (d[14] & 1u) != 0;
+            const auto* gsc = reinterpret_cast<const sycl::half*>(psg) + r * ng_e;
+            const auto* usc = reinterpret_cast<const sycl::half*>(psu) + r * ng_e;
+            for (int t = 0; t < M; ++t) {
+                if (!((mask >> static_cast<std::uint32_t>(t)) & 1u)) continue;
+                const sycl::half* xt = xh + static_cast<std::size_t>(t) * embd;
+                float gsum = is_q3
+                    ? bmgq3_row_dot_dev(reinterpret_cast<const std::uint32_t*>(pg) + r * ng_e * 3, gsc, xt, embd, lane, SG)
+                    : bmgq4_row_dot_dev(reinterpret_cast<const std::uint32_t*>(pg) + r * ng_e * 4, gsc, xt, embd, lane, SG);
+                float usum = is_q3
+                    ? bmgq3_row_dot_dev(reinterpret_cast<const std::uint32_t*>(pu) + r * ng_e * 3, usc, xt, embd, lane, SG)
+                    : bmgq4_row_dot_dev(reinterpret_cast<const std::uint32_t*>(pu) + r * ng_e * 4, usc, xt, embd, lane, SG);
+                gsum = sycl::reduce_over_group(sg, gsum, sycl::plus<float>());
+                usum = sycl::reduce_over_group(sg, usum, sycl::plus<float>());
+                if (lane == 0) {
+                    act[(ei * M_z + static_cast<std::size_t>(t)) * ffn + r] =
+                        static_cast<sycl::half>((gsum / (1.0f + sycl::exp(-gsum))) * usum);
+                }
+            }
+        });
+    }
+
+    // Phase 2: down projection across unique experts; load each down weight ONCE per group across all active tokens.
+    if ((embd % 2) == 0) {
+        const std::size_t half_embd = embd / 2;
+        const std::size_t num_wg = ceil_div(half_embd, PAIRS_PER_WG);
+        q.parallel_for(sycl::nd_range<1>(num_wg * SG * PAIRS_PER_WG, SG * PAIRS_PER_WG),
+                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = item.get_sub_group();
+            const std::size_t lane = sg.get_local_id()[0];
+            const std::size_t r0 = (item.get_group(0) * PAIRS_PER_WG + sg.get_group_id()[0]) * 2;
+            if (r0 >= embd) return;
+            const std::size_t ne = *n_exp_dev <= ne_cap ? *n_exp_dev : ne_cap;
+            float acc0[MAX_M], acc1[MAX_M];
+            #pragma unroll
+            for (int t = 0; t < MAX_M; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+
+            for (std::size_t ei = 0; ei < ne; ++ei) {
+                const std::uint32_t mask = exp_tok_mask[ei];
+                if (mask == 0u) continue;
+                const std::uint32_t* d = desc + ei * 16;
+                const std::uint64_t pd = static_cast<std::uint64_t>(d[8]) | (static_cast<std::uint64_t>(d[9]) << 32);
+                const std::uint64_t psd = static_cast<std::uint64_t>(d[10]) | (static_cast<std::uint64_t>(d[11]) << 32);
+                const bool is_q3 = (d[14] & 1u) != 0;
+                const auto* ds0 = reinterpret_cast<const sycl::half*>(psd) + r0 * ng_f;
+                const auto* ds1 = ds0 + ng_f;
+                float p0[MAX_M], p1[MAX_M];
+                #pragma unroll
+                for (int t = 0; t < MAX_M; ++t) { p0[t] = 0.0f; p1[t] = 0.0f; }
+
+                if (is_q3) {
+                    const auto* dp0 = reinterpret_cast<const std::uint32_t*>(pd) + r0 * ng_f * 3;
+                    const auto* dp1 = dp0 + ng_f * 3;
+                    for (std::size_t g = lane; g < ng_f; g += SG) {
+                        const float sc0 = static_cast<float>(ds0[g]);
+                        const float sc1 = static_cast<float>(ds1[g]);
+                        const std::uint32_t* gp0 = dp0 + g * 3;
+                        const std::uint32_t* gp1 = dp1 + g * 3;
+                        #pragma unroll
+                        for (int t = 0; t < MAX_M; ++t) {
+                            if (t < M && ((mask >> static_cast<std::uint32_t>(t)) & 1u)) {
+                                const sycl::half* ag = act + (ei * M_z + static_cast<std::size_t>(t)) * ffn + g * 32;
+                                p0[t] += bmgq3_group32_dot_f16(gp0, sc0, ag);
+                                p1[t] += bmgq3_group32_dot_f16(gp1, sc1, ag);
+                            }
+                        }
+                    }
+                } else {
+                    const auto* dp0 = reinterpret_cast<const std::uint32_t*>(pd) + r0 * ng_f * 4;
+                    const auto* dp1 = dp0 + ng_f * 4;
+                    for (std::size_t g = lane; g < ng_f; g += SG) {
+                        const float sc0 = static_cast<float>(ds0[g]);
+                        const float sc1 = static_cast<float>(ds1[g]);
+                        const auto pw0 = *reinterpret_cast<const sycl::uint4*>(dp0 + g * 4);
+                        const auto pw1 = *reinterpret_cast<const sycl::uint4*>(dp1 + g * 4);
+                        const std::uint32_t w0[4] = {pw0.x(), pw0.y(), pw0.z(), pw0.w()};
+                        const std::uint32_t w1[4] = {pw1.x(), pw1.y(), pw1.z(), pw1.w()};
+                        #pragma unroll
+                        for (int t = 0; t < MAX_M; ++t) {
+                            if (t < M && ((mask >> static_cast<std::uint32_t>(t)) & 1u)) {
+                                const auto* av = reinterpret_cast<const sycl::vec<sycl::half, 4>*>(
+                                    act + (ei * M_z + static_cast<std::size_t>(t)) * ffn + g * 32);
+                                float d0 = 0.0f, d1 = 0.0f, xsum = 0.0f;
+                                #pragma unroll
+                                for (int ww = 0; ww < 4; ++ww) {
+                                    const auto av0 = av[ww * 2];
+                                    const auto av1 = av[ww * 2 + 1];
+                                    const float a0 = static_cast<float>(av0[0]), a1 = static_cast<float>(av0[1]);
+                                    const float a2 = static_cast<float>(av0[2]), a3 = static_cast<float>(av0[3]);
+                                    const float a4 = static_cast<float>(av1[0]), a5 = static_cast<float>(av1[1]);
+                                    const float a6 = static_cast<float>(av1[2]), a7 = static_cast<float>(av1[3]);
+                                    xsum += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+                                    const std::uint32_t q0 = w0[ww], q1 = w1[ww];
+                                    d0 += static_cast<float>((q0 >> 0) & 0xFu) * a0 + static_cast<float>((q0 >> 4) & 0xFu) * a1 +
+                                          static_cast<float>((q0 >> 8) & 0xFu) * a2 + static_cast<float>((q0 >> 12) & 0xFu) * a3 +
+                                          static_cast<float>((q0 >> 16) & 0xFu) * a4 + static_cast<float>((q0 >> 20) & 0xFu) * a5 +
+                                          static_cast<float>((q0 >> 24) & 0xFu) * a6 + static_cast<float>((q0 >> 28) & 0xFu) * a7;
+                                    d1 += static_cast<float>((q1 >> 0) & 0xFu) * a0 + static_cast<float>((q1 >> 4) & 0xFu) * a1 +
+                                          static_cast<float>((q1 >> 8) & 0xFu) * a2 + static_cast<float>((q1 >> 12) & 0xFu) * a3 +
+                                          static_cast<float>((q1 >> 16) & 0xFu) * a4 + static_cast<float>((q1 >> 20) & 0xFu) * a5 +
+                                          static_cast<float>((q1 >> 24) & 0xFu) * a6 + static_cast<float>((q1 >> 28) & 0xFu) * a7;
+                                }
+                                const float z = 8.0f * xsum;
+                                p0[t] += (d0 - z) * sc0;
+                                p1[t] += (d1 - z) * sc1;
+                            }
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int t = 0; t < MAX_M; ++t) {
+                    if (t < M && ((mask >> static_cast<std::uint32_t>(t)) & 1u)) {
+                        const float wt = exp_tok_w[ei * 8 + t];
+                        acc0[t] += wt * p0[t];
+                        acc1[t] += wt * p1[t];
+                    }
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < MAX_M; ++t) {
+                if (t < M) {
+                    const float v0 = sycl::reduce_over_group(sg, acc0[t], sycl::plus<float>());
+                    const float v1 = sycl::reduce_over_group(sg, acc1[t], sycl::plus<float>());
+                    if (lane == 0) {
+                        for (int s = 0; s < hc; ++s) {
+                            const float inj = inject[t * hc + s];
+                            const std::size_t off = (static_cast<std::size_t>(t) * static_cast<std::size_t>(hc) +
+                                                     static_cast<std::size_t>(s)) * embd + r0;
+                            res_hc[off] += v0 * inj;
+                            res_hc[off + 1] += v1 * inj;
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        const std::size_t num_wg = ceil_div(embd, PAIRS_PER_WG);
+        q.parallel_for(sycl::nd_range<1>(num_wg * SG * PAIRS_PER_WG, SG * PAIRS_PER_WG),
+                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = item.get_sub_group();
+            const std::size_t lane = sg.get_local_id()[0];
+            const std::size_t r = item.get_group(0) * PAIRS_PER_WG + sg.get_group_id()[0];
+            if (r >= embd) return;
+            const std::size_t ne = *n_exp_dev <= ne_cap ? *n_exp_dev : ne_cap;
+            for (int t = 0; t < M; ++t) {
+                float acc = 0.0f;
+                for (std::size_t ei = 0; ei < ne; ++ei) {
+                    if (!((exp_tok_mask[ei] >> static_cast<std::uint32_t>(t)) & 1u)) continue;
+                    const std::uint32_t* d = desc + ei * 16;
+                    const std::uint64_t pd = static_cast<std::uint64_t>(d[8]) | (static_cast<std::uint64_t>(d[9]) << 32);
+                    const std::uint64_t psd = static_cast<std::uint64_t>(d[10]) | (static_cast<std::uint64_t>(d[11]) << 32);
+                    const bool is_q3 = (d[14] & 1u) != 0;
+                    const auto* dsc = reinterpret_cast<const sycl::half*>(psd) + r * ng_f;
+                    const sycl::half* ae = act + (ei * M_z + static_cast<std::size_t>(t)) * ffn;
+                    const float p = is_q3
+                        ? bmgq3_row_dot_dev(reinterpret_cast<const std::uint32_t*>(pd) + r * ng_f * 3, dsc, ae, ffn, lane, SG)
+                        : bmgq4_row_dot_dev(reinterpret_cast<const std::uint32_t*>(pd) + r * ng_f * 4, dsc, ae, ffn, lane, SG);
+                    acc += exp_tok_w[ei * 8 + t] * p;
+                }
+                acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                if (lane == 0) {
+                    for (int s = 0; s < hc; ++s) {
+                        const std::size_t off = (static_cast<std::size_t>(t) * static_cast<std::size_t>(hc) +
+                                                 static_cast<std::size_t>(s)) * embd + r;
+                        res_hc[off] += acc * inject[t * hc + s];
+                    }
+                }
+            }
+        });
+    }
+}
+} // namespace
+
+void kernel_moe_verify_batch_hc_f16(const std::uint16_t* x_f16,
+                                    const std::uint32_t* desc,
+                                    const std::uint32_t* exp_tok_mask,
+                                    const float* exp_tok_w,
+                                    const std::uint32_t* n_exp_dev,
+                                    float* res_hc,
+                                    const float* inject,
+                                    int M, std::size_t max_exp,
+                                    std::size_t embd, std::size_t ffn, int hc) {
+    if (M <= 0 || M > 8 || max_exp == 0 || embd == 0 || ffn == 0 || hc <= 0) return;
+    if (M <= 4) {
+        launch_moe_verify_batch_hc_f16_impl<4>(x_f16, desc, exp_tok_mask, exp_tok_w, n_exp_dev,
+                                               res_hc, inject, M, max_exp, embd, ffn, hc);
+    } else if (M == 5) {
+        launch_moe_verify_batch_hc_f16_impl<5>(x_f16, desc, exp_tok_mask, exp_tok_w, n_exp_dev,
+                                               res_hc, inject, M, max_exp, embd, ffn, hc);
+    } else {
+        launch_moe_verify_batch_hc_f16_impl<8>(x_f16, desc, exp_tok_mask, exp_tok_w, n_exp_dev,
+                                               res_hc, inject, M, max_exp, embd, ffn, hc);
+    }
 }
 
 } // namespace battlemage
