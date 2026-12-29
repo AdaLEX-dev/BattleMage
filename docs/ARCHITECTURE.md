@@ -1,6 +1,6 @@
 # Battlemage Architecture Reference
 
-> **Status:** `v0.9.8` (Layer-Major XMX Prefill) is verified on Arc B580 (`experimental`). Builds on `v0.9.7` chunked W4A8 XMX prefill with Layer-Major full-prompt scheduling (every non-VRAM expert loaded once per layer, `dup=0`), XMX GDN WY (`1,794 → 425–432 ms`, scalar fallback `< 6.1e-9` / `< 6.7e-8` parity), direct-global XMX QSA FlashAttention (`529 → 211–227 ms`), paired-tile grouped XMX MoE (`gateup 638 → 187 ms`, `down 352 → 115 ms`), adaptive up-to-5,120 MiB pinned spillover + direct pinned DMA + overlapped async disk reads/background writeback, and token/PLE row dedup. Verified 4K needle-in-haystack warm prefill: `3,209–3,278 ms` (`1,158–1,184 tok/s`, exact `COBALT-HERON-4827`, `6.1 GiB` peak host RAM; cold `BATTLEMAGE_BMG_CACHE=0`: `17.54 s` / `216.5 tok/s`, `11.7 GiB` peak RAM), warm 16-tok decode `124.41 tok/s` median of medians (peak `129.23 tok/s`). See [`HANDOFF.MD`](../HANDOFF.MD) for verified benchmarks.
+> **Status:** `v1.0.5` + Heretic-v3 default (`experimental`). Builds on `v0.9.8` Layer-Major XMX prefill + `EXL3 2.0 W_pack` (`BMGEWP01`, 128-K supertile `ESIMD dp4a + XMX DPAS` arena, `7,830 MiB`, **100% VRAM-resident, `0` spill**), fused batched HC (`BATTLEMAGE_HC_FUSED_BATCH=1`), fused W4A8 greedy `lm_head` argmax (`BATTLEMAGE_LM_FUSED_ARGMAX=1`), `Glimpse v1` Q4 `w_sel_h`, `CopySuffixDrafter` hybrid copy-first + native `blk.40` MTP (`SPEC_MODE=3`), compact-list sparse QSA prefill (`BATTLEMAGE_QSA_SPARSE_MIN_CTX=8192`), in-process C-ABI wrapper `tools/battlemage_capi.cpp` (`battlemage_capi.dll`), and command-graph queue-wait / scratch-reallocation UAF fixes in `qwen4_gpu.cpp` (`clear_graphs()` waits for in-flight graphs before destroying `exec`/`pre_ple_exec`, and every buffer/scratch growth clears graphs before reallocating). Active flagship weights: `Qwen4-35B-A3B-Uncensored-Heretic-v3` (`UD-Q4_K_XL`, `models/qwen4-heretic-v3/`); OG Qwen4 archived at `models/archive/qwen4-og/`. See [`README.md`](../README.md), [`docs/qwen4-roadmap.md`](qwen4-roadmap.md), and [`HANDOFF.MD`](../HANDOFF.MD).
 
 Battlemage is a from-scratch C++20 LLM inference engine targeting **Intel Arc Battlemage (`bmg-g21`, Xe2-HPG)** discrete GPUs via oneAPI Level Zero / SYCL and ESIMD XMX kernels.
 
@@ -16,7 +16,7 @@ Battlemage is a from-scratch C++20 LLM inference engine targeting **Intel Arc Ba
 | CPU | [`battlemage-cpu/`](../battlemage-cpu/) | `Model` loader (`cpu_kernels.cpp`), `Qwen4Config` parser, complete `Qwen4CpuEngine` reference (`qwen4_cpu.cpp`: 4-stream HC, GDN, QSA indexer + top-k, PLE n-gram + dilated conv, MoE top-8 + shared expert, IMROPE). |
 | Kernels | [`battlemage-kernels/`](../battlemage-kernels/) | All SYCL/ESIMD/XMX GPU kernels (`src/kernels_sycl.cpp`), CPU reference fallbacks (`src/kernels.cpp`), public declarations ([`include/kernels.h`](../battlemage-kernels/include/kernels.h)). |
 | Runtime | [`battlemage-runtime/`](../battlemage-runtime/) | Dense Llama/Qwen/Gemma GPU runtime + prefix CoW cache + `SYCL command_graph` (`runtime.cpp`), `ContinuousBatchScheduler` (`batch_scheduler.cpp`), Qwen4 Arc B580 backend (`src/qwen4_gpu.h`, `src/qwen4_gpu.cpp`). |
-| CLI & Bench | [`tools/`](../tools/) | `battlemage.exe` interactive CLI & ChatML streaming ([`main.cpp`](../tools/main.cpp)), `battlemage-bench.exe` benchmark harness (`bench.cpp`). |
+| CLI & Bench | [`tools/`](../tools/) | `battlemage.exe` interactive CLI & ChatML streaming ([`main.cpp`](../tools/main.cpp)), `battlemage-bench.exe` benchmark harness (`bench.cpp`), optional loopback SSE API (`api_server.h`), thin in-process C-ABI DLL ([`battlemage_capi.cpp`](../tools/battlemage_capi.cpp) → `battlemage_capi.dll` for PhantomBlood). |
 | Tests | [`tests/`](../tests/) | Unit & parity suites: device, memory, tokenizer, sampling, quant, `quant_sycl`, `sycl_kernels`, `gpu_inference`, `paged_kv`, `qwen4` (CPU: 8 tests; SYCL AOT: 10 tests with v0.9.0 WIP). |
 | Docs | [`docs/`](../docs/) | Index ([`README.md`](README.md)), master roadmap ([`roadmap.md`](roadmap.md)), Qwen4 checklist ([`qwen4-roadmap.md`](qwen4-roadmap.md)), architecture ([`ARCHITECTURE.md`](ARCHITECTURE.md)), memory map ([`MEMORY_MAP.md`](MEMORY_MAP.md)), model seams ([`architecture-seams.md`](architecture-seams.md)), `BattleTendency` ([`battletendency-bake.md`](battletendency-bake.md)), `ROADMAP_V09_V12.md`, and static HQ Pages portal ([`index.html`](index.html)). |
 
@@ -155,7 +155,7 @@ Used for standard dense GGUF models (`!model->is_qwen4()`):
 ### `battlemage.exe` CLI Flags ([`tools/main.cpp`](../tools/main.cpp))
 | Flag | Default | Description |
 |---|---|---|
-| `--model <path>` | `models/example.gguf` | Path to GGUF (for sharded models, shard 1 or 2 auto-discovers the rest). |
+| `--model <path>` | `models/example.gguf` | Path to GGUF (for sharded models, shard 1 or 2 auto-discovers the rest). Positional model path also accepted. |
 | `--tokenizer <path>` | auto from GGUF | Optional external tokenizer path. |
 | `--prompt <text>` | `"Hello, Battlemage!"` | Raw completion prompt. |
 | `--prompt-file <path>` | — | Read raw completion prompt from a UTF-8 file. |
@@ -165,12 +165,22 @@ Used for standard dense GGUF models (`!model->is_qwen4()`):
 | `--tokens <n>` | `64` | Maximum new tokens to generate. |
 | `--temp <f>` | `0.0` | Sampling temperature (`0.0` = greedy). |
 | `--top-p <f>` | `0.9` | Nucleus sampling threshold. |
-| `--ctx <n>` | `4096` | Context length for dense paged KV pool. |
+| `--ctx <n>` | `4096` | Context length for dense paged KV pool / Qwen4 QSA KV-Q8 arena. |
 | `--quant <mode>` | `q4` | Dense weight mode: `fp16 \| fp8 \| q4 \| q3`. |
 | `--kv-q8` | off | Enable quantized `KV-Q8` paged KV cache (dense path). |
 | `--cpu` | off | Force CPU reference backend. |
 | `--info` | off | Print detected compute device info and exit. |
 | `--show-tokens` | off | Print tokenized prompt IDs and exit. |
+| `--serve` / `--port <n>` | off / `18080` | Optional loopback `127.0.0.1` OpenAI-compatible SSE API (not needed by PhantomBlood, which uses `battlemage_capi.dll` in-process). |
+
+### `battlemage_capi.dll` C-ABI (`tools/battlemage_capi.cpp`)
+- Exports: `bm_capi_version`, `bm_is_loaded`, `bm_unload`, `bm_load(path, ctx, quant, kv_q8, err, err_cap)`, `bm_generate_chat`, `bm_generate_messages` (multi-turn JSON history, Qwen4 `Reasoning effort is set to high/off.` + ``/`` prefill + control-token reconstruction for ``, ``, `<tool_call>`, `</tool_call>` + native `"tool"` role), `bm_last_stats_json`.
+- Auto-enables `BATTLEMAGE_EXPERT_EXL3=1`, `BATTLEMAGE_EXL3_WPACK=1`, `BATTLEMAGE_DXGI_ARENA=1`, `BATTLEMAGE_QSA_KV_Q8=1`, `BATTLEMAGE_SPEC_MODE=3`, `BATTLEMAGE_EXPERT_USAGE=0` when a Qwen4 GGUF has sibling `qwen4-experts-wpack.bmgexl3` (or `qwen4-experts.bmgexl3`).
+- **Adding another model family:** add a chat-template branch in `format_messages_prompt()` instead of editing `tokenizer.cpp`.
+
+### Command-Graph Safety Contract (`qwen4_gpu.cpp`)
+- `clear_graphs()` calls `get_sycl_queue().wait()` whenever any captured graph, active recording, or `pending_pre_ple_exec` is live before resetting `graph_slots`, `verify_graphs_`, `df_draft_graphs_`, and `active_mod_graph`.
+- Any `Buffer` growth (`grow_hc`, `grow_buf`, `prefill_chunk_begin`, `verify`, QSA KV pool resize) and any `ensure_sycl_scratch_capacity()` growth **must call `clear_graphs()` before reallocating or freeing**; otherwise captured graphs hold dangling USM pointers and trigger `ze_intel_gpu64.dll` `0xc0000005` during multi-turn runs.
 
 ### `BATTLEMAGE_*` Environment Variables (Qwen4 Backend)
 | Variable | Default | Description |

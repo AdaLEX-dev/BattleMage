@@ -1,16 +1,18 @@
 # Battlemage Documentation Index
 
-This directory is the primary index for Battlemage (`v1.0.5` Phase D, `experimental`) and the multi-phase roadmap across `Qwen4`, `PhantomBlood`, and `BattleTendency`.
+This directory is the primary index for Battlemage (`v1.0.5` Phase D, `experimental`), `BowandArrow`, `PhantomBlood`, and the multi-phase roadmap toward new models (`NemoChonk-Nano-95B-A7B` / `BattleTendency`).
 
-## Current Active Stage
+## Current Active State
 
-- **Version:** `v1.0.5` **Qwen4 Final** (`experimental`) — `EXL3 2.0 W_pack` + fused batched HC + fused W4A8 greedy `lm_head` argmax + `Glimpse v1` Q4 `w_sel_h` + `CopySuffixDrafter` hybrid copy-first+MTP (`SPEC_MODE=3`) + compact-list sparse QSA prefill (`8192` crossover). **100% VRAM-resident, `0` spill, `690–1,003 MiB` peak RAM incl. `104K`.**
+- **Version:** `v1.0.5` **Qwen4 Final + Heretic-v3 Default** (`experimental`) — `EXL3 2.0 W_pack` + fused batched HC + fused W4A8 greedy `lm_head` argmax + `Glimpse v1` Q4 `w_sel_h` + `CopySuffixDrafter` hybrid copy-first+MTP (`SPEC_MODE=3`) + compact-list sparse QSA prefill (`8192` crossover) + **`clear_graphs()` queue-wait / scratch-realloc UAF fixes** (eliminating `ze_intel_gpu64.dll` multi-turn crashes at default `SPEC_MODE=3` + `GRAPH=1`). **100% VRAM-resident, `0` spill, `690–1,003 MiB` peak RAM incl. `104K`.**
+  - **Active flagship model:** `Qwen4-35B-A3B-Uncensored-Heretic-v3` (`UD-Q4_K_XL`, `models/qwen4-heretic-v3/`, `10,240/10,240` experts in `BMGEWP01` W_pack arena, `8,210,350,144` B, resident fingerprint `0xd1ee5e35c179ce4a`). Archive of OG Qwen4: `models/archive/qwen4-og/` (`32` files, `109,390,157,421` B, resident fingerprint `0x6e42845fbc1342e3`).
   - Prefill: `src_dump_4k` **`1,133.9 tok/s`**, `b4k` **`1,258.7 tok/s`**, `src_dump_16k` **`1,008.5 tok/s`**, **`b96k_104k` `851.0 tok/s` (`122.7 s`, 1.88× faster!)** with exact `OBSIDIAN-LYNX-9642.` recall.
-  - Decode (`T=0`, `EXPERT_USAGE=0`): `prose` **`82.52`** (`87.29` pure MTP K=3), `code` **`104.38`** (`152.16` med), `json` **`122.85`** (`236.41` peak), `math` **`116.32`** (`sag`), `file_edit` **`129.25`** (`236.71` peak), `post4k` **`91.37`**, `fib` **`141.63`** (`glimpse`, `AL=6.12`).
-  - Quality & Verification: CPU **`8/8` (`0` warnings)**, SYCL AOT **`1–19` ALL PASS**, **`FP64_MODULES=0`**, `EXL3 2.0 W_pack` **`4/4` quality gate PASS (`raw=PASS, helper_prefix=False`)**, **4/4 loopback OpenAI SSE API modes PASS**.
+  - Decode (`T=0`, `EXPERT_USAGE=0`): `prose` **`82.52`** (`87.29` pure MTP K=3; Heretic-v3 `91.16`), `code` **`104.38`** (`152.16` med; Heretic-v3 `120.92` mean), `json` **`122.85`** (`236.41` peak), `math` **`116.32`** (`sag`), `file_edit` **`129.25`** (`236.71` peak), `post4k` **`91.37`**, `fib` **`141.63`** (`glimpse`, `AL=6.12`).
+  - Quality & Verification: CPU **`8/8` (`0` warnings)**, SYCL AOT **`1–19` ALL PASS**, **`FP64_MODULES=0`**, `EXL3 2.0 W_pack` **`4/4` quality gate PASS (`raw=PASS, helper_prefix=False`)**, **4/4 loopback OpenAI SSE API modes PASS**, Heretic-v3 A/B (`3/3` quality, `0` spill/disk/cpu).
 - **Live portal:** <https://foccidant.pages.dev/sites/Battlemage/>
-- **Primary model:** `Qwen4-35B-A3B` (`qwen4exp`) on Intel Arc B580 (`bmg-g21`, 12 GB VRAM) under a 16 GB host RAM ceiling.
-- **Next milestones:** **Qwen4 cleared for Phase 2 `PhantomBlood`** ([`docs/qwen4-roadmap.md`](qwen4-roadmap.md) §15, [`docs/excavation-audit.md`](excavation-audit.md)); next phases are `PhantomBlood` (Phase 2), Qwen4-in-`PhantomBlood` calibration (Phase 3), and `BattleTendency` (Phase 4).
+- **Default client:** [PhantomBlood](../PhantomBlood/README.md) (pure-Blood Antigravity-style workbench, zero HTTP server, in-process `battlemage_capi.dll`).
+- **Model converter / verifier / archiver:** [BowandArrow](../BowandArrow/README.md) (`inspect`, `pack-exl3`, `bake`, `verify`, `compare`, `archive`).
+- **Next model onboarding:** [`F:\Programming\PhantomBlood\docs\next-model-onboarding.md`](../../PhantomBlood/docs/next-model-onboarding.md) — exact checklist for onboarding any new model into Battlemage + PhantomBlood (`NemoChonk` / `BattleTendency` or sibling architectures).
 
 ## Master & Stage Roadmaps
 

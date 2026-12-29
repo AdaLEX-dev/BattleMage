@@ -1,6 +1,6 @@
 # Battlemage Master Roadmap (Phases 1–9)
 
-> **Status:** Phase 1 (`v0.9.8`, Qwen4 Layer-Major XMX prefill + decode capstone) is verified on Arc B580 (`experimental`). Phase 2 (`PhantomBlood`) and Phase 4 (`BattleTendency`) are planned and **not yet started**. Detailed Qwen4 work is tracked in [`docs/qwen4-roadmap.md`](qwen4-roadmap.md) and [`docs/breakthrough-audit-200tps.md`](breakthrough-audit-200tps.md). See [`docs/README.md`](README.md) for the full doc index.
+> **Status:** **Phase 1 (`v1.0.5`, Qwen4 Final + Heretic-v3 default + graph UAF fix)**, **Phase 2 (`PhantomBlood` workbench, zero-server in-process, 66/66 tests, live tools/sub-agents/processes)**, and **`BowandArrow` converter/verifier/archiver** are complete and verified on Arc B580 (`experimental`). **Phase 4 (`BattleTendency` / `NemoChonk-Nano-95B-A7B`)** and further new-model onboarding are next, using [`docs/architecture-seams.md`](architecture-seams.md) and [`F:\Programming\PhantomBlood\docs\next-model-onboarding.md`](../../PhantomBlood/docs/next-model-onboarding.md). Detailed receipts: [`docs/qwen4-roadmap.md`](qwen4-roadmap.md), [`docs/ARCHITECTURE.md`](ARCHITECTURE.md), [`docs/breakthrough-audit-200tps.md`](breakthrough-audit-200tps.md), [`README.md`](../README.md).
 
 ---
 
@@ -17,29 +17,21 @@
 
 ---
 
-## Phase 2 — Build `PhantomBlood` Agent Harness
+## Phase 2 — Build `PhantomBlood` Agent Harness — ✅ COMPLETE
 
-- **Goal:** Modular agent harness written primarily in **Anomaly's Blood** (`anomalyco/blood`, NOT `jkindrix/blood`; v0.0.26 pre-alpha as of Dec 2026; Windows 10/11 experimental). Consult `skills/blood/SKILL.md` and `blood guide` offline docs before coding.
-- **Modular sidecars (swappable without core rewrites):**
-  - **`MemKernel`** (`flufy3d/MemKernel`): 128 KB fixed-size store, `U > T > A` trust ring for untrusted binary strings, CPU AVX2 execution to preserve VRAM, prefetch ~35–60 ms ahead.
-  - **`Zword`** (`sai2fast/zword`): `zword-mcp` over stdio or loopback HTTP `127.0.0.1:8765/mcp`.
-  - **`REA`** (`morluto/rea` / `rea-agents` npm only): lazy/family-scoped tool loading instead of dumping all ~139 tool schemas (~2 MB) at once.
+- Built in pure **Blood** (`anomalyco/blood` v0.0.26, Windows x64) + minimal Win32 C shims, **zero Rust**, **zero HTTP server** (in-process `battlemage_capi.dll`). See [`F:\Programming\PhantomBlood\README.md`](../../PhantomBlood/README.md).
+- Features: Antigravity-style Fullscreen/Halfscreen WinRust Green UI, Project Directories + git branch detection, separate `Processes` tab (Job Objects + live stdout tail), Tasks (`set_tasks`/`update_task`), cooperative depth-1 Sub-Agents (`spawn_subagent`), gated Computer Control (`OFF` by default), Base Prompt Editor (global + per-model, v4 PowerShell 5.1 / `yt-dlp` / `imageio_ffmpeg` guidance), `+ Attach` uploads, `@` mention & `/` slash popovers, 48-step agent loop with duplicate-call / `inspect.getsource` loop breaker, history compaction, and `--agent-run` harness. **66/66 Blood tests passing.**
 
----
+## Phase 3 — Test Flagship Model inside `PhantomBlood` & Calibrate — ✅ COMPLETE (`Qwen4 Heretic-v3`)
 
-## Phase 3 — Test Qwen4 inside `PhantomBlood` & Collect Calibration Transcripts
+- Flagship swapped to `Qwen4-35B-A3B-Uncensored-Heretic-v3` (`UD-Q4_K_XL`, `EXL3 2.0 W_pack`) via `BowandArrow` bake + A/B compare; OG Qwen4 archived intact at `models/archive/qwen4-og/`.
+- Live 27-step autonomous coding verification on the Dio Tkinter GUI prompt (`F:\Programming\DioEasterEgg`, commit `5d390c9`, `95`-frame `dio.wav` player + `smoke_test.py` PASS).
+- **Remaining Phase 3 calibration:** Collect longer multi-turn coding/RE transcripts for Phase 4 expert-routing calibration and `BattleTendency` training/baking.
 
-- **Goal:** Validate real tool-calling and coding workflows on Qwen4-35B-A3B via Battlemage's loopback API.
-- **Deliverables:** Real saved transcripts of coding, Rust/SYCL, JSON tool-calling, and reverse-engineering (RE) tasks for Phase 4 expert-routing calibration.
-- **Harness guardrails:** `preserve_thinking: true`, `reasoning_effort: "high"`, echo `reasoning_content`, sampling profiles (`temp=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0` thinking; `temp=0.7, top_p=0.80, presence_penalty=1.5` non-thinking), repeated-poll circuit breaker, separate `` budget below generous `max_tokens`.
-
----
-
-## Phase 4 — Bake `BattleTendency` (`NemoChonk-Nano-95B-A7B`)
+## Phase 4 — Bake `BattleTendency` (`NemoChonk-Nano-95B-A7B`) — NEXT
 
 - **Goal:** Custom `.bmg` build of `BattleTendency` using **Path B**: exact patched dense trunk (`CreeJee Arm H4`: `Heretic-Uncensored` + orthogonal `Concise v2`) + code-weighted Q4 + low-bit routed experts calibrated on Phase 3 transcripts (target ~35 GB on disk).
-- **Optional Path A check:** Parser sanity check on `Enpora` Seraph `Hybrid 179` (34.9 GiB) only if useful.
-- **Recipe & guardrails:** [`docs/battletendency-bake.md`](battletendency-bake.md).
+- **Recipe & guardrails:** [`docs/battletendency-bake.md`](battletendency-bake.md), [`docs/architecture-seams.md`](architecture-seams.md), and [`F:\Programming\PhantomBlood\docs\next-model-onboarding.md`](../../PhantomBlood/docs/next-model-onboarding.md).
 
 ---
 

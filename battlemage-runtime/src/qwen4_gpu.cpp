@@ -4238,7 +4238,11 @@ struct Qwen4GpuBackend::Impl {
         const std::size_t mc = static_cast<std::size_t>(std::max(M, 8));
         bool grew = false;
         auto grow_hc = [&](Buffer& b, std::size_t need) {
-            if (b.size() < need) { b = Buffer(need); grew = true; }
+            if (b.size() < need) {
+                clear_graphs();
+                b = Buffer(need);
+                grew = true;
+            }
         };
         grow_hc(pre_hc_xn_f32, mc * hc_dim * sizeof(float));
         grow_hc(pre_hc_xn_f16, mc * hc_dim * sizeof(uint16_t));
@@ -4326,7 +4330,11 @@ struct Qwen4GpuBackend::Impl {
         const std::size_t mc = static_cast<std::size_t>(std::max(M, 8));
         bool grew = false;
         auto grow_hc = [&](Buffer& b, std::size_t need) {
-            if (b.size() < need) { b = Buffer(need); grew = true; }
+            if (b.size() < need) {
+                clear_graphs();
+                b = Buffer(need);
+                grew = true;
+            }
         };
         grow_hc(pre_hc_xn_f32, mc * hc_dim * sizeof(float));
         grow_hc(pre_hc_xn_f16, mc * hc_dim * sizeof(uint16_t));
@@ -4874,6 +4882,14 @@ struct Qwen4GpuBackend::Impl {
     bool graph_warned_disabled = false;
 
     void clear_graphs() {
+        const bool any_active =
+            active_mod_graph.has_value() || pending_pre_ple_exec.has_value() ||
+            graph_slots[0][0].valid || graph_slots[0][1].valid ||
+            graph_slots[1][0].valid || graph_slots[1][1].valid ||
+            graph_recording;
+        if (any_active) {
+            try { get_sycl_queue().wait(); } catch (...) {}
+        }
         for (int i = 0; i < 2; ++i) {
             for (int b = 0; b < 2; ++b) {
                 graph_slots[i][b].valid = false;
@@ -6144,7 +6160,11 @@ struct Qwen4GpuBackend::Impl {
         const std::size_t mc = static_cast<std::size_t>(std::max(M, 8));
         bool grew = false;
         auto grow_hc = [&](Buffer& b, std::size_t need) {
-            if (b.size() < need) { b = Buffer(need); grew = true; }
+            if (b.size() < need) {
+                clear_graphs();
+                b = Buffer(need);
+                grew = true;
+            }
         };
         grow_hc(pre_hc_xn_f32, mc * hc_dim * sizeof(float));
         grow_hc(pre_hc_xn_f16, mc * hc_dim * sizeof(uint16_t));
@@ -9243,7 +9263,10 @@ bool Qwen4GpuBackend::graph_begin_capture(bool argmax_mode, float lam, int prot,
         const std::size_t need_scratch = std::max<std::size_t>(
             std::max<std::size_t>(4ull << 20, max_qsa_scores + 65536ull),
             im.exl3_active ? (16ull << 20) : 0ull);
-        ensure_sycl_scratch_capacity(need_scratch);
+        if (sycl_scratch_capacity() < need_scratch) {
+            im.clear_graphs();
+            ensure_sycl_scratch_capacity(need_scratch);
+        }
 
         const bool pp = im.use_pingpong;
         const bool need_snap = !pp && !im.all_experts_covered();
@@ -10638,8 +10661,14 @@ bool Qwen4GpuBackend::prefill_chunk_begin(const std::vector<std::int32_t>& token
     const std::size_t ec = static_cast<std::size_t>(embd);
     const std::size_t hcc = static_cast<std::size_t>(hc);
     im.pre_emb_host.ensure(mc * ec);
-    if (im.pre_emb_f32.size() < mc * ec * sizeof(float)) im.pre_emb_f32 = Buffer(mc * ec * sizeof(float));
-    if (im.pre_hc_res_dev.size() < mc * hcc * ec * sizeof(float)) im.pre_hc_res_dev = Buffer(mc * hcc * ec * sizeof(float));
+    if (im.pre_emb_f32.size() < mc * ec * sizeof(float)) {
+        im.clear_graphs();
+        im.pre_emb_f32 = Buffer(mc * ec * sizeof(float));
+    }
+    if (im.pre_hc_res_dev.size() < mc * hcc * ec * sizeof(float)) {
+        im.clear_graphs();
+        im.pre_hc_res_dev = Buffer(mc * hcc * ec * sizeof(float));
+    }
 
     std::atomic<int> failed{0};
     auto gather_one = [&](std::size_t t) {
@@ -14334,7 +14363,11 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
     const std::size_t ple_in = static_cast<std::size_t>(n_heads_ple) * static_cast<std::size_t>(hd_ple);
     bool verify_buf_grown = false;
     auto grow_buf = [&](Buffer& b, std::size_t need) {
-        if (b.size() < need) { b = Buffer(need); verify_buf_grown = true; }
+        if (b.size() < need) {
+            im.clear_graphs();
+            b = Buffer(need);
+            verify_buf_grown = true;
+        }
     };
     if (has_ple) {
         if (ple_rows_all.size() < mc * static_cast<std::size_t>(n_heads_ple)) return false;
@@ -14483,9 +14516,17 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
             }
             if (do_idx) {
                 const std::size_t need_sc = max_mc * (mut_qs.idx_pool_cap_blk + 64) * sizeof(float);
-                if (im.pre_qsa_scores.size() < need_sc) { im.pre_qsa_scores = Buffer(need_sc); verify_buf_grown = true; }
+                if (im.pre_qsa_scores.size() < need_sc) {
+                    im.clear_graphs();
+                    im.pre_qsa_scores = Buffer(need_sc);
+                    verify_buf_grown = true;
+                }
                 const std::size_t need_mk = max_mc * mut_qs.kv_cap_tok;
-                if (im.pre_qsa_mask.size() < need_mk) { im.pre_qsa_mask = Buffer(need_mk); verify_buf_grown = true; }
+                if (im.pre_qsa_mask.size() < need_mk) {
+                    im.clear_graphs();
+                    im.pre_qsa_mask = Buffer(need_mk);
+                    verify_buf_grown = true;
+                }
                 grow_buf(im.pre_qsa_idx_raw, max_mc * static_cast<std::size_t>(idx_dim) * sizeof(float));
                 grow_buf(im.pre_qsa_idx_q_norm, max_mc * static_cast<std::size_t>(idx_h * idx_dim) * sizeof(float));
             }
@@ -14500,9 +14541,13 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
     if (min_qsa_kv_cap == SIZE_MAX) min_qsa_kv_cap = 0;
     if (min_qsa_mask_cap == SIZE_MAX) min_qsa_mask_cap = 0;
     im.ensure_trunk_hc_norm("output_hc_", hc_dim);
-    ensure_sycl_scratch_capacity(std::max<std::size_t>(16ull << 20,
+    const std::size_t need_verify_scratch = std::max<std::size_t>(16ull << 20,
         ((max_u * mc * static_cast<std::size_t>(ffn) * sizeof(std::uint16_t) + 63u) & ~std::size_t{63}) +
-        ((max_u * mc * static_cast<std::size_t>(embd) * sizeof(float) + 63u) & ~std::size_t{63}) + 65536ull));
+        ((max_u * mc * static_cast<std::size_t>(embd) * sizeof(float) + 63u) & ~std::size_t{63}) + 65536ull);
+    if (sycl_scratch_capacity() < need_verify_scratch) {
+        im.clear_graphs();
+        ensure_sycl_scratch_capacity(need_verify_scratch);
+    }
     im.pos_pinned.ensure(1);
     im.pos_pinned[0] = pos0;
     im.moe_miss_flag_pinned.ensure(1);

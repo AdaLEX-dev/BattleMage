@@ -833,3 +833,20 @@ Progress:
 - **Zero-FP64 offload audit:** `clang-offload-extract` extracted **15 modules → `FP64_MODULES=0`**.
 - **CLI UX:** `--raw` flag added, stray `[Helper] ` removed in non-chat mode, `--plan` / `--bench-json` expose all Stage 4 flags.
 - **Final Verdict:** **Qwen4 v1.0.5 is complete and cleared for `PhantomBlood` (Phase 2).**
+
+---
+
+## 16. Post-v1.0.5 Ops: Qwen4 Heretic-v3 Default, BowandArrow, and Command-Graph UAF Fix
+
+### 16.1 Qwen4 Heretic-v3 Bake & A/B vs OG (`BowandArrow`, Dec 2026)
+
+- **Source:** `OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF` (`UD-Q4_K_XL`; shard 1 `24,719,106,144` B SHA-256 `527d0266c8b935641a1b0980345493968fd27f6e965b02260b4616108912f702`, shard 2 `11,520,258,240` B SHA-256 `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` — bit-identical to OG shard 2). `arch=qwen4exp`, `n_tensors=911`, `blk.40` MTP = `30` tensors, `0/40` routed experts modified (`min_expert_cosine=0.996508`).
+- **Baked with `F:\Programming\BowandArrow`:** fresh `8,210,350,144` B `BMGEWP01` `qwen4-experts-wpack.bmgexl3` (`22.1 s`), `qwen4-resident.bmgq4` (`1,241.9 MiB`, fingerprint `0xd1ee5e35c179ce4a` vs OG `0x6e42845fbc1342e3`), `qwen4-mtp-res.bmgq4` (`28.6 MiB`), `qwen4-mtp-experts.bmgq4` (`432.0 MiB`), `12/12` SHA-256 manifest verified.
+- **A/B comparison (`ab_report.json`):** load `5,793 ms` vs `6,283 ms`; `prose_256` `91.16` vs `81.46 tok/s`; `code_256` `120.92` vs `118.87 tok/s`; `code_is_prime` `11/11` PASS (`124.88 tok/s`), `strict_json` `exact_strict` PASS (`124.32 tok/s`), `math_17x23` `391` PASS; `10,240/10,240` experts in VRAM, `0` spill/disk/cpu.
+- **OG Qwen4 archived (NOT deleted):** moved intact to `models/archive/qwen4-og/` (`32` files, `109,390,157,421` B, `archive-manifest.json`) and delisted from PhantomBlood (`discover_local_models` skips `archive/`).
+
+### 16.2 Command-Graph UAF Fix (`qwen4_gpu.cpp`)
+
+- Long multi-turn `battlemage_capi.dll` sessions at `ctx=16384` with `SPEC_MODE=3` + `GRAPH=1` intermittently crashed inside `ze_intel_gpu64.dll+0x39b62d` (`0xc0000005`) when buffer or scratch growth reallocated USM buffers (`Buffer` frees immediately in `sycl::free`) and called `clear_graphs()` without first waiting on the SYCL queue.
+- **Fix:** `clear_graphs()` now waits on `get_sycl_queue()` whenever any graph/recording is active; all `grow_hc` / `grow_buf` / `prefill_chunk_begin` / `verify` / `ensure_sycl_scratch_capacity` reallocation sites now call `clear_graphs()` **before** allocating the replacement `Buffer`.
+- **Docs & onboarding:** see [`README.md`](../README.md), [`docs/ARCHITECTURE.md`](ARCHITECTURE.md), and [`F:\Programming\PhantomBlood\docs\next-model-onboarding.md`](../../PhantomBlood/docs/next-model-onboarding.md).
