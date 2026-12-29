@@ -3,7 +3,9 @@
 
 #include "runtime.h"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +13,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #define BM_EXPORT extern "C" __declspec(dllexport)
@@ -36,6 +39,11 @@ struct LastStats {
     std::size_t spec_accepted = 0;
 };
 LastStats g_stats;
+
+struct ChatMsg {
+    std::string role;
+    std::string content;
+};
 
 void copy_str(char* dst, std::size_t cap, const std::string& src) {
     if (!dst || cap == 0) return;
@@ -87,6 +95,34 @@ std::string to_lower(std::string s) {
     return s;
 }
 
+std::string trim_ws(const std::string& s) {
+    std::size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    std::size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+std::string strip_think_blocks(const std::string& s) {
+    std::string cur = s;
+    for (;;) {
+        const std::size_t oi = cur.find("<think>");
+        if (oi == std::string::npos) break;
+        const std::size_t ci = cur.find("</think>", oi + 7);
+        if (ci == std::string::npos) {
+            cur.erase(oi);
+            break;
+        }
+        cur.erase(oi, (ci + 8) - oi);
+    }
+    // Also strip any orphaned closing </think> prefix if present.
+    const std::size_t orphan = cur.find("</think>");
+    if (orphan != std::string::npos) {
+        cur = cur.substr(orphan + 8);
+    }
+    return trim_ws(cur);
+}
+
 std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -110,10 +146,409 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
-} // namespace
+// ---- Minimal strict JSON parser for messages_json: [{"role":"...","content":"..."},...] ----
+
+void skip_ws(const char* s, std::size_t n, std::size_t& i) {
+    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+}
+
+void append_utf8(std::string& out, std::uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+bool parse_hex4(const char* s, std::size_t n, std::size_t& i, std::uint32_t& out) {
+    if (i + 4 > n) return false;
+    std::uint32_t v = 0;
+    for (int k = 0; k < 4; ++k) {
+        const unsigned char c = static_cast<unsigned char>(s[i + k]);
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (c - 'A' + 10);
+        else return false;
+    }
+    i += 4;
+    out = v;
+    return true;
+}
+
+bool parse_json_string(const char* s, std::size_t n, std::size_t& i, std::string& out) {
+    skip_ws(s, n, i);
+    if (i >= n || s[i] != '"') return false;
+    ++i;
+    out.clear();
+    while (i < n) {
+        const char c = s[i++];
+        if (c == '"') return true;
+        if (c == '\\') {
+            if (i >= n) return false;
+            const char e = s[i++];
+            switch (e) {
+                case '"':  out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    std::uint32_t cp = 0;
+                    if (!parse_hex4(s, n, i, cp)) return false;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu && i + 2 <= n && s[i] == '\\' && s[i + 1] == 'u') {
+                        std::size_t j = i + 2;
+                        std::uint32_t lo = 0;
+                        if (parse_hex4(s, n, j, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                            i = j;
+                        }
+                    }
+                    append_utf8(out, cp);
+                    break;
+                }
+                default:
+                    out.push_back(e);
+                    break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+bool skip_json_value(const char* s, std::size_t n, std::size_t& i) {
+    skip_ws(s, n, i);
+    if (i >= n) return false;
+    if (s[i] == '"') {
+        std::string tmp;
+        return parse_json_string(s, n, i, tmp);
+    }
+    if (s[i] == '{') {
+        ++i;
+        skip_ws(s, n, i);
+        if (i < n && s[i] == '}') { ++i; return true; }
+        for (;;) {
+            std::string k;
+            if (!parse_json_string(s, n, i, k)) return false;
+            skip_ws(s, n, i);
+            if (i >= n || s[i] != ':') return false;
+            ++i;
+            if (!skip_json_value(s, n, i)) return false;
+            skip_ws(s, n, i);
+            if (i >= n) return false;
+            if (s[i] == '}') { ++i; return true; }
+            if (s[i] != ',') return false;
+            ++i;
+        }
+    }
+    if (s[i] == '[') {
+        ++i;
+        skip_ws(s, n, i);
+        if (i < n && s[i] == ']') { ++i; return true; }
+        for (;;) {
+            if (!skip_json_value(s, n, i)) return false;
+            skip_ws(s, n, i);
+            if (i >= n) return false;
+            if (s[i] == ']') { ++i; return true; }
+            if (s[i] != ',') return false;
+            ++i;
+        }
+    }
+    while (i < n && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
+           s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') {
+        ++i;
+    }
+    return true;
+}
+
+bool parse_messages_json(const char* json, std::vector<ChatMsg>& out) {
+    out.clear();
+    if (!json) return false;
+    const std::size_t n = std::strlen(json);
+    std::size_t i = 0;
+    skip_ws(json, n, i);
+    if (i >= n || json[i] != '[') return false;
+    ++i;
+    skip_ws(json, n, i);
+    if (i < n && json[i] == ']') return true;
+    for (;;) {
+        skip_ws(json, n, i);
+        if (i >= n || json[i] != '{') return false;
+        ++i;
+        ChatMsg msg;
+        skip_ws(json, n, i);
+        if (i < n && json[i] == '}') {
+            ++i;
+        } else {
+            for (;;) {
+                std::string key;
+                if (!parse_json_string(json, n, i, key)) return false;
+                skip_ws(json, n, i);
+                if (i >= n || json[i] != ':') return false;
+                ++i;
+                if (key == "role") {
+                    if (!parse_json_string(json, n, i, msg.role)) return false;
+                } else if (key == "content") {
+                    if (!parse_json_string(json, n, i, msg.content)) return false;
+                } else {
+                    if (!skip_json_value(json, n, i)) return false;
+                }
+                skip_ws(json, n, i);
+                if (i >= n) return false;
+                if (json[i] == '}') { ++i; break; }
+                if (json[i] != ',') return false;
+                ++i;
+            }
+        }
+        msg.role = to_lower(trim_ws(msg.role));
+        if (!msg.role.empty()) {
+            out.push_back(std::move(msg));
+        }
+        skip_ws(json, n, i);
+        if (i >= n) return false;
+        if (json[i] == ']') return true;
+        if (json[i] != ',') return false;
+        ++i;
+    }
+}
+
+// ---- Exact multi-turn chat template formatting ----
+// Fixes Qwen4's broken " thinking" literal in tokenizer.cpp without editing tokenizer.cpp.
+
+std::string format_messages_prompt(
+    const battlemage::Tokenizer& tok,
+    const std::string& system_prompt,
+    const std::vector<ChatMsg>& msgs,
+    bool enable_thinking,
+    bool& out_prefilled_think_open
+) {
+    out_prefilled_think_open = false;
+
+    const bool has_chatml = tok.has_token("<|im_start|>") && tok.has_token("<|im_end|>");
+    if (has_chatml) {
+        const bool has_think = tok.has_token("<think>") && tok.has_token("</think>");
+        const bool is_qwen4_tpl =
+            has_think ||
+            (tok.chat_template().find("Reasoning effort is set to") != std::string::npos);
+
+        std::string out;
+        if (is_qwen4_tpl) {
+            out += "<|im_start|>system\nReasoning effort is set to ";
+            out += (enable_thinking ? "high" : "off");
+            out += ".<|im_end|>\n";
+        }
+        if (!system_prompt.empty()) {
+            out += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
+        }
+        for (const auto& m : msgs) {
+            if (m.role == "system" || m.role == "developer") {
+                out += "<|im_start|>system\n" + m.content + "<|im_end|>\n";
+            } else if (m.role == "user") {
+                out += "<|im_start|>user\n" + m.content + "<|im_end|>\n";
+            } else if (m.role == "assistant") {
+                // Qwen4 preserve_thinking=false on prior turns: strip internal reasoning cleanly.
+                const std::string ans = strip_think_blocks(m.content);
+                out += "<|im_start|>assistant\n";
+                if (has_think) {
+                    out += "<think></think>";
+                }
+                out += ans;
+                out += "<|im_end|>\n";
+            }
+        }
+        out += "<|im_start|>assistant\n";
+        if (has_think) {
+            if (enable_thinking) {
+                out += "<think>";
+                out_prefilled_think_open = true;
+            } else {
+                out += "<think></think>";
+                out_prefilled_think_open = false;
+            }
+        }
+        return out;
+    }
+
+    // Llama-3 Instruct multi-turn format
+    if (tok.chat_template().find("<|start_header_id|>") != std::string::npos ||
+        tok.has_token("<|start_header_id|>")) {
+        std::string out;
+        if (system_prompt.empty()) {
+            out += "<|start_header_id|>system<|end_header_id|>\n\n"
+                   "Cutting Knowledge Date: December 2023\n"
+                   "Today Date: 26 Jul 2024\n\n<|eot_id|>";
+        } else {
+            out += "<|start_header_id|>system<|end_header_id|>\n\n" + system_prompt + "<|eot_id|>";
+        }
+        for (const auto& m : msgs) {
+            if (m.role == "system") {
+                out += "<|start_header_id|>system<|end_header_id|>\n\n" + m.content + "<|eot_id|>";
+            } else if (m.role == "user") {
+                out += "<|start_header_id|>user<|end_header_id|>\n\n" + m.content + "<|eot_id|>";
+            } else if (m.role == "assistant") {
+                out += "<|start_header_id|>assistant<|end_header_id|>\n\n" + strip_think_blocks(m.content) + "<|eot_id|>";
+            }
+        }
+        out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        return out;
+    }
+
+    // Fallback plain chat format
+    std::string out;
+    if (!system_prompt.empty()) {
+        out += "System: " + system_prompt + "\n";
+    }
+    for (const auto& m : msgs) {
+        if (m.role == "system") out += "System: " + m.content + "\n";
+        else if (m.role == "user") out += "User: " + m.content + "\n";
+        else if (m.role == "assistant") out += "Assistant: " + strip_think_blocks(m.content) + "\n";
+    }
+    out += "Assistant:";
+    return out;
+}
 
 typedef void (*bm_token_cb)(const char* text, std::size_t len, void* user);
 typedef int (*bm_cancel_cb)(void* user);
+
+int run_generation_internal(
+    const std::string& system_prompt,
+    std::vector<ChatMsg> msgs,
+    int max_tokens,
+    float temperature,
+    bool enable_thinking,
+    bm_token_cb on_tok,
+    bm_cancel_cb should_cancel,
+    void* user,
+    char* err_buf,
+    std::size_t err_cap
+) {
+    if (!g_rt) {
+        copy_str(err_buf, err_cap, "no model loaded");
+        return 1;
+    }
+    const battlemage::Tokenizer* tok = g_rt->tokenizer();
+    if (!tok) {
+        copy_str(err_buf, err_cap, "no tokenizer loaded");
+        return 2;
+    }
+    if (msgs.empty()) {
+        copy_str(err_buf, err_cap, "empty messages list");
+        return 3;
+    }
+
+    try {
+        bool prefilled_think_open = false;
+        std::string formatted = format_messages_prompt(*tok, system_prompt, msgs, enable_thinking, prefilled_think_open);
+
+        // Trim oldest non-last messages in pairs if prompt exceeds ~85% of target context.
+        const std::size_t ctx_cap = (g_rt->target_context() > 0) ? g_rt->target_context() : 4096u;
+        const std::size_t max_prompt_toks = (ctx_cap * 85u) / 100u;
+        while (msgs.size() > 1 && g_rt->tokenize(formatted).size() > max_prompt_toks) {
+            if (msgs.size() > 2) {
+                msgs.erase(msgs.begin(), msgs.begin() + 2);
+            } else {
+                msgs.erase(msgs.begin());
+            }
+            formatted = format_messages_prompt(*tok, system_prompt, msgs, enable_thinking, prefilled_think_open);
+        }
+
+        const int think_start_id = tok->has_token("<think>") ? tok->token_to_id("<think>") : -1;
+        const int think_end_id = tok->has_token("</think>") ? tok->token_to_id("</think>") : -1;
+        const int eff_max = (max_tokens > 0) ? max_tokens : 256;
+
+        battlemage::SamplingParams sp;
+        sp.temperature = temperature;
+        sp.top_p = (temperature > 0.0f) ? 0.95f : 1.0f;
+        sp.top_k = (temperature > 0.0f) ? 20 : 0;
+        sp.seed = 42;
+
+        const auto t0 = std::chrono::steady_clock::now();
+        bool got_first = false;
+        bool emitted_think_open = false;
+        double ttft_ms = 0.0;
+
+        auto ensure_think_open = [&]() {
+            if (prefilled_think_open && !emitted_think_open) {
+                emitted_think_open = true;
+                if (on_tok) on_tok("<think>", 7, user);
+            }
+        };
+
+        g_rt->set_token_hook([&](std::int32_t tid, std::size_t) -> bool {
+            if (tid == think_end_id && think_end_id >= 0 && on_tok) {
+                if (!got_first) {
+                    got_first = true;
+                    ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
+                ensure_think_open();
+                on_tok("</think>", 8, user);
+            } else if (tid == think_start_id && think_start_id >= 0 && on_tok) {
+                if (!got_first) {
+                    got_first = true;
+                    ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
+                if (!emitted_think_open) {
+                    emitted_think_open = true;
+                    on_tok("<think>", 7, user);
+                }
+            }
+            if (should_cancel && should_cancel(user) != 0) return false;
+            return true;
+        });
+
+        g_rt->generate_stream(formatted, eff_max, sp, [&](const std::string& piece) {
+            if (!got_first && !piece.empty()) {
+                got_first = true;
+                ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+            if (on_tok && !piece.empty()) {
+                ensure_think_open();
+                on_tok(piece.data(), piece.size(), user);
+            }
+        });
+
+        const auto t1 = std::chrono::steady_clock::now();
+        g_rt->set_token_hook(nullptr);
+
+        g_stats.prompt_tokens = g_rt->last_prompt_tokens();
+        g_stats.decode_tokens = g_rt->last_decode_tokens();
+        g_stats.prefill_ms = g_rt->last_prefill_ms();
+        g_stats.decode_ms = g_rt->last_decode_ms();
+        g_stats.ttft_ms = got_first ? ttft_ms : g_stats.prefill_ms;
+        g_stats.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const auto& spec = g_rt->last_spec_stats();
+        g_stats.spec_rounds = spec.rounds;
+        g_stats.spec_accepted = spec.accepted;
+
+        copy_str(err_buf, err_cap, "");
+        return 0;
+    } catch (const std::exception& e) {
+        g_rt->set_token_hook(nullptr);
+        copy_str(err_buf, err_cap, std::string("exception: ") + e.what());
+        return 4;
+    } catch (...) {
+        g_rt->set_token_hook(nullptr);
+        copy_str(err_buf, err_cap, "unknown exception in bm_generate");
+        return 5;
+    }
+}
+
+} // namespace
 
 BM_EXPORT int bm_capi_version(void) {
     return 1;
@@ -214,70 +649,42 @@ BM_EXPORT int bm_generate_chat(
     char* err_buf,
     std::size_t err_cap
 ) {
-    if (!g_rt) {
-        copy_str(err_buf, err_cap, "no model loaded");
-        return 1;
-    }
     if (!user_prompt) {
         copy_str(err_buf, err_cap, "empty user prompt");
         return 2;
     }
+    const std::string sys = system_prompt ? std::string(system_prompt) : std::string();
+    std::vector<ChatMsg> msgs;
+    msgs.push_back(ChatMsg{"user", std::string(user_prompt)});
+    return run_generation_internal(sys, std::move(msgs), max_tokens, temperature, true,
+                                   on_tok, should_cancel, user, err_buf, err_cap);
+}
 
-    try {
-        const std::string sys = system_prompt ? std::string(system_prompt) : std::string();
-        const std::string usr(user_prompt);
-        const std::string formatted = g_rt->format_chat_prompt(sys, usr);
-        const int eff_max = (max_tokens > 0) ? max_tokens : 256;
-
-        battlemage::SamplingParams sp;
-        sp.temperature = temperature;
-        sp.top_p = (temperature > 0.0f) ? 0.95f : 1.0f;
-        sp.top_k = (temperature > 0.0f) ? 20 : 0;
-        sp.seed = 42;
-
-        g_rt->set_token_hook([&](std::int32_t, std::size_t) -> bool {
-            if (should_cancel && should_cancel(user) != 0) return false;
-            return true;
-        });
-
-        const auto t0 = std::chrono::steady_clock::now();
-        bool got_first = false;
-        double ttft_ms = 0.0;
-
-        g_rt->generate_stream(formatted, eff_max, sp, [&](const std::string& piece) {
-            if (!got_first && !piece.empty()) {
-                got_first = true;
-                ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            }
-            if (on_tok && !piece.empty()) {
-                on_tok(piece.data(), piece.size(), user);
-            }
-        });
-
-        const auto t1 = std::chrono::steady_clock::now();
-        g_rt->set_token_hook(nullptr);
-
-        g_stats.prompt_tokens = g_rt->last_prompt_tokens();
-        g_stats.decode_tokens = g_rt->last_decode_tokens();
-        g_stats.prefill_ms = g_rt->last_prefill_ms();
-        g_stats.decode_ms = g_rt->last_decode_ms();
-        g_stats.ttft_ms = got_first ? ttft_ms : g_stats.prefill_ms;
-        g_stats.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        const auto& spec = g_rt->last_spec_stats();
-        g_stats.spec_rounds = spec.rounds;
-        g_stats.spec_accepted = spec.accepted;
-
-        copy_str(err_buf, err_cap, "");
-        return 0;
-    } catch (const std::exception& e) {
-        g_rt->set_token_hook(nullptr);
-        copy_str(err_buf, err_cap, std::string("exception: ") + e.what());
-        return 3;
-    } catch (...) {
-        g_rt->set_token_hook(nullptr);
-        copy_str(err_buf, err_cap, "unknown exception in bm_generate_chat");
-        return 4;
+BM_EXPORT int bm_generate_messages(
+    const char* system_prompt,
+    const char* messages_json,
+    int max_tokens,
+    float temperature,
+    int enable_thinking,
+    bm_token_cb on_tok,
+    bm_cancel_cb should_cancel,
+    void* user,
+    char* err_buf,
+    std::size_t err_cap
+) {
+    if (!messages_json) {
+        copy_str(err_buf, err_cap, "empty messages_json");
+        return 2;
     }
+    std::vector<ChatMsg> msgs;
+    if (!parse_messages_json(messages_json, msgs) || msgs.empty()) {
+        copy_str(err_buf, err_cap, "invalid or empty messages_json");
+        return 3;
+    }
+    const std::string sys = system_prompt ? std::string(system_prompt) : std::string();
+    return run_generation_internal(sys, std::move(msgs), max_tokens, temperature,
+                                   enable_thinking != 0,
+                                   on_tok, should_cancel, user, err_buf, err_cap);
 }
 
 BM_EXPORT int bm_last_stats_json(char* out, std::size_t cap, std::size_t* out_len) {
