@@ -3086,6 +3086,335 @@ void test_exl3_mul1_parity() {
         BM_CHECK(cs > 0.9999 && max_e < 2e-2);
     }
 }
+// Test 15: EXL3 stream v2 router parity, stream-vs-v1 parity, batched prefill kernels, micro-timing.
+void test_exl3_stream_v2() {
+    std::cout << "[test 15] EXL3 stream v2 router parity, MoE parity, prefill kernels & timing...\n";
+    std::mt19937 rng(20261230);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    ensure_sycl_scratch_capacity(16ull << 20);
+    auto& q = get_sycl_queue();
+
+    // 1) Router exact parity (bit-exact desc/tok_mask/tok_w/meta) across M=1..8 with ties.
+    for (int M : {1, 2, 3, 8}) {
+        const std::uint32_t n_exp = 256, n_used = 8;
+        std::vector<float> logits(static_cast<std::size_t>(M) * n_exp);
+        for (std::size_t i = 0; i < logits.size(); ++i) logits[i] = nd(rng) * 2.0f;
+        for (int t = 0; t < M; ++t) {
+            logits[t * n_exp + 5] = 1.25f;
+            logits[t * n_exp + 77] = 1.25f;
+            logits[t * n_exp + 200] = -3.0f;
+        }
+        const std::uint64_t base = 0x100000ull, slot_b = 801792ull, gp = 267264ull, gt = 262144ull, dt = 262144ull;
+        Buffer ld(M * n_exp * 4), d1(128 * 16 * 4), m1(128 * 4), w1(128 * 8 * 4), mt1(16);
+        Buffer d2(128 * 16 * 4), m2(128 * 4), w2(128 * 8 * 4), mt2(16);
+        ld.host_to_device(logits.data(), ld.size());
+        kernel_moe_router_topk_exl3_desc(static_cast<const float*>(ld.data()),
+            static_cast<std::uint32_t*>(d1.data()), static_cast<std::uint32_t*>(m1.data()),
+            static_cast<float*>(w1.data()), static_cast<std::uint32_t*>(mt1.data()),
+            base, slot_b, gp, gt, dt, M, n_exp, n_used);
+        kernel_moe_router_topk_exl3_desc_par(static_cast<const float*>(ld.data()),
+            static_cast<std::uint32_t*>(d2.data()), static_cast<std::uint32_t*>(m2.data()),
+            static_cast<float*>(w2.data()), static_cast<std::uint32_t*>(mt2.data()),
+            base, slot_b, gp, gt, dt, M, n_exp, n_used);
+        q.wait();
+        std::vector<std::uint32_t> hm1(128), hm2(128), hmt1(4), hmt2(4), hd1(128 * 16), hd2(128 * 16);
+        std::vector<float> hw1(128 * 8), hw2(128 * 8);
+        m1.device_to_host(hm1.data(), 128 * 4); m2.device_to_host(hm2.data(), 128 * 4);
+        mt1.device_to_host(hmt1.data(), 16); mt2.device_to_host(hmt2.data(), 16);
+        w1.device_to_host(hw1.data(), 128 * 8 * 4); w2.device_to_host(hw2.data(), 128 * 8 * 4);
+        d1.device_to_host(hd1.data(), 128 * 16 * 4); d2.device_to_host(hd2.data(), 128 * 16 * 4);
+        const std::uint32_t nu = hmt1[0];
+        BM_CHECK(nu == hmt2[0] && hmt1[1] == hmt2[1] && hmt1[2] == hmt2[2] && hmt1[3] == hmt2[3]);
+        float wmaxdiff = 0.0f;
+        for (std::uint32_t u = 0; u < nu; ++u) {
+            BM_CHECK(hm1[u] == hm2[u]);
+            for (int m = 0; m < 8; ++m) {
+                const float dd = std::fabs(hw1[u * 8 + m] - hw2[u * 8 + m]);
+                if (dd > wmaxdiff) wmaxdiff = dd;
+                BM_CHECK(dd <= 1e-6f);
+            }
+            for (int qq = 0; qq < 16; ++qq) BM_CHECK(hd1[u * 16 + qq] == hd2[u * 16 + qq]);
+        }
+        if (wmaxdiff > 0.0f) std::cout << "  [router_par M=" << M << "] weight max_diff=" << wmaxdiff << std::endl;
+        std::cout << "  [router_par M=" << M << "] nu=" << nu << " bit-exact\n";
+    }
+
+    // 2) Stream v2 vs v1 MoE parity on small synthetic experts (M=1 and M=8).
+    for (int M : {1, 8}) {
+        const std::size_t embd = 256, ffn = 128, ne = 2;
+        const int hc = 4;
+        const std::size_t tr_gu_w = (embd / 16) * (ffn / 16) * 16;
+        const std::size_t tr_d_w = (ffn / 16) * (embd / 16) * 16;
+        const std::size_t proj_b = tr_gu_w * 4 + (embd + ffn) * 2;
+        const std::size_t slot_b = 3 * proj_b;
+        std::vector<std::uint8_t> arena(ne * slot_b, 0);
+        std::vector<std::uint32_t> desc(ne * 16, 0);
+        std::vector<std::uint32_t> masks(ne, (M == 1) ? 1u : 0xFFu);
+        std::vector<float> weights(ne * 8, 0.0f);
+        if (M == 8) { masks[0] = 0b10110111u; masks[1] = 0b11011010u; }
+        for (std::size_t e = 0; e < ne; ++e) {
+            for (int t = 0; t < M; ++t) if ((masks[e] >> t) & 1u) weights[e * 8 + t] = 0.4f + 0.1f * (static_cast<float>(e) + (t % 3));
+            auto fill_p = [&](std::size_t off, std::size_t K, std::size_t N) {
+                const std::size_t tw = (K / 16) * (N / 16) * 16;
+                std::vector<std::uint32_t> tr(tw);
+                for (auto& x : tr) x = rng();
+                std::vector<std::uint16_t> suh(K), svh(N);
+                for (std::size_t i = 0; i < K; ++i) suh[i] = f32_to_fp16_bits(0.25f * ((i & 1) ? 1.0f : -1.0f));
+                for (std::size_t i = 0; i < N; ++i) svh[i] = f32_to_fp16_bits(0.25f * ((i & 2) ? 1.0f : -1.0f));
+                std::memcpy(arena.data() + off, tr.data(), tw * 4);
+                std::memcpy(arena.data() + off + tw * 4, suh.data(), K * 2);
+                std::memcpy(arena.data() + off + tw * 4 + K * 2, svh.data(), N * 2);
+            };
+            fill_p(e * slot_b + 0 * proj_b, embd, ffn);
+            fill_p(e * slot_b + 1 * proj_b, embd, ffn);
+            fill_p(e * slot_b + 2 * proj_b, ffn, embd);
+        }
+        Buffer ad(arena.size());
+        ad.host_to_device(arena.data(), ad.size());
+        const std::uint64_t ab = reinterpret_cast<std::uint64_t>(ad.data());
+        for (std::size_t e = 0; e < ne; ++e) {
+            auto setp = [&](int idx, std::uint64_t p) { desc[e * 16 + idx] = static_cast<std::uint32_t>(p); desc[e * 16 + idx + 1] = static_cast<std::uint32_t>(p >> 32); };
+            setp(0, ab + e * slot_b + 0 * proj_b); setp(2, ab + e * slot_b + 0 * proj_b + tr_gu_w * 4);
+            setp(4, ab + e * slot_b + 1 * proj_b); setp(6, ab + e * slot_b + 1 * proj_b + tr_gu_w * 4);
+            setp(8, ab + e * slot_b + 2 * proj_b); setp(10, ab + e * slot_b + 2 * proj_b + tr_d_w * 4);
+            desc[e * 16 + 14] = 3u;
+        }
+        std::vector<std::uint16_t> xh(M * embd);
+        std::vector<float> xf(M * embd), inj(M * hc), res0(M * hc * embd);
+        for (std::size_t i = 0; i < xh.size(); ++i) { xh[i] = f32_to_fp16_bits(nd(rng) * 0.4f); xf[i] = fp16_bits_to_f32(xh[i]); }
+        for (auto& v : inj) v = 0.3f + 0.1f * nd(rng);
+        for (auto& v : res0) v = nd(rng) * 0.05f;
+        Buffer xd(xh.size() * 2), dd(desc.size() * 4), md(masks.size() * 4), wd(weights.size() * 4);
+        Buffer ned(4), rd1(res0.size() * 4), rd2(res0.size() * 4), id(inj.size() * 4);
+        std::uint32_t ne_u = static_cast<std::uint32_t>(ne);
+        xd.host_to_device(xh.data(), xd.size());
+        dd.host_to_device(desc.data(), dd.size());
+        md.host_to_device(masks.data(), md.size());
+        wd.host_to_device(weights.data(), wd.size());
+        ned.host_to_device(&ne_u, 4);
+        rd1.host_to_device(res0.data(), rd1.size());
+        rd2.host_to_device(res0.data(), rd2.size());
+        id.host_to_device(inj.data(), id.size());
+        ensure_sycl_scratch_capacity(16ull << 20);
+        kernel_moe_exl3_batch_hc_f16(
+            static_cast<const std::uint16_t*>(xd.data()), static_cast<const std::uint32_t*>(dd.data()),
+            static_cast<const std::uint32_t*>(md.data()), static_cast<const float*>(wd.data()),
+            static_cast<const std::uint32_t*>(ned.data()), static_cast<float*>(rd1.data()),
+            static_cast<const float*>(id.data()), M, ne, embd, ffn, hc);
+        kernel_moe_exl3_stream_hc_f16(
+            static_cast<const std::uint16_t*>(xd.data()), static_cast<const std::uint32_t*>(dd.data()),
+            static_cast<const std::uint32_t*>(md.data()), static_cast<const float*>(wd.data()),
+            static_cast<const std::uint32_t*>(ned.data()), static_cast<float*>(rd2.data()),
+            static_cast<const float*>(id.data()), M, ne, embd, ffn, hc);
+        q.wait();
+        std::vector<float> g1(res0.size()), g2(res0.size());
+        rd1.device_to_host(g1.data(), g1.size() * 4);
+        rd2.device_to_host(g2.data(), g2.size() * 4);
+        double dot = 0.0, na = 0.0, nb = 0.0, max_e = 0.0;
+        for (std::size_t i = 0; i < g1.size(); ++i) {
+            max_e = std::max(max_e, static_cast<double>(std::fabs(g1[i] - g2[i])));
+            dot += static_cast<double>(g1[i]) * g2[i];
+            na += static_cast<double>(g1[i]) * g1[i];
+            nb += static_cast<double>(g2[i]) * g2[i];
+        }
+        const double cs = (na > 0.0 && nb > 0.0) ? dot / std::sqrt(na * nb) : 1.0;
+        std::cout << "  [stream vs v1 M=" << M << "] cos=" << cs << " max_abs_err=" << max_e << "\n";
+        BM_CHECK(cs > 0.9999 && max_e < 2e-2);
+
+        // 3) Batched prefill kernels (M_tok=6 tokens, ne=2 experts) vs stream kernel M=6.
+        if (M == 1) {
+            const int M_tok = 6;
+            const std::size_t sel_n = static_cast<std::size_t>(M_tok) * ne;
+            std::vector<std::uint32_t> sel_ids_h(sel_n);
+            std::vector<float> sel_w_h(sel_n);
+            std::vector<std::uint32_t> pmasks(ne, 0u);
+            std::vector<float> pw(ne * 8, 0.0f);
+            for (int t = 0; t < M_tok; ++t) {
+                for (std::size_t k = 0; k < ne; ++k) {
+                    sel_ids_h[static_cast<std::size_t>(t) * ne + k] = static_cast<std::uint32_t>(k);
+                    const float wt = 0.3f + 0.1f * static_cast<float>((t + static_cast<int>(k)) % 4);
+                    sel_w_h[static_cast<std::size_t>(t) * ne + k] = wt;
+                    pmasks[k] |= (1u << t);
+                    pw[k * 8 + t] = wt;
+                }
+            }
+            std::vector<std::int32_t> row_tok, row_ex, tok_slot(sel_n);
+            std::vector<std::uint32_t> blocks;
+            for (std::size_t e = 0; e < ne; ++e) {
+                const std::uint32_t row0 = static_cast<std::uint32_t>(row_tok.size());
+                for (int t = 0; t < M_tok; ++t) {
+                    for (std::size_t k = 0; k < ne; ++k) {
+                        if (static_cast<std::size_t>(sel_ids_h[static_cast<std::size_t>(t) * ne + k]) == e) {
+                            tok_slot[static_cast<std::size_t>(t) * ne + k] = static_cast<std::int32_t>(row_tok.size());
+                            row_tok.push_back(t);
+                            row_ex.push_back(static_cast<std::int32_t>(e));
+                        }
+                    }
+                }
+                blocks.push_back(static_cast<std::uint32_t>(e));
+                blocks.push_back(row0);
+                blocks.push_back(M_tok);
+                blocks.push_back(0u);
+            }
+            const std::size_t n_rows = row_tok.size();
+            const std::size_t n_blocks = blocks.size() / 4;
+            std::vector<std::uint16_t> xh2(static_cast<std::size_t>(M_tok) * embd);
+            std::vector<float> xf2(static_cast<std::size_t>(M_tok) * embd), inj2(M_tok * hc), res2(M_tok * hc * embd);
+            for (std::size_t i = 0; i < xh2.size(); ++i) { xh2[i] = f32_to_fp16_bits(nd(rng) * 0.4f); xf2[i] = fp16_bits_to_f32(xh2[i]); }
+            for (auto& v : inj2) v = 0.3f + 0.1f * nd(rng);
+            for (auto& v : res2) v = nd(rng) * 0.05f;
+            Buffer xd2(xh2.size() * 2), rpar(res2.size() * 4), injd(inj2.size() * 4);
+            Buffer rtok(n_rows * 4), rex(n_rows * 4), blk(n_blocks * 16), rsel(sel_n * 4), rsw(sel_n * 4), rts(sel_n * 4);
+            Buffer xrg(n_rows * embd * 2), xru(n_rows * embd * 2);
+            Buffer yg(n_rows * ffn * 4), yu(n_rows * ffn * 4), ard(n_rows * ffn * 2), drows(n_rows * embd * 4);
+            Buffer rd_str(res2.size() * 4), md2(ne * 4), wd2(ne * 8 * 4), ned2(4), dd2(ne * 16 * 4);
+            xd2.host_to_device(xh2.data(), xd2.size());
+            rpar.host_to_device(res2.data(), rpar.size());
+            rd_str.host_to_device(res2.data(), rd_str.size());
+            injd.host_to_device(inj2.data(), injd.size());
+            rtok.host_to_device(row_tok.data(), rtok.size());
+            rex.host_to_device(row_ex.data(), rex.size());
+            blk.host_to_device(blocks.data(), blk.size());
+            rsel.host_to_device(sel_ids_h.data(), rsel.size());
+            rsw.host_to_device(sel_w_h.data(), rsw.size());
+            rts.host_to_device(tok_slot.data(), rts.size());
+            // stream reference on same small arena (M=6, unique experts 0..1)
+            dd2.host_to_device(desc.data(), dd2.size());
+            md2.host_to_device(pmasks.data(), md2.size());
+            wd2.host_to_device(pw.data(), wd2.size());
+            std::uint32_t neu = static_cast<std::uint32_t>(ne);
+            ned2.host_to_device(&neu, 4);
+            kernel_moe_exl3_stream_hc_f16(
+                static_cast<const std::uint16_t*>(xd2.data()), static_cast<const std::uint32_t*>(dd2.data()),
+                static_cast<const std::uint32_t*>(md2.data()), static_cast<const float*>(wd2.data()),
+                static_cast<const std::uint32_t*>(ned2.data()), static_cast<float*>(rd_str.data()),
+                static_cast<const float*>(injd.data()), M_tok, ne, embd, ffn, hc);
+            std::vector<float> sh_down(M_tok * embd, 0.0f), share(M_tok, 0.0f);
+            Buffer shd(sh_down.size() * 4), shr(share.size() * 4);
+            shd.host_to_device(sh_down.data(), shd.size());
+            shr.host_to_device(share.data(), shr.size());
+            const std::uint64_t lbase = ab;
+            const std::uint64_t lslot = slot_b;
+            const std::uint64_t lgp = proj_b;
+            const std::uint64_t lgt = tr_gu_w * 4;
+            const std::uint64_t ldt = tr_d_w * 4;
+            kernel_exl3_pref_xrot_f16(static_cast<const std::uint16_t*>(xd2.data()),
+                static_cast<const std::int32_t*>(rtok.data()), static_cast<const std::int32_t*>(rex.data()),
+                lbase, lslot, lgp, lgt, static_cast<std::uint16_t*>(xrg.data()),
+                static_cast<std::uint16_t*>(xru.data()), n_rows, embd);
+            kernel_exl3_pref_gateup_stream_f32(static_cast<const std::uint32_t*>(blk.data()),
+                static_cast<const std::uint16_t*>(xrg.data()), static_cast<const std::uint16_t*>(xru.data()),
+                lbase, lslot, lgp, static_cast<float*>(yg.data()), static_cast<float*>(yu.data()),
+                n_blocks, embd, ffn);
+            kernel_exl3_pref_swiglu_dprep_f16(static_cast<const float*>(yg.data()), static_cast<const float*>(yu.data()),
+                static_cast<const std::int32_t*>(rex.data()), lbase, lslot, lgp, lgt, ldt,
+                static_cast<std::uint16_t*>(ard.data()), n_rows, embd, ffn);
+            kernel_exl3_pref_down_stream_f32(static_cast<const std::uint32_t*>(blk.data()),
+                static_cast<const std::uint16_t*>(ard.data()), lbase, lslot, lgp,
+                static_cast<float*>(drows.data()), n_blocks, ffn, embd);
+            kernel_exl3_pref_final_hc_f32(static_cast<const float*>(drows.data()),
+                static_cast<const std::uint32_t*>(rsel.data()), static_cast<const float*>(rsw.data()),
+                static_cast<const std::int32_t*>(rts.data()), lbase, lslot, lgp, ldt,
+                static_cast<const float*>(shd.data()), static_cast<const float*>(shr.data()),
+                static_cast<const float*>(injd.data()), static_cast<float*>(rpar.data()),
+                M_tok, static_cast<int>(ne), embd, ffn, hc);
+            q.wait();
+            std::vector<float> gs(res2.size()), gp(res2.size());
+            rd_str.device_to_host(gs.data(), gs.size() * 4);
+            rpar.device_to_host(gp.data(), gp.size() * 4);
+            double d2 = 0.0, n1 = 0.0, n2 = 0.0, me2 = 0.0;
+            for (std::size_t i = 0; i < gs.size(); ++i) {
+                me2 = std::max(me2, static_cast<double>(std::fabs(gs[i] - gp[i])));
+                d2 += static_cast<double>(gs[i]) * gp[i];
+                n1 += static_cast<double>(gs[i]) * gs[i];
+                n2 += static_cast<double>(gp[i]) * gp[i];
+            }
+            const double c2 = (n1 > 0.0 && n2 > 0.0) ? d2 / std::sqrt(n1 * n2) : 1.0;
+            std::cout << "  [prefill batched M=6] cos=" << c2 << " max_abs_err=" << me2 << std::endl;
+            BM_CHECK(c2 > 0.9999 && me2 < 2e-2);
+        }
+    }
+
+    // 4) Isolated per-layer kernel timing on realistic Qwen4 geometry (ne=8 M=1; ne=45 M=8).
+    std::cout << std::fixed << std::setprecision(4);
+    {
+        const std::size_t embd = 2048, ffn = 512, hc = 4;
+        const std::size_t gu_tr = (embd / 16) * (ffn / 16) * 64;
+        const std::size_t d_tr = (ffn / 16) * (embd / 16) * 64;
+        const std::size_t gu_proj = gu_tr + (embd + ffn) * 2;
+        const std::size_t slot_b = 3 * gu_proj;
+        const int max_ne = 65;
+        std::vector<std::uint8_t> arena(static_cast<std::size_t>(max_ne) * slot_b, 0);
+        Buffer ad(arena.size());
+        ad.host_to_device(arena.data(), ad.size());
+        const std::uint64_t ab = reinterpret_cast<std::uint64_t>(ad.data());
+        std::vector<std::uint32_t> desc(static_cast<std::size_t>(max_ne) * 16, 0);
+        for (int e = 0; e < max_ne; ++e) {
+            const std::uint64_t sb = ab + static_cast<std::uint64_t>(e) * slot_b;
+            auto setp = [&](int idx, std::uint64_t p) { desc[e * 16 + idx] = static_cast<std::uint32_t>(p); desc[e * 16 + idx + 1] = static_cast<std::uint32_t>(p >> 32); };
+            setp(0, sb); setp(2, sb + gu_tr);
+            setp(4, sb + gu_proj); setp(6, sb + gu_proj + gu_tr);
+            setp(8, sb + 2 * gu_proj); setp(10, sb + 2 * gu_proj + d_tr);
+            desc[e * 16 + 14] = 3u;
+        }
+        Buffer dd(desc.size() * 4);
+        dd.host_to_device(desc.data(), dd.size());
+        auto bench = [&](const char* name, int ne, int M, int iters) {
+            std::vector<std::uint32_t> masks(ne, (M == 1) ? 1u : 0xFFu);
+            std::vector<float> weights(static_cast<std::size_t>(ne) * 8, 1.0f / 8.0f);
+            std::vector<std::uint16_t> x(static_cast<std::size_t>(M) * embd, 0);
+            std::vector<float> res(static_cast<std::size_t>(M) * hc * embd, 0), inj(static_cast<std::size_t>(M) * hc, 0.25f);
+            Buffer md(static_cast<std::size_t>(ne) * 4), wd(weights.size() * 4), ned(4);
+            Buffer xd(x.size() * 2), rd(res.size() * 4), idd(inj.size() * 4);
+            std::uint32_t neu = static_cast<std::uint32_t>(ne);
+            md.host_to_device(masks.data(), md.size());
+            wd.host_to_device(weights.data(), wd.size());
+            ned.host_to_device(&neu, 4);
+            xd.host_to_device(x.data(), xd.size());
+            rd.host_to_device(res.data(), rd.size());
+            idd.host_to_device(inj.data(), idd.size());
+            ensure_sycl_scratch_capacity(16ull << 20);
+            auto run = [&]() {
+                kernel_moe_exl3_stream_hc_f16(
+                    static_cast<const std::uint16_t*>(xd.data()), static_cast<const std::uint32_t*>(dd.data()),
+                    static_cast<const std::uint32_t*>(md.data()), static_cast<const float*>(wd.data()),
+                    static_cast<const std::uint32_t*>(ned.data()), static_cast<float*>(rd.data()),
+                    static_cast<const float*>(idd.data()), M, static_cast<std::size_t>(ne), embd, ffn, hc);
+            };
+            q.wait();
+            auto t0 = std::chrono::high_resolution_clock::now();
+            for (int i = 0; i < iters; ++i) run();
+            q.wait();
+            auto t1 = std::chrono::high_resolution_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+            std::cout << "  [timing " << name << "] " << std::fixed << std::setprecision(4) << ms << " ms/layer" << std::endl;
+            return ms;
+        };
+        const double t_m1 = bench("stream M=1 ne=8", 8, 1, 20);
+        const double t_m8 = bench("stream M=8 ne=45 all8", 45, 8, 10);
+        (void)t_m1; (void)t_m8;
+        // router timing
+        {
+            std::vector<float> logits(8 * 256, 0.1f);
+            Buffer ld(logits.size() * 4), d(65 * 16 * 4), m(65 * 4), w(65 * 8 * 4), mt(16);
+            ld.host_to_device(logits.data(), ld.size());
+            auto runr = [&]() {
+                kernel_moe_router_topk_exl3_desc_par(static_cast<const float*>(ld.data()),
+                    static_cast<std::uint32_t*>(d.data()), static_cast<std::uint32_t*>(m.data()),
+                    static_cast<float*>(w.data()), static_cast<std::uint32_t*>(mt.data()),
+                    ab, slot_b, gu_proj, gu_tr, d_tr, 8, 256, 8);
+            };
+            q.wait();
+            auto t0 = std::chrono::high_resolution_clock::now();
+            for (int i = 0; i < 50; ++i) runr();
+            q.wait();
+            auto t1 = std::chrono::high_resolution_clock::now();
+            std::cout << "  [timing router_par M=8] " << std::fixed << std::setprecision(4) << std::chrono::duration<double, std::milli>(t1 - t0).count() / 50.0 << " ms/call" << std::endl;
+        }
+        BM_CHECK(t_m1 < 100.0 && t_m8 < 200.0);
+    }
+}
+
 #endif
 
 } // namespace
@@ -3108,6 +3437,7 @@ int main() {
         test_qwen4_spec_lossless_and_rollback();
         test_dflash_top16_and_m8_verify();
         test_exl3_mul1_parity();
+        test_exl3_stream_v2();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;

@@ -4,10 +4,10 @@ This directory is the primary index for Battlemage (`v1.0.5` Phase D, `experimen
 
 ## Current Active Stage
 
-- **Version:** `v1.0.5` Phase D + Track A/B/C/D + **Phase E mid-stage checkpoint** (branch `experimental`: Step 1 bug fixes, fused GDN verify, `ADAPTIVE=1` graph UAF fix, `96K` DXGI safety, and working 100%-VRAM-resident `EXL3 2.0` tier)
+- **Version:** `v1.0.5` Phase D + Track A/B/C/D + **Phase E Step A checkpoint** (branch `experimental`: raw-layout `Exl3StreamKernel` v2 + parallel router + 5-launch batched EXL3 prefill; EXL3 M=1 AR 46.2 → 76.4 tok/s, DFlash K7 73.4 → 111.6 tok/s, 54-tok TTFT 6,543 → 339 ms, `[vprof M=8]` `moe_k` 57 → 27 ms)
 - **Live portal:** <https://foccidant.pages.dev/sites/Battlemage/>
 - **Primary model:** `Qwen4-35B-A3B` (`qwen4exp`) on Intel Arc B580 (`bmg-g21`, 12 GB VRAM) under a 16 GB host RAM ceiling.
-- **Next milestones:** Finish Phase E ([`docs/qwen4-roadmap.md`](qwen4-roadmap.md) §9.2–§10): raw-layout `Exl3StreamKernel` v2 first (SWAR mul1 decode + constant 32-bit funnel shifts + `C2=-3.453125f`, fused gate+up, `WG=128`/`128 GRF`, parallel router, batched EXL3 prefill), `Glimpse v1` integration, and final cold-shot verification matrix; then `PhantomBlood` (Phase 2) and `BattleTendency` (Phase 4).
+- **Next milestones:** Finish Phase E ([`docs/qwen4-roadmap.md`](qwen4-roadmap.md) §10–§11): `Glimpse v1` integration (Step B), delayed `W_pack`/XMX or ESIMD follow-up for `moe_k` 27 → 4–8 ms, and final cold-shot verification matrix/quality gate/104K/API (Step C); then `PhantomBlood` (Phase 2) and `BattleTendency` (Phase 4).
 
 ## Master & Stage Roadmaps
 

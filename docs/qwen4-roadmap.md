@@ -489,3 +489,54 @@ Progress:
 - **Helper asset paths (not tracked in git):** `models/qwen4/qwen4-experts.bmgexl3` (`7,830.0 MiB`), `models/qwen4/exl3-v3-12gb/` (`12.1 GiB`), `models/qwen4/glimpse-v1/` (`762 MiB`, `config.json` + `dflash_vocab_map.i32` + `model.safetensors`), `models/qwen4/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`. Previous session scratch: `C:\Users\Alex\.gemini\antigravity\brain\9a320ec8-3c01-4b7e-82eb-d17acbe33728\scratch\` (prompts `cold_{prose,code,json,math,file_edit}.txt`, `b4k.txt`, `b96k.txt`, `q_fib_off.txt`, `bench_cold_shot.py`, `quality_gate_clean.py`, `smoke_api.py`, `q2_b4k_prof.json`, `exl3_*.json`, `glimpse_ref/`), upstream reference `C:\Users\Alex\.gemini\antigravity\brain\5efc256f-bbb2-49c4-a60a-a0be1743a6bc\scratch\upstream\xe-serve\`.
 - **Env flags for EXL3 runs:** `BATTLEMAGE_EXPERT_EXL3=1` (or path), `BATTLEMAGE_EXPERT_Q2=0`, `BATTLEMAGE_EXPERT_Q3=0`, `BATTLEMAGE_EXPERT_USAGE=0`, `BATTLEMAGE_DXGI_ARENA=1`, `BATTLEMAGE_QSA_KV_Q8=1`, `BATTLEMAGE_GDN_FUSED_VERIFY=1`. For Step B `Glimpse v1`: inspect `glimpse_ref/{xedraft_contract.hpp,xedraft_runtime.hpp,xedraft_ar32.hpp,dspine_b16.hpp,qwen4_dflash2.cpp,qwen4_dflash2.cl}` and `models/qwen4/glimpse-v1/model.safetensors` header directly (do not guess tensor names; config has `selector_top_k=64`, `compact_vocab_size=65536`, `layers=5`, `hidden=2048`, `ffn=6144`, `target_layer_ids=[19,23,27,31,35]`, `ar_decoder=gru_attn_v1`, `default_proj=w4a16`, `vocab_map_file=dflash_vocab_map.i32`, `target_vocab_size=248320`).
 
+
+---
+
+## 11. Phase E Step A Checkpoint — Raw-Layout `Exl3StreamKernel` v2 (Dec 29, 2026)
+
+*Appended checkpoint on top of `41ff8cf` (`experimental`). All baseline rows above are preserved unmodified. Raw `.bmgexl3` layout and Test 14 are untouched; v1 kernels remain selectable via `BATTLEMAGE_EXL3_STREAM=0`.*
+
+### 11.1 What Landed
+
+- **`battlemage-kernels/src/kernels_sycl.cpp` + `kernels.h`:** new raw-layout streaming v2 kernels:
+  - `kernel_moe_exl3_stream_hc_f16` (same descriptor/mask/weight signature as v1): verified raw unpack (`lo0/hi0/lo1/hi1`, 32-bit funnels for sh 22/20/18, plain shifts for 16/6/4/2/0), SWAR `0x83DCD12D` byte-sum decode (`w = (float)bsum * 0.00676727294921875f - 3.453125f`), direct FP32 FMA accumulation, **fused gate+up** kernel, `WG=128` (8 SGs/WG), 128 GRF, **no SLM/barriers in inner K loop**, `KSPLIT=4` for `M<=2` (raised from 2 after ILP tuning), compacted active token IDs with `cnt==1 / cnt==2 / generic<=8` specializations, 4-way independent accumulators + preloaded float x tiles, dead `buf_act` store removed, Phase 1a/1c+2a/2c moved to `WG=128`.
+  - `kernel_moe_router_topk_exl3_desc_par`: 1-WG (128 threads / 8 SGs) parallel router with per-lane `exp` into SLM, exact sequential `sum_exp` order, single-pass scalar-register insertion top-k (`NUSE=8` fast path) reproducing v1 top-k/tie-break order, and deterministic `(t,k)` dedup. Output `desc` / `tok_mask` / `meta` are bit-exact vs v1; `tok_w` differs by at most `3e-8..6e-8` (1 ulp) on M=2/3/8 due to scalar exp codegen context (IDs/masks/descriptors exact).
+  - Batched EXL3 prefill kernels: `kernel_exl3_pref_xrot_f16`, `kernel_exl3_pref_gateup_stream_f32`, `kernel_exl3_pref_swiglu_dprep_f16`, `kernel_exl3_pref_down_stream_f32`, `kernel_exl3_pref_final_hc_f32` — **5 launches/layer** over active "row blocks" (contiguous per-expert row blocks of <=8 tokens), with per-expert block descriptors and cnt 1..8 template specializations. Replaces the v1 per-expert host loop (~19 launches/expert).
+- **`qwen4_gpu.cpp` wiring:** `BATTLEMAGE_EXL3_STREAM` (default `1`, `0` reverts to v1 router/MoE/prefill); AR M=1, verify M=2..8, and chunked prefill all dispatch to v2; scratch pre-sized to 16 MiB at graph capture and in verify; **AR graph capture now allowed for EXL3** (`graph_can_capture` no longer requires `raw_arena` when `exl3_active`; graph scratch pre-reserved 16 MiB), so M=1 decode replays a captured graph; added `[Qwen4Subprofile]` `moe_p1` accounting for the EXL3 AR path.
+- **`tests/test_qwen4.cpp`:** new **Test 15** (`test_exl3_stream_v2`) covering router parity (M=1,2,3,8 + ties), stream-vs-v1 MoE parity (M=1/8), batched prefill-vs-stream parity (M=6), and isolated kernel timing on realistic geometry.
+
+### 11.2 Verification
+
+- **CPU build** (`build/`, `-Wall -Wextra -Werror`): **8/8 PASS**, 0 warnings (`1.97 s`).
+- **SYCL AOT build** (`build-sycl-aot/`, `bmg-g21`): **10/10 PASS** (`5.82 s`), including Test 14 (unchanged: `WHT128 max_abs_err=0.0002`, `reconstruct 0.001`, `MoE M=1 cos=1 3e-5`, `M=8 cos=1 6e-5`) and new Test 15:
+  - `[router_par M=1/2/3/8]` nu 8/15/23/56 bit-exact desc/tok_mask/meta; weight max diff `<=6e-8`.
+  - `[stream vs v1] M=1 cos=1 max_abs_err=3e-5`; `M=8 cos=1 max_abs_err=4e-5`.
+  - `[prefill batched M=6] cos=1 max_abs_err=3e-6`.
+  - Isolated timing (eager 20/10-iter loop, includes 5 kernel dispatches/call): `stream M=1 ne=8 = 0.1005-0.1076 ms/layer`; `stream M=8 ne=45 all8 = 1.0617-1.1112 ms/layer`; `router_par M=8 = 0.0491-0.0492 ms/call`.
+- **Zero-FP64 / spill audit** (extracted 14 device ELF images from `battlemage.exe` via `clang-offload-extract`, matched prior audit method): `spirv_headers=14, spirv_fp64_cap=0, text_fp64_cap=0`; `28` build `.obj/.spv/.bin` scanned, `fp64_cap_hits=0`; new EXL3 v2 kernels live in device image `dev.9` and `router_par` in `dev.13` with **no spill metadata**; only pre-existing spill is `QsaFlashXmxKernel` `spill_size: 2880` in `dev.2` (unchanged).
+- **ADAPTIVE=1 graphed replay:** `BATTLEMAGE_SPEC_MODE=4 SPEC_DRAFT_K=7 DFLASH_ADAPTIVE=1` on `q_fib_off.txt` completes cleanly with default graphs (`rounds=18, accepted=86, AL=5.78`, no warnings/fallback).
+- **Quality spot check:** `qg_mul.txt` AR (`EXL3 2.0`, clean chat prompt) → **`391` PASS**.
+
+### 11.3 Exact A/B Results (EXL3 2.0, `EXPERT_USAGE=0`, `DXGI=1`, `SPEC_MODE` as noted, `battlemage.exe --quant q4`, `q_fib_off.txt`)
+
+| Run | Config | TTFT (ms) | Mean (tok/s) | Median | Peak | AL / notes | free VRAM | Peak RAM |
+|---|---|---:|---:|---:|---:|---|---:|---:|
+| AR M=1 (v1, same binary `EXL3_STREAM=0`) | `SPEC_MODE=0`, 128 tok | 6,543.2 | 46.20 | 46.32 | 47.66 | prefill v1 loop | — | 686.5 MiB |
+| **AR M=1 (v2 stream)** | `SPEC_MODE=0`, 128 tok | **339.1** | **76.35** | **78.82** | **79.68** | **+65% mean / +70% med / +67% peak; TTFT 19.3×** | 1,703.0 MiB | 685.2 MiB |
+| Spec DFlash K=7 (v1 fallback `EXL3_STREAM=0`) | `SPEC_MODE=4`, adaptive=1, 128 tok | 6,553.5 | 73.44 | 84.87 | 106.57 | rounds 20 / acc 95 (AL 5.75) | 1,182.8 MiB | 765.8 MiB |
+| Spec DFlash K=7 (v2 stream, debug-trace run) | same | 333.0 | 110.84 | 143.52 | 167.34 | rounds 18 / acc 86 (AL 5.78) | 1,183.4 MiB | 764.3 MiB |
+| **Spec DFlash K=7 (v2 clean final build)** | same | **339.0** | **111.58** | **155.58** | **165.06** | rounds 18 / acc 86 (AL 5.78) | 1,116.8 MiB | 757.3 MiB |
+| Baseline §10 v1 reference (`exl3_fib_k7.json`) | same | 6,553.9 | 75.02 | 98.65 | 107.57 | rounds 17 / acc 87 (AL 6.12) | 1,160.8 MiB | 731.9 MiB |
+
+- **Eager `[vprof M=8]` A/B (fib K=7, `V095_GRAPH=0`, `VERIFY_PROFILE=1`, `DEBUG_TRACE` build):**
+  - v1 baseline: `tot=72.88-79.28 ms | moe_k=54.58-60.95 ms | gdn_r=3.95-4.36 ms | moe_rt=0.73-0.76 ms | qsa_pa=1.88-2.10 | lm=1.89-2.35`
+  - v2 stream: **`tot=44.22-46.22 ms | moe_k=26.53-28.45 ms | gdn_r=3.97-4.31 ms | moe_rt=0.73-0.75 ms | qsa_pa=1.92-2.14 | lm=1.89-2.49`**
+  - `moe_k` reduced **~52%** (mid ~57 → ~27 ms); eager verify round decode improved 70.3 → ~113 tok/s. **Not yet at the 4-8 ms `moe_k` target:** decode is ALU-throughput bound at ~250 G weights/s (~10 scalar ops/weight, near B580 INT throughput for this formulation); reaching 4-8 ms requires the deferred `W_pack`/direct-global XMX/ESIMD/dp4a path per the user's direction.
+- **Batched EXL3 chunked prefill:**
+  - 54-tok `q_fib_off.txt`: TTFT **6,543 ms → 339 ms (19.3× faster, 159 tok/s)**. Target ~120 ms not met (scalar decode-bound).
+  - `b4k.txt` 3,798 tok (`SPEC_MODE=0`, `PREFILL_PROFILE=1`): **TTFT 4,783.3 ms / 794.0 tok/s** (repeat 4,911 ms / 773 tok/s), `moe=3,378.8 ms (vram=3,074.8, nonvram=0)`, `gdn=838.3`, `qsa=328.6`, `ple=111.0`, `free_vram=1,396.9 MiB`, `peak_ram=703.6 MiB`, `dup=0`, exact recall prefix `COBALT-HERON-4` under 8-token cap. Target >1,600 tok/s not met (beats v1 loop ~19× but below BMG-Q2 1,562.7 tok/s; scalar FMA + decode op bound; XMX/W_pack follow-up needed).
+
+### 11.4 Remaining After This Checkpoint
+
+- **Step B — Glimpse v1 (`models/qwen4/glimpse-v1/`): not started in this checkpoint.** Assets remain on disk (`config.json`, `dflash_vocab_map.i32`, `model.safetensors`) and reference sources in scratch `glimpse_ref/`; pending `XeDraftHashSuffixRing`/`XeDraftAR32Weights` port, elementwise-gate injection, `causal_open`, exact top-64 over 65,536 compact vocab, safetensors loader + compact LM-head gather, `q_probs` export, and A/B vs `sagittarius-a`.
+- **Step C — final cold-shot matrix, 4-tier quality gate, 104K recall, loopback API smoke, docs/HQ push:** the full matrix and long-context/API re-runs are still pending; this checkpoint records only the Step A A/B numbers above.

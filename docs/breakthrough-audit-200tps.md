@@ -108,3 +108,14 @@
 ---
 
 *See [`docs/qwen4-roadmap.md`](qwen4-roadmap.md) for full milestone history and [`docs/roadmap.md`](roadmap.md) for Phases 1–9.*
+
+---
+
+## 6. Phase E Step A Checkpoint — Raw-Layout `Exl3StreamKernel` v2
+
+*Verified checkpoint on `experimental` (see [`docs/qwen4-roadmap.md`](qwen4-roadmap.md) §11 for full numbers/tables).*
+
+- **Landed:** raw `.bmgexl3` layout streaming v2 (`Exl3StreamKernel` direct-FMA, SWAR `0x83DCD12D` decode, constant 32-bit funnels, fused gate+up, WG=128/8 SG, 128 GRF, no SLM/barriers in inner K loop, `KSPLIT=4` for M<=2, active-token compaction + cnt 1/2/<=8 specializations, 4-way accumulators); parallel 1-WG/8-SG router (bit-exact desc/masks/meta, weights <=6e-8); 5-launch/layer batched EXL3 prefill (row-block descriptors, cnt 1..8 specializations); AR graph capture enabled for EXL3 with 16 MiB scratch reserve; `BATTLEMAGE_EXL3_STREAM=0` fallback.
+- **A/B (`EXL3 2.0`, `q_fib_off.txt`):** M=1 AR 46.2 → 76.35 mean / 78.82 med / 79.68 peak tok/s (TTFT 6,543 → 339 ms, 19.3×); DFlash K=7 adaptive=1: 73.4/84.9/106.6 → 111.6/155.6/165.1 tok/s, AL 5.78, TTFT 6,554 → 339 ms; eager `[vprof M=8]` `moe_k` 54.6–61.0 → **26.5–28.5 ms** (~52% cut), total 72.9–79.3 → **44.2–46.2 ms**.
+- **Prefill:** 54-tok TTFT 6,543 → 339 ms; `b4k.txt` 3,798 tok **4,783 ms / 794 tok/s** (moe=3,379 ms; exact `COBALT-HERON-4` prefix, free VRAM 1,397 MiB, peak RAM 704 MiB).
+- **Verdict vs targets:** improves EXL3 substantially but does **not** yet reach the 4–8 ms `moe_k` / >1,600 tok/s prefill targets — scalar decode is ALU-throughput bound at ~250 G weights/s (~10 ops/weight), so the deferred `W_pack`/direct-global XMX/ESIMD/dp4a follow-up is required. Tile 14 untouched; Test 15 added (router parity, stream-vs-v1, prefill-vs-stream, timing). CPU 8/8 (0 warnings), SYCL 10/10, 0 FP64 across 14 SPIR-V headers / 28 files, new kernels 0 spill metadata. **Glimpse v1 (Step B) and full Step C matrix remain open.**

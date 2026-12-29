@@ -908,4 +908,71 @@ void kernel_moe_exl3_add_shared_q4_hc_f16(const std::uint16_t* x_f16,
                                           float* res_hc, const float* inject,
                                           int M, std::size_t embd, std::size_t ffn, int hc);
 
+
+// ===== Phase E Step A: Raw-layout EXL3 streaming v2 kernels =====
+// Same signature/descriptor semantics as kernel_moe_exl3_batch_hc_f16, implemented with
+// direct-FMA raw-layout streaming (no SLM/barriers in the inner K loop, WG=128/8 SG, 128 GRF,
+// fused gate+up, KSPLIT=2 for M<=2, compacted active tokens specialized for cnt 1/2/<=8).
+void kernel_moe_exl3_stream_hc_f16(const std::uint16_t* x_f16,
+                                   const std::uint32_t* desc,
+                                   const std::uint32_t* exp_tok_mask,
+                                   const float* exp_tok_w,
+                                   const std::uint32_t* n_exp_dev,
+                                   float* res_hc,
+                                   const float* inject,
+                                   int M, std::size_t max_exp,
+                                   std::size_t embd, std::size_t ffn, int hc);
+
+// Parallel 1-WG (128-thread, 8-SG) exact-parity EXL3 router top-k + unique-expert descriptor builder.
+void kernel_moe_router_topk_exl3_desc_par(const float* router_logits,
+                                          std::uint32_t* out_desc_dev,
+                                          std::uint32_t* out_tok_mask_dev,
+                                          float* out_tok_w_dev,
+                                          std::uint32_t* out_meta_dev,
+                                          std::uint64_t exl3_layer_base,
+                                          std::uint64_t exl3_slot_bytes,
+                                          std::uint64_t gu_proj_bytes,
+                                          std::uint64_t gu_tr_bytes,
+                                          std::uint64_t d_tr_bytes,
+                                          int M, std::uint32_t n_experts, std::uint32_t n_used);
+
+// Batched EXL3 chunked-prefill kernels (5 launches/layer).
+void kernel_exl3_pref_xrot_f16(const std::uint16_t* x_f16,
+                               const std::int32_t* row_tok, const std::int32_t* row_ex,
+                               std::uint64_t layer_base, std::uint64_t slot_bytes,
+                               std::uint64_t gu_proj_bytes, std::uint64_t gu_tr_bytes,
+                               std::uint16_t* x_rot_g, std::uint16_t* x_rot_u,
+                               std::size_t n_rows, std::size_t embd);
+
+void kernel_exl3_pref_gateup_stream_f32(const std::uint32_t* blocks,
+                                        const std::uint16_t* x_rot_g, const std::uint16_t* x_rot_u,
+                                        std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                        std::uint64_t gu_proj_bytes,
+                                        float* yg, float* yu,
+                                        std::size_t n_blocks, std::size_t embd, std::size_t ffn);
+
+void kernel_exl3_pref_swiglu_dprep_f16(const float* yg, const float* yu,
+                                       const std::int32_t* row_ex,
+                                       std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                       std::uint64_t gu_proj_bytes, std::uint64_t gu_tr_bytes,
+                                       std::uint64_t d_tr_bytes,
+                                       std::uint16_t* a_rot_d,
+                                       std::size_t n_rows, std::size_t embd, std::size_t ffn);
+
+void kernel_exl3_pref_down_stream_f32(const std::uint32_t* blocks,
+                                      const std::uint16_t* a_rot_d,
+                                      std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                      std::uint64_t gu_proj_bytes,
+                                      float* d_rows,
+                                      std::size_t n_blocks, std::size_t ffn, std::size_t embd);
+
+void kernel_exl3_pref_final_hc_f32(const float* d_rows,
+                                   const std::uint32_t* sel_ids, const float* sel_w,
+                                   const std::int32_t* tok_slot_rows,
+                                   std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                   std::uint64_t gu_proj_bytes, std::uint64_t d_tr_bytes,
+                                   const float* sh_down, const float* share, const float* inject,
+                                   float* res_hc, int M, int n_used,
+                                   std::size_t embd, std::size_t ffn, int hc);
+
 } // namespace battlemage

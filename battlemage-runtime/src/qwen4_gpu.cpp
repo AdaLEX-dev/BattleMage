@@ -789,6 +789,16 @@ struct Qwen4GpuBackend::Impl {
     Buffer exl3_tmp_df16_;
     Buffer exl3_tmp_out16_;
     Buffer exl3_gather_idx_;
+    bool exl3_stream = true;      // v2 raw-layout streaming EXL3 kernels (BATTLEMAGE_EXL3_STREAM=0 -> v1 fallback)
+    Buffer exl3_pref_row_tok_;
+    Buffer exl3_pref_row_ex_;
+    Buffer exl3_pref_blocks_;
+    Buffer exl3_pref_xrot_g_;
+    Buffer exl3_pref_xrot_u_;
+    Buffer exl3_pref_yg_;
+    Buffer exl3_pref_yu_;
+    Buffer exl3_pref_ard_;
+    Buffer exl3_pref_drows_;
     double expert_q4_hot_frac = 0.50;
     std::vector<LayerSlots> layer_slots;
     std::unique_ptr<Buffer> raw_arena;   // now BMG-Q4 expert arena
@@ -6433,6 +6443,8 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
 
     // Optional 100%-VRAM-resident EXL3 (mul1, 2-bit) routed expert arena.
     im.exl3_active = false;
+    im.exl3_stream = true;
+    if (const char* es = bm_getenv_cstr("BATTLEMAGE_EXL3_STREAM")) im.exl3_stream = (es[0] != '0');
     if (const char* e3 = bm_getenv_cstr("BATTLEMAGE_EXPERT_EXL3"); e3 && e3[0] != '\0' && e3[0] != '0') {
         const std::string ep = (std::strcmp(e3, "1") == 0) ? im.exl3_path : std::string(e3);
         LargeBinaryFile ef;
@@ -7611,30 +7623,53 @@ bool Qwen4GpuBackend::moe_hc_dev_step(int il, const float* hc_norm, int hc, int 
     // experts fused with HC residual combine.
     if (im.exl3_active && (n_ff == n_ff_sh)) {
         im.ensure_moe_device_tables();
-        ensure_sycl_scratch_capacity(8ull << 20);
+        ensure_sycl_scratch_capacity(16ull << 20);
         auto* router_dev = static_cast<float*>(im.moe_router_dev.data());
         kernel_linear_q4_f16_f32(cur16, static_cast<const std::uint32_t*>(wr.packed.data()),
                                  static_cast<const std::uint16_t*>(wr.scales.data()),
                                  nullptr, router_dev, 1, wr.cols, wr.rows);
         const std::uint64_t l_base = reinterpret_cast<std::uint64_t>(im.exl3_arena->data()) +
                                      static_cast<std::uint64_t>(il) * static_cast<std::uint64_t>(n_exp) * im.exl3_slot_bytes;
-        kernel_moe_router_topk_exl3_desc(
-            router_dev,
-            static_cast<std::uint32_t*>(im.desc_dev.data()),
-            static_cast<std::uint32_t*>(im.exl3_m1_mask_dev.data()),
-            static_cast<float*>(im.exl3_m1_w_dev.data()),
-            static_cast<std::uint32_t*>(im.moe_meta_dev.data()),
-            l_base, im.exl3_slot_bytes, im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, im.exl3_d_tr_bytes,
-            1, static_cast<std::uint32_t>(n_exp), static_cast<std::uint32_t>(n_used));
-        kernel_moe_exl3_batch_hc_f16(
-            cur16,
-            static_cast<const std::uint32_t*>(im.desc_dev.data()),
-            static_cast<const std::uint32_t*>(im.exl3_m1_mask_dev.data()),
-            static_cast<const float*>(im.exl3_m1_w_dev.data()),
-            static_cast<const std::uint32_t*>(im.moe_meta_dev.data()),
-            static_cast<float*>(im.hc_res_dev.data()),
-            static_cast<const float*>(im.hc_inject.data()),
-            1, static_cast<std::size_t>(n_used), embd_z, ffn_z, hc);
+        const double e3_tp0 = do_prof ? (get_sycl_queue().wait(), subprof_now_ms()) : 0.0;
+        if (im.exl3_stream) {
+            kernel_moe_router_topk_exl3_desc_par(
+                router_dev,
+                static_cast<std::uint32_t*>(im.desc_dev.data()),
+                static_cast<std::uint32_t*>(im.exl3_m1_mask_dev.data()),
+                static_cast<float*>(im.exl3_m1_w_dev.data()),
+                static_cast<std::uint32_t*>(im.moe_meta_dev.data()),
+                l_base, im.exl3_slot_bytes, im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, im.exl3_d_tr_bytes,
+                1, static_cast<std::uint32_t>(n_exp), static_cast<std::uint32_t>(n_used));
+            kernel_moe_exl3_stream_hc_f16(
+                cur16,
+                static_cast<const std::uint32_t*>(im.desc_dev.data()),
+                static_cast<const std::uint32_t*>(im.exl3_m1_mask_dev.data()),
+                static_cast<const float*>(im.exl3_m1_w_dev.data()),
+                static_cast<const std::uint32_t*>(im.moe_meta_dev.data()),
+                static_cast<float*>(im.hc_res_dev.data()),
+                static_cast<const float*>(im.hc_inject.data()),
+                1, static_cast<std::size_t>(n_used), embd_z, ffn_z, hc);
+            if (do_prof) { get_sycl_queue().wait(); im.subprof.ffn_moe_p1_ms += subprof_now_ms() - e3_tp0; }
+        } else {
+            kernel_moe_router_topk_exl3_desc(
+                router_dev,
+                static_cast<std::uint32_t*>(im.desc_dev.data()),
+                static_cast<std::uint32_t*>(im.exl3_m1_mask_dev.data()),
+                static_cast<float*>(im.exl3_m1_w_dev.data()),
+                static_cast<std::uint32_t*>(im.moe_meta_dev.data()),
+                l_base, im.exl3_slot_bytes, im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, im.exl3_d_tr_bytes,
+                1, static_cast<std::uint32_t>(n_exp), static_cast<std::uint32_t>(n_used));
+            kernel_moe_exl3_batch_hc_f16(
+                cur16,
+                static_cast<const std::uint32_t*>(im.desc_dev.data()),
+                static_cast<const std::uint32_t*>(im.exl3_m1_mask_dev.data()),
+                static_cast<const float*>(im.exl3_m1_w_dev.data()),
+                static_cast<const std::uint32_t*>(im.moe_meta_dev.data()),
+                static_cast<float*>(im.hc_res_dev.data()),
+                static_cast<const float*>(im.hc_inject.data()),
+                1, static_cast<std::size_t>(n_used), embd_z, ffn_z, hc);
+            if (do_prof) { get_sycl_queue().wait(); im.subprof.ffn_moe_p1_ms += subprof_now_ms() - e3_tp0; }
+        }
         kernel_moe_exl3_add_shared_q4_hc_f16(
             cur16,
             static_cast<const std::uint32_t*>(ms->sh_gate->packed.data()),
@@ -8308,7 +8343,7 @@ bool Qwen4GpuBackend::graph_is_recording() const {
 
 bool Qwen4GpuBackend::graph_can_capture(std::int64_t pos, int vocab) const {
     const Impl& im = *impl_;
-    if (!graph_enabled() || !im.graph_buffers_warmed || !im.raw_arena || !im.lm_head_w) return false;
+    if (!graph_enabled() || !im.graph_buffers_warmed || (!im.raw_arena && !im.exl3_active) || !im.lm_head_w) return false;
     if (im.lm_out_cap < static_cast<std::size_t>(vocab) || !im.lm_argmax_dev.data()) return false;
     if (im.moe_slot_table_dev.size() < static_cast<std::size_t>(im.n_layers) * static_cast<std::size_t>(im.n_experts) * 4) {
         return false;
@@ -8373,7 +8408,9 @@ bool Qwen4GpuBackend::graph_begin_capture(bool argmax_mode, float lam, int prot,
         }
         if (min_kv_cap == SIZE_MAX) min_kv_cap = 0;
         if (min_mask_cap == SIZE_MAX) min_mask_cap = 0;
-        const std::size_t need_scratch = std::max<std::size_t>(4ull << 20, max_qsa_scores + 65536ull);
+        const std::size_t need_scratch = std::max<std::size_t>(
+            std::max<std::size_t>(4ull << 20, max_qsa_scores + 65536ull),
+            im.exl3_active ? (16ull << 20) : 0ull);
         ensure_sycl_scratch_capacity(need_scratch);
 
         const bool pp = im.use_pingpong;
@@ -10503,6 +10540,104 @@ bool Qwen4GpuBackend::prefill_chunk_moe(int il, int M, const float* hc_ffn_norm,
 
     // 2) EXL3 100%-VRAM-resident chunked prefill path (reconstruct tile -> XMX GEMM).
     if (im.exl3_active) {
+        if (im.exl3_stream) {
+            std::vector<std::vector<std::pair<int, int>>> refs(static_cast<std::size_t>(n_exp));
+            const std::uint32_t* sel_ids = im.pre_moe_sel_ids_h.data();
+            for (int t = 0; t < M; ++t) {
+                for (int k = 0; k < n_used; ++k) {
+                    const int e = static_cast<int>(sel_ids[static_cast<std::size_t>(t) * static_cast<std::size_t>(n_used) + static_cast<std::size_t>(k)]);
+                    if (e >= 0 && e < n_exp) refs[static_cast<std::size_t>(e)].emplace_back(t, k);
+                }
+            }
+            std::vector<std::int32_t> tok_slot_rows_h(sel_n, 0);
+            std::vector<std::int32_t> gather_rows_h(sel_n, 0);
+            std::vector<std::int32_t> row_ex_h(sel_n, 0);
+            struct PBlock { std::uint32_t ex, row0, cnt, pad; };
+            std::vector<PBlock> blocks_h;
+            blocks_h.reserve(sel_n);
+            std::size_t cursor = 0;
+            for (int e = 0; e < n_exp; ++e) {
+                const auto& r = refs[static_cast<std::size_t>(e)];
+                if (r.empty()) continue;
+                const std::size_t off0 = cursor;
+                for (const auto& tk : r) {
+                    tok_slot_rows_h[static_cast<std::size_t>(tk.first) * static_cast<std::size_t>(n_used) + static_cast<std::size_t>(tk.second)] = static_cast<std::int32_t>(cursor);
+                    gather_rows_h[cursor] = tk.first;
+                    row_ex_h[cursor] = e;
+                    ++cursor;
+                }
+                for (std::size_t off = 0; off < r.size(); off += 8u) {
+                    PBlock b;
+                    b.ex = static_cast<std::uint32_t>(e);
+                    b.row0 = static_cast<std::uint32_t>(off0 + off);
+                    b.cnt = static_cast<std::uint32_t>(std::min<std::size_t>(8u, r.size() - off));
+                    b.pad = 0u;
+                    blocks_h.push_back(b);
+                }
+            }
+            const std::size_t n_rows = cursor;
+            const std::size_t n_blocks = blocks_h.size();
+            if (n_rows > 0 && n_blocks > 0) {
+                const std::size_t e_bytes_n = n_rows * embd_z * sizeof(std::uint16_t);
+                const std::size_t f_bytes_n = n_rows * ffn_z * sizeof(std::uint16_t);
+                const std::size_t y_bytes_n = n_rows * ffn_z * sizeof(float);
+                const std::size_t d_bytes_n = n_rows * embd_z * sizeof(float);
+                if (im.exl3_pref_row_tok_.size() < n_rows * sizeof(std::int32_t)) im.exl3_pref_row_tok_ = Buffer(n_rows * sizeof(std::int32_t));
+                if (im.exl3_pref_row_ex_.size() < n_rows * sizeof(std::int32_t)) im.exl3_pref_row_ex_ = Buffer(n_rows * sizeof(std::int32_t));
+                if (im.exl3_pref_blocks_.size() < n_blocks * sizeof(PBlock)) im.exl3_pref_blocks_ = Buffer(n_blocks * sizeof(PBlock));
+                if (im.exl3_pref_xrot_g_.size() < e_bytes_n) im.exl3_pref_xrot_g_ = Buffer(e_bytes_n);
+                if (im.exl3_pref_xrot_u_.size() < e_bytes_n) im.exl3_pref_xrot_u_ = Buffer(e_bytes_n);
+                if (im.exl3_pref_yg_.size() < y_bytes_n) im.exl3_pref_yg_ = Buffer(y_bytes_n);
+                if (im.exl3_pref_yu_.size() < y_bytes_n) im.exl3_pref_yu_ = Buffer(y_bytes_n);
+                if (im.exl3_pref_ard_.size() < f_bytes_n) im.exl3_pref_ard_ = Buffer(f_bytes_n);
+                if (im.exl3_pref_drows_.size() < d_bytes_n) im.exl3_pref_drows_ = Buffer(d_bytes_n);
+                q.memcpy(im.exl3_pref_row_tok_.data(), gather_rows_h.data(), n_rows * sizeof(std::int32_t));
+                q.memcpy(im.exl3_pref_row_ex_.data(), row_ex_h.data(), n_rows * sizeof(std::int32_t));
+                q.memcpy(im.exl3_pref_blocks_.data(), blocks_h.data(), n_blocks * sizeof(PBlock));
+                q.memcpy(im.pre_moe_tok_slot_rows.data(), tok_slot_rows_h.data(), sel_n * sizeof(std::int32_t));
+                const std::uint64_t layer_base = reinterpret_cast<std::uint64_t>(im.exl3_arena->data()) +
+                                                 static_cast<std::uint64_t>(il) * static_cast<std::uint64_t>(n_exp) * im.exl3_slot_bytes;
+                const auto* row_tok_dev = static_cast<const std::int32_t*>(im.exl3_pref_row_tok_.data());
+                const auto* row_ex_dev = static_cast<const std::int32_t*>(im.exl3_pref_row_ex_.data());
+                const auto* blocks_dev = static_cast<const std::uint32_t*>(im.exl3_pref_blocks_.data());
+                auto* xrot_g = static_cast<std::uint16_t*>(im.exl3_pref_xrot_g_.data());
+                auto* xrot_u = static_cast<std::uint16_t*>(im.exl3_pref_xrot_u_.data());
+                auto* yg_f32 = static_cast<float*>(im.exl3_pref_yg_.data());
+                auto* yu_f32 = static_cast<float*>(im.exl3_pref_yu_.data());
+                auto* ard_f16 = static_cast<std::uint16_t*>(im.exl3_pref_ard_.data());
+                auto* d_rows_f32 = static_cast<float*>(im.exl3_pref_drows_.data());
+                kernel_exl3_pref_xrot_f16(static_cast<const std::uint16_t*>(im.pre_hc_mixed_f16.data()),
+                                          row_tok_dev, row_ex_dev, layer_base, im.exl3_slot_bytes,
+                                          im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, xrot_g, xrot_u,
+                                          n_rows, embd_z);
+                kernel_exl3_pref_gateup_stream_f32(blocks_dev, xrot_g, xrot_u, layer_base, im.exl3_slot_bytes,
+                                                   im.exl3_gu_proj_bytes, yg_f32, yu_f32, n_blocks, embd_z, ffn_z);
+                kernel_exl3_pref_swiglu_dprep_f16(yg_f32, yu_f32, row_ex_dev, layer_base, im.exl3_slot_bytes,
+                                                  im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, im.exl3_d_tr_bytes,
+                                                  ard_f16, n_rows, embd_z, ffn_z);
+                kernel_exl3_pref_down_stream_f32(blocks_dev, ard_f16, layer_base, im.exl3_slot_bytes,
+                                                 im.exl3_gu_proj_bytes, d_rows_f32, n_blocks, ffn_z, embd_z);
+                kernel_exl3_pref_final_hc_f32(d_rows_f32,
+                                              static_cast<const std::uint32_t*>(im.pre_moe_sel_ids.data()),
+                                              static_cast<const float*>(im.pre_moe_sel_w.data()),
+                                              static_cast<const std::int32_t*>(im.pre_moe_tok_slot_rows.data()),
+                                              layer_base, im.exl3_slot_bytes, im.exl3_gu_proj_bytes, im.exl3_d_tr_bytes,
+                                              static_cast<const float*>(im.pre_moe_sh_down.data()),
+                                              static_cast<const float*>(im.pre_moe_share.data()),
+                                              static_cast<const float*>(im.pre_inject.data()),
+                                              static_cast<float*>(im.pre_hc_res_dev.data()),
+                                              M, n_used, embd_z, ffn_z, hc);
+            }
+            im.vram_ex_hits += sel_n;
+            im.hits += sel_n;
+            if (im.pre_prof) {
+                q.wait();
+                const double t_end = subprof_now_ms();
+                im.pre_prof_moe_vram_ms += t_end - t_bucket0;
+                im.pre_prof_moe_ms += t_end - t_prof0;
+            }
+            return true;
+        }
         std::vector<std::vector<std::pair<int, int>>> refs(static_cast<std::size_t>(n_exp));
         const std::uint32_t* sel_ids = im.pre_moe_sel_ids_h.data();
         for (int t = 0; t < M; ++t) {
@@ -13476,7 +13611,7 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
     if (min_qsa_kv_cap == SIZE_MAX) min_qsa_kv_cap = 0;
     if (min_qsa_mask_cap == SIZE_MAX) min_qsa_mask_cap = 0;
     im.ensure_trunk_hc_norm("output_hc_", hc_dim);
-    ensure_sycl_scratch_capacity(std::max<std::size_t>(8ull << 20,
+    ensure_sycl_scratch_capacity(std::max<std::size_t>(16ull << 20,
         ((max_u * mc * static_cast<std::size_t>(ffn) * sizeof(std::uint16_t) + 63u) & ~std::size_t{63}) +
         ((max_u * mc * static_cast<std::size_t>(embd) * sizeof(float) + 63u) & ~std::size_t{63}) + 65536ull));
     im.pos_pinned.ensure(1);
@@ -13816,23 +13951,43 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
             if (im.exl3_active) {
                 const std::uint64_t l_base = reinterpret_cast<std::uint64_t>(im.exl3_arena->data()) +
                                              static_cast<std::uint64_t>(il) * static_cast<std::uint64_t>(n_exp) * im.exl3_slot_bytes;
-                kernel_moe_router_topk_exl3_desc(
-                    static_cast<const float*>(im.verify_router_dev_.data()),
-                    static_cast<std::uint32_t*>(im.verify_desc_dev_.data()),
-                    static_cast<std::uint32_t*>(im.verify_tok_mask_dev_.data()),
-                    static_cast<float*>(im.verify_tok_w_dev_.data()),
-                    static_cast<std::uint32_t*>(im.verify_meta_dev_.data()),
-                    l_base, im.exl3_slot_bytes, im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, im.exl3_d_tr_bytes,
-                    M, static_cast<std::uint32_t>(n_exp), static_cast<std::uint32_t>(n_used));
-                kernel_moe_exl3_batch_hc_f16(
-                    static_cast<const std::uint16_t*>(im.pre_hc_mixed_f16.data()),
-                    static_cast<const std::uint32_t*>(im.verify_desc_dev_.data()),
-                    static_cast<const std::uint32_t*>(im.verify_tok_mask_dev_.data()),
-                    static_cast<const float*>(im.verify_tok_w_dev_.data()),
-                    static_cast<const std::uint32_t*>(im.verify_meta_dev_.data()),
-                    res_ptr,
-                    static_cast<const float*>(im.pre_inject.data()),
-                    M, max_u, ec, static_cast<std::size_t>(ffn), hc);
+                if (im.exl3_stream) {
+                    kernel_moe_router_topk_exl3_desc_par(
+                        static_cast<const float*>(im.verify_router_dev_.data()),
+                        static_cast<std::uint32_t*>(im.verify_desc_dev_.data()),
+                        static_cast<std::uint32_t*>(im.verify_tok_mask_dev_.data()),
+                        static_cast<float*>(im.verify_tok_w_dev_.data()),
+                        static_cast<std::uint32_t*>(im.verify_meta_dev_.data()),
+                        l_base, im.exl3_slot_bytes, im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, im.exl3_d_tr_bytes,
+                        M, static_cast<std::uint32_t>(n_exp), static_cast<std::uint32_t>(n_used));
+                    kernel_moe_exl3_stream_hc_f16(
+                        static_cast<const std::uint16_t*>(im.pre_hc_mixed_f16.data()),
+                        static_cast<const std::uint32_t*>(im.verify_desc_dev_.data()),
+                        static_cast<const std::uint32_t*>(im.verify_tok_mask_dev_.data()),
+                        static_cast<const float*>(im.verify_tok_w_dev_.data()),
+                        static_cast<const std::uint32_t*>(im.verify_meta_dev_.data()),
+                        res_ptr,
+                        static_cast<const float*>(im.pre_inject.data()),
+                        M, max_u, ec, static_cast<std::size_t>(ffn), hc);
+                } else {
+                    kernel_moe_router_topk_exl3_desc(
+                        static_cast<const float*>(im.verify_router_dev_.data()),
+                        static_cast<std::uint32_t*>(im.verify_desc_dev_.data()),
+                        static_cast<std::uint32_t*>(im.verify_tok_mask_dev_.data()),
+                        static_cast<float*>(im.verify_tok_w_dev_.data()),
+                        static_cast<std::uint32_t*>(im.verify_meta_dev_.data()),
+                        l_base, im.exl3_slot_bytes, im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, im.exl3_d_tr_bytes,
+                        M, static_cast<std::uint32_t>(n_exp), static_cast<std::uint32_t>(n_used));
+                    kernel_moe_exl3_batch_hc_f16(
+                        static_cast<const std::uint16_t*>(im.pre_hc_mixed_f16.data()),
+                        static_cast<const std::uint32_t*>(im.verify_desc_dev_.data()),
+                        static_cast<const std::uint32_t*>(im.verify_tok_mask_dev_.data()),
+                        static_cast<const float*>(im.verify_tok_w_dev_.data()),
+                        static_cast<const std::uint32_t*>(im.verify_meta_dev_.data()),
+                        res_ptr,
+                        static_cast<const float*>(im.pre_inject.data()),
+                        M, max_u, ec, static_cast<std::size_t>(ffn), hc);
+                }
                 kernel_moe_exl3_add_shared_q4_hc_f16(
                     static_cast<const std::uint16_t*>(im.pre_hc_mixed_f16.data()),
                     static_cast<const std::uint32_t*>(ms->sh_gate->packed.data()),
