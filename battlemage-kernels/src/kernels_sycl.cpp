@@ -15258,4 +15258,265 @@ void kernel_exl3_pref_final_hc_f32(const float* d_rows,
     });
 }
 
+// ===== Phase E Step A2: W_pack ESIMD dp4a + 0x6400|bsum + XMX DPAS EXL3 kernels (kernels_exl3_wpack.cpp) =====
+void launch_exl3_wpack_gu_esimd(const std::uint16_t* x_rot_g_u16,
+                                const std::uint16_t* x_rot_u_u16,
+                                const std::uint32_t* desc,
+                                const std::uint32_t* exp_tok_mask,
+                                const std::uint32_t* n_exp_dev,
+                                const float* asum_g, const float* asum_u,
+                                float* yg_f32, float* yu_f32,
+                                std::size_t ne_cap, std::size_t M_z,
+                                std::size_t embd, std::size_t ffn,
+                                int ksplit_gu, std::uint32_t m_bits);
+
+void launch_exl3_wpack_down_esimd(const std::uint16_t* a_rot_d_u16,
+                                  const std::uint32_t* desc,
+                                  const std::uint32_t* exp_tok_mask,
+                                  const std::uint32_t* n_exp_dev,
+                                  const float* asum_d,
+                                  float* d_f32,
+                                  std::size_t ne_cap, std::size_t M_z,
+                                  std::size_t embd, std::size_t ffn,
+                                  int ksplit_d, std::uint32_t m_bits);
+
+void kernel_moe_exl3_wpack_hc_f16(const std::uint16_t* x_f16,
+                                  const std::uint32_t* desc,
+                                  const std::uint32_t* exp_tok_mask,
+                                  const float* exp_tok_w,
+                                  const std::uint32_t* n_exp_dev,
+                                  float* res_hc,
+                                  const float* inject,
+                                  int M, std::size_t max_exp,
+                                  std::size_t embd, std::size_t ffn, int hc) {
+    if (M <= 0 || M > 8 || max_exp == 0 || (embd % 128) != 0 || (ffn % 128) != 0 || hc <= 0) return;
+    auto& q = get_sycl_queue();
+    const std::size_t M_z = static_cast<std::size_t>(M);
+    const std::size_t ne_cap = max_exp;
+    auto aln = [](std::size_t n) { return (n + 63u) & ~std::size_t{63}; };
+    const std::size_t e_bytes = aln(ne_cap * M_z * embd * sizeof(sycl::half));
+    const std::size_t f_bytes = aln(ne_cap * M_z * ffn * sizeof(sycl::half));
+    const std::size_t f_f32_bytes = aln(ne_cap * M_z * ffn * sizeof(float));
+    const std::size_t e_f32_bytes = aln(ne_cap * M_z * embd * sizeof(float));
+    const std::size_t asum_bytes = aln(ne_cap * M_z * sizeof(float));
+    const int ksplit_gu = (M <= 2) ? 2 : 1;
+    const int ksplit_d = 1;
+    const std::size_t y_bytes = static_cast<std::size_t>(ksplit_gu) * f_f32_bytes;
+    const std::size_t d_bytes = static_cast<std::size_t>(ksplit_d) * e_f32_bytes;
+    const std::size_t total_sc = 2u * e_bytes + 2u * y_bytes + f_bytes + d_bytes + 3u * asum_bytes;
+    auto* sc_base = static_cast<std::uint8_t*>(get_sycl_scratch(total_sc));
+    auto* x_rot_g = reinterpret_cast<sycl::half*>(sc_base);
+    auto* x_rot_u = reinterpret_cast<sycl::half*>(sc_base + e_bytes);
+    auto* yg_f32 = reinterpret_cast<float*>(sc_base + 2u * e_bytes);
+    auto* yu_f32 = reinterpret_cast<float*>(sc_base + 2u * e_bytes + y_bytes);
+    auto* a_rot_d = reinterpret_cast<sycl::half*>(sc_base + 2u * e_bytes + 2u * y_bytes);
+    auto* d_f32 = reinterpret_cast<float*>(sc_base + 2u * e_bytes + 2u * y_bytes + f_bytes);
+    auto* asum_g = reinterpret_cast<float*>(sc_base + 2u * e_bytes + 2u * y_bytes + f_bytes + d_bytes);
+    auto* asum_u = reinterpret_cast<float*>(sc_base + 2u * e_bytes + 2u * y_bytes + f_bytes + d_bytes + asum_bytes);
+    auto* asum_d = reinterpret_cast<float*>(sc_base + 2u * e_bytes + 2u * y_bytes + f_bytes + d_bytes + 2u * asum_bytes);
+    const auto* xh = reinterpret_cast<const sycl::half*>(x_f16);
+    const std::uint32_t m_bits = (M >= 32) ? 0xFFFFFFFFu : ((1u << M) - 1u);
+
+    q.memset(asum_g, 0, 3u * asum_bytes);
+
+    // Phase 1a: Pre-transform active tokens x * suh_gate/up -> WHT128 into x_rot_g, x_rot_u + asum_g/u.
+    {
+        const std::size_t n_blk_e = embd / 128u;
+        const std::size_t total_sg = ne_cap * M_z * n_blk_e;
+        if (total_sg > 0) {
+            q.parallel_for(sycl::nd_range<1>(ceil_div(total_sg, 8u) * 128u, 128u),
+                           [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                auto sg = item.get_sub_group();
+                const std::size_t gid = item.get_group(0) * 8u + sg.get_group_id()[0];
+                if (gid >= total_sg) return;
+                const std::size_t lane = sg.get_local_id()[0];
+                const std::size_t blk = gid % n_blk_e;
+                const std::size_t rem = gid / n_blk_e;
+                const std::size_t t = rem % M_z;
+                const std::size_t ei = rem / M_z;
+                const std::size_t ne = *n_exp_dev <= ne_cap ? *n_exp_dev : ne_cap;
+                if (ei >= ne) return;
+                const std::uint32_t mask = exp_tok_mask[ei] & m_bits;
+                if (!((mask >> static_cast<std::uint32_t>(t)) & 1u)) return;
+                const std::uint32_t* d = desc + ei * 16u;
+                const std::uint32_t qfmt = (d[14] & 3u) != 0u ? (d[14] & 3u) : ((d[14] >> 2) & 3u);
+                if (qfmt != 3u) return;
+                const auto* suh_g = reinterpret_cast<const sycl::half*>(
+                    static_cast<std::uint64_t>(d[2]) | (static_cast<std::uint64_t>(d[3]) << 32));
+                const auto* suh_u = reinterpret_cast<const sycl::half*>(
+                    static_cast<std::uint64_t>(d[6]) | (static_cast<std::uint64_t>(d[7]) << 32));
+                const std::size_t sbase = blk * 128u + lane * 8u;
+                const std::size_t xbase = t * embd + sbase;
+                const std::size_t obase = (ei * M_z + t) * embd + sbase;
+                float vg[8], vu[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float xv = static_cast<float>(xh[xbase + static_cast<std::size_t>(i)]);
+                    vg[i] = xv * static_cast<float>(suh_g[sbase + static_cast<std::size_t>(i)]);
+                    vu[i] = xv * static_cast<float>(suh_u[sbase + static_cast<std::size_t>(i)]);
+                }
+                had_r_128_sg16(sg, lane, vg);
+                had_r_128_sg16(sg, lane, vu);
+                float sg_sum = 0.0f, su_sum = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const sycl::half hg = static_cast<sycl::half>(vg[i]);
+                    const sycl::half hu = static_cast<sycl::half>(vu[i]);
+                    x_rot_g[obase + static_cast<std::size_t>(i)] = hg;
+                    x_rot_u[obase + static_cast<std::size_t>(i)] = hu;
+                    sg_sum += static_cast<float>(hg);
+                    su_sum += static_cast<float>(hu);
+                }
+                sg_sum = sycl::reduce_over_group(sg, sg_sum, sycl::plus<float>());
+                su_sum = sycl::reduce_over_group(sg, su_sum, sycl::plus<float>());
+                if (lane == 0) {
+                    sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                     sycl::access::address_space::global_space> ag(asum_g[ei * M_z + t]);
+                    sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                     sycl::access::address_space::global_space> au(asum_u[ei * M_z + t]);
+                    ag.fetch_add(sg_sum);
+                    au.fetch_add(su_sum);
+                }
+            });
+        }
+    }
+
+    // Phase 1b: W_pack ESIMD dp4a + XMX DPAS fused gate+up across grid (proj in {0,1}).
+    launch_exl3_wpack_gu_esimd(reinterpret_cast<const std::uint16_t*>(x_rot_g),
+                               reinterpret_cast<const std::uint16_t*>(x_rot_u),
+                               desc, exp_tok_mask, n_exp_dev, asum_g, asum_u, yg_f32, yu_f32,
+                               ne_cap, M_z, embd, ffn, ksplit_gu, m_bits);
+
+    // Phase 1c + 2a fused: reduce ksplit_gu, WHT128+svh(gate/up), SwiGLU, suh_down+WHT128 -> a_rot_d + asum_d.
+    {
+        const std::size_t n_blk_f = ffn / 128u;
+        const std::size_t total_sg = ne_cap * M_z * n_blk_f;
+        const std::size_t y_part = (ksplit_gu > 1) ? (ne_cap * M_z * ffn) : 0u;
+        if (total_sg > 0) {
+            q.parallel_for(sycl::nd_range<1>(ceil_div(total_sg, 8u) * 128u, 128u),
+                           [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                auto sg = item.get_sub_group();
+                const std::size_t lane = sg.get_local_id()[0];
+                const std::size_t gid = item.get_group(0) * 8u + sg.get_group_id()[0];
+                if (gid >= total_sg) return;
+                const std::size_t blk = gid % n_blk_f;
+                const std::size_t rem = gid / n_blk_f;
+                const std::size_t t = rem % M_z;
+                const std::size_t ei = rem / M_z;
+                const std::size_t ne = *n_exp_dev <= ne_cap ? *n_exp_dev : ne_cap;
+                if (ei >= ne) return;
+                const std::uint32_t mask = exp_tok_mask[ei] & m_bits;
+                if (!((mask >> static_cast<std::uint32_t>(t)) & 1u)) return;
+                const std::uint32_t* d = desc + ei * 16u;
+                const std::uint32_t qfmt = (d[14] & 3u) != 0u ? (d[14] & 3u) : ((d[14] >> 2) & 3u);
+                if (qfmt != 3u) return;
+                const auto* svh_g = reinterpret_cast<const sycl::half*>(
+                    static_cast<std::uint64_t>(d[2]) | (static_cast<std::uint64_t>(d[3]) << 32)) + embd;
+                const auto* svh_u = reinterpret_cast<const sycl::half*>(
+                    static_cast<std::uint64_t>(d[6]) | (static_cast<std::uint64_t>(d[7]) << 32)) + embd;
+                const auto* suh_d = reinterpret_cast<const sycl::half*>(
+                    static_cast<std::uint64_t>(d[10]) | (static_cast<std::uint64_t>(d[11]) << 32));
+                const std::size_t sbase = blk * 128u + lane * 8u;
+                const std::size_t fbase = (ei * M_z + t) * ffn + sbase;
+                float vg[8], vu[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float gv = yg_f32[fbase + static_cast<std::size_t>(i)];
+                    float uv = yu_f32[fbase + static_cast<std::size_t>(i)];
+                    for (int ksx = 1; ksx < ksplit_gu; ++ksx) {
+                        const std::size_t yoff = static_cast<std::size_t>(ksx) * y_part + fbase + static_cast<std::size_t>(i);
+                        gv += yg_f32[yoff];
+                        uv += yu_f32[yoff];
+                    }
+                    vg[i] = gv;
+                    vu[i] = uv;
+                }
+                had_r_128_sg16(sg, lane, vg);
+                had_r_128_sg16(sg, lane, vu);
+                float va[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float g = vg[i] * static_cast<float>(svh_g[sbase + static_cast<std::size_t>(i)]);
+                    const float u = vu[i] * static_cast<float>(svh_u[sbase + static_cast<std::size_t>(i)]);
+                    const float act_v = (g / (1.0f + sycl::exp(-g))) * u;
+                    va[i] = act_v * static_cast<float>(suh_d[sbase + static_cast<std::size_t>(i)]);
+                }
+                had_r_128_sg16(sg, lane, va);
+                float sa_sum = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const sycl::half ha = static_cast<sycl::half>(va[i]);
+                    a_rot_d[fbase + static_cast<std::size_t>(i)] = ha;
+                    sa_sum += static_cast<float>(ha);
+                }
+                sa_sum = sycl::reduce_over_group(sg, sa_sum, sycl::plus<float>());
+                if (lane == 0) {
+                    sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                     sycl::access::address_space::global_space> ad(asum_d[ei * M_z + t]);
+                    ad.fetch_add(sa_sum);
+                }
+            });
+        }
+    }
+
+    // Phase 2b: W_pack ESIMD dp4a + XMX DPAS down projection (contiguous 2 KiB per nt!).
+    launch_exl3_wpack_down_esimd(reinterpret_cast<const std::uint16_t*>(a_rot_d),
+                                 desc, exp_tok_mask, n_exp_dev, asum_d, d_f32,
+                                 ne_cap, M_z, embd, ffn, ksplit_d, m_bits);
+
+    // Phase 2c: reduce ksplit_d, WHT128+svh(down) + exp_tok_w + deterministic reduce + HC inject add.
+    {
+        const std::size_t n_blk_e = embd / 128u;
+        const std::size_t total_sg = M_z * n_blk_e;
+        const std::size_t d_part = (ksplit_d > 1) ? (ne_cap * M_z * embd) : 0u;
+        if (total_sg > 0) {
+            q.parallel_for(sycl::nd_range<1>(ceil_div(total_sg, 8u) * 128u, 128u),
+                           [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                auto sg = item.get_sub_group();
+                const std::size_t lane = sg.get_local_id()[0];
+                const std::size_t gid = item.get_group(0) * 8u + sg.get_group_id()[0];
+                if (gid >= total_sg) return;
+                const std::size_t blk = gid % n_blk_e;
+                const std::size_t t = gid / n_blk_e;
+                const std::size_t ne = *n_exp_dev <= ne_cap ? *n_exp_dev : ne_cap;
+                const std::uint32_t tbit = 1u << static_cast<std::uint32_t>(t);
+                const std::size_t sbase = blk * 128u + lane * 8u;
+                float acc[8] = {};
+                for (std::size_t ei = 0; ei < ne; ++ei) {
+                    if (!(exp_tok_mask[ei] & tbit)) continue;
+                    const std::uint32_t* d = desc + ei * 16u;
+                    const std::uint32_t qfmt = (d[14] & 3u) != 0u ? (d[14] & 3u) : ((d[14] >> 2) & 3u);
+                    if (qfmt != 3u) continue;
+                    const auto* svh_d = reinterpret_cast<const sycl::half*>(
+                        static_cast<std::uint64_t>(d[10]) | (static_cast<std::uint64_t>(d[11]) << 32)) + ffn;
+                    const std::size_t ebase = (ei * M_z + t) * embd + sbase;
+                    float vd[8];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        float dv = d_f32[ebase + static_cast<std::size_t>(i)];
+                        for (int ksx = 1; ksx < ksplit_d; ++ksx) {
+                            dv += d_f32[static_cast<std::size_t>(ksx) * d_part + ebase + static_cast<std::size_t>(i)];
+                        }
+                        vd[i] = dv;
+                    }
+                    had_r_128_sg16(sg, lane, vd);
+                    const float wt = exp_tok_w[ei * 8u + t];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        acc[i] += wt * vd[i] * static_cast<float>(svh_d[sbase + static_cast<std::size_t>(i)]);
+                    }
+                }
+                for (int s = 0; s < hc; ++s) {
+                    const float inj = inject[t * static_cast<std::size_t>(hc) + static_cast<std::size_t>(s)];
+                    const std::size_t off = (t * static_cast<std::size_t>(hc) + static_cast<std::size_t>(s)) * embd + sbase;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        res_hc[off + static_cast<std::size_t>(i)] += acc[i] * inj;
+                    }
+                }
+            });
+        }
+    }
+}
+
 } // namespace battlemage

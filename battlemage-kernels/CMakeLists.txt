@@ -4,6 +4,7 @@
 if(BATTLEMAGE_USE_SYCL)
     add_library(battlemage-kernels STATIC
         src/kernels_sycl.cpp
+        src/kernels_exl3_wpack.cpp
     )
     target_compile_definitions(battlemage-kernels PUBLIC BATTLEMAGE_KERNELS_SYCL)
 else()

@@ -975,4 +975,33 @@ void kernel_exl3_pref_final_hc_f32(const float* d_rows,
                                    float* res_hc, int M, int n_used,
                                    std::size_t embd, std::size_t ffn, int hc);
 
+// ===== Phase E Step A2: W_pack ESIMD dp4a + XMX DPAS EXL3 kernels =====
+// Repacked cache layout (magic "BMGEWP01", same size as raw .bmgexl3):
+//   trellis transposed [KT][NT][16] -> [NT][KT][16], intra-tile words permuted to
+//   [0,2,4,6,8,10,12,14, 1,3,5,7,9,11,13,15] so each 64B tile loads sequentially
+//   with zero select_from_group shuffles and zero 8 KiB down-projection stride.
+void kernel_moe_exl3_wpack_hc_f16(const std::uint16_t* x_f16,
+                                  const std::uint32_t* desc,
+                                  const std::uint32_t* exp_tok_mask,
+                                  const float* exp_tok_w,
+                                  const std::uint32_t* n_exp_dev,
+                                  float* res_hc,
+                                  const float* inject,
+                                  int M, std::size_t max_exp,
+                                  std::size_t embd, std::size_t ffn, int hc);
+
+void kernel_exl3_pref_gateup_wpack_f32(const std::uint32_t* blocks,
+                                       const std::uint16_t* x_rot_g, const std::uint16_t* x_rot_u,
+                                       std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                       std::uint64_t gu_proj_bytes,
+                                       float* yg, float* yu,
+                                       std::size_t n_blocks, std::size_t embd, std::size_t ffn);
+
+void kernel_exl3_pref_down_wpack_f32(const std::uint32_t* blocks,
+                                     const std::uint16_t* a_rot_d,
+                                     std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                     std::uint64_t gu_proj_bytes,
+                                     float* d_rows,
+                                     std::size_t n_blocks, std::size_t ffn, std::size_t embd);
+
 } // namespace battlemage

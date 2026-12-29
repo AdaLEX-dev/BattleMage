@@ -541,3 +541,51 @@ Progress:
 
 - **Step B — Glimpse v1 (`models/qwen4/glimpse-v1/`): not started in this checkpoint.** Assets remain on disk (`config.json`, `dflash_vocab_map.i32`, `model.safetensors`) and reference sources in scratch `glimpse_ref/`; pending `XeDraftHashSuffixRing`/`XeDraftAR32Weights` port, elementwise-gate injection, `causal_open`, exact top-64 over 65,536 compact vocab, safetensors loader + compact LM-head gather, `q_probs` export, and A/B vs `sagittarius-a`.
 - **Step C — final cold-shot matrix, 4-tier quality gate, 104K recall, loopback API smoke, docs/HQ push:** the full matrix and long-context/API re-runs are still pending; this checkpoint records only the Step A A/B numbers above.
+
+
+---
+
+## 12. Phase E Step A2 Checkpoint — `W_pack` ESIMD `dp4a` + `0x6400|bsum` + XMX `DPAS` (Dec 29, 2026)
+
+*Appended checkpoint on top of `1c159e8` (`experimental`). All baseline rows above are preserved unmodified. Raw `qwen4-experts.bmgexl3` (`BMGEEXL3`) and Tests 14/15 remain untouched; `BATTLEMAGE_EXL3_WPACK=0` reverts to raw `stream` v2 (and `!im.exl3_stream` automatically forces `exl3_wpack_env=0`).*
+
+### 12.1 What Landed
+
+- **Non-destructive `W_pack` repack (`models/qwen4/qwen4-experts-wpack.bmgexl3`, `7,830.0 MiB`, magic `BMGEWP01`):**
+  - Transforms trellis `[KT, NT, 16]` → `[NT, KT, 16]` and intra-tile words by `[0,2,4,6,8,10,12,14, 1,3,5,7,9,11,13,15]` (`w[0..7]=wb, w[8..15]=wd`), leaving `suh`/`svh` untouched. Packed in `14.7 s`; bit-for-bit 256/256 verified vs raw unpack (`max |f32(bsum) - raw1024_affine| = 0.0`).
+  - Auto-selected when `BATTLEMAGE_EXPERT_EXL3=1` and `qwen4-experts-wpack.bmgexl3` exists; `BATTLEMAGE_EXL3_WPACK=0` forces raw `stream` v2, `=1` requires `W_pack`.
+- **Dedicated pure-ESIMD TU (`battlemage-kernels/src/kernels_exl3_wpack.cpp`, `battlemage-kernels/CMakeLists.txt`):**
+  - `exl3_wpack_row_raw1024` encodes `0x6400u | bsum` via `esimd_ns::dp4a(0x6400u, (w16 & 0xFFFFu) * 0x83DCD12Du, 0x01010101u)` (exact FP16 bits since `bsum <= 1020 < 1024`) with deferred FP32 affine `acc * 0.00676727294921875f + asum * -10.3828125f` (`0x1EEE`, `0xC931`) fed into `esimd_xmx::dpas<8, RC>` (`RC in {1,2,4,8}`, `grf_size<128>`).
+  - Wired across all 3 paths: `M=1` AR, `M=2..8` verify (`launch_exl3_wpack_gu_esimd`, `launch_exl3_wpack_down_esimd` invoked from `kernel_moe_exl3_wpack_hc_f16`), and batched chunk prefill (`kernel_exl3_pref_gateup_wpack_f32`, `kernel_exl3_pref_down_wpack_f32`).
+  - **oneAPI 2026.3 `llvm.fshl` VLD workaround:** LLVM combined `(a >> s) | (b << (32 - s))` into `llvm.fshl.vNi32`, which `llvm-spirv` lowered without `VectorComputeFunctionINTEL`, causing `ocloc` VLD to fail with *"more than one module with an entry point!"*. Replacing the 8/24-bit funnel shifts with byte-level `esimd_shrd8_u32` (`bit_cast_view<uint8_t>()`) and masking cross-boundary shifts (`& 0x3Fu`, `& 0xFu`, `& 0x3u` with `Mask16=false`) eliminated `llvm.fshl` cleanly and linked with **zero warnings/errors/spills**.
+  - **Tune 1 (hoisted `asum`):** hoisted `a_sum_v[RC]` (16 GRFs on `RC=8`) out of the decode/verify ESIMD K-loop via subgroup-reduced `asum_g/u/d` in Phases 1a/1c+2a (`q.memset` + `atomic_ref::fetch_add`), applying `D * asum` once when `ks == 0`.
+  - **Tune 2 (`ksplit` for `M <= 2`):** reduced `ksplit_gu=4, ksplit_d=2` → `ksplit_gu=2, ksplit_d=1` for `M <= 2`, eliminating the `M=1` AR regression and beating raw `stream` on every path.
+- **`tests/test_qwen4.cpp`:** added **Test 16 (`test_exl3_wpack_esimd_parity`)** covering in-memory repack, `M=1/2/4/8` decode/verify parity, `M=6/16` batched prefill parity, and isolated per-layer timing (`wpack` vs `stream`).
+
+### 12.2 Verification & Audit
+
+- **CPU build** (`build/`, `-Wall -Wextra -Werror`): **8/8 PASS**, 0 warnings (`1.98 s`).
+- **SYCL AOT build** (`build-sycl-aot/`, `bmg-g21`): **all 16 tests PASS** (Tests 1–16 incl. Tests 14, 15, 16); **0** spill warnings on all 4 `Exl3Wpack*` / `Exl3Pref*Wpack` kernels.
+- **Zero-FP64 audit** (`clang-offload-extract` on `build-sycl-aot/bin/battlemage.exe`, **15** device modules extracted): **0** `Float64`/`double` matches across all 15 modules.
+- **Test 16 parity & isolated per-layer timing (Tune 2):**
+  - `wpack vs stream`: `M=1 cos=1 max_abs_err=6.97e-7`, `M=2 1.13e-6`, `M=4 2.31e-7`, `M=8 2.64e-6`; prefill `M=6 yg/yu/dn: 4.77e-6 / 4.17e-6 / 1.77e-6`, `M=16: 8.23e-6 / 9.06e-6 / 9.09e-7`.
+  - `M=1 ne=8`: `0.0977 ms/layer` (`stream`) → **`0.0872 ms/layer` (`wpack`)** (was `0.1335` with `ksplit=4/2`).
+  - `M=8 ne=45 cnt=2`: `0.7175 ms/layer` → **`0.4062 ms/layer` (1.77×)**.
+  - `M=8 ne=45 all8`: `1.1092 ms/layer` → **`0.4805 ms/layer` (2.31×)**.
+
+### 12.3 Exact A/B Results (`EXL3 2.0`, `EXPERT_USAGE=0`, `DXGI=1`, `0` spill / `0` disk / `0` cpu)
+
+| Workload | Config | TTFT (ms) | Mean (tok/s) | Med (tok/s) | p10 (tok/s) | Peak (tok/s) | AL / notes | free VRAM | Peak RAM |
+|---|---|---:|---:|---:|---:|---:|---|---:|---:|
+| `q_fib_off.txt` AR (`M=1`, 64 tok) | `WPACK=0` (raw stream v2) | 354.4 | 75.21 | 77.94 | 75.79 | 79.63 | `moe_p1=6.425 ms` (1c159e8) | 1,651.2 MiB | 683.2 MiB |
+| `q_fib_off.txt` AR (`M=1`, 64 tok) | `WPACK=1` v0 (`ksplit=4/2`) | 299.8 | 69.58 | 72.04 | 69.92 | 73.21 | `moe_p1=7.564 ms` | 1,651.0 MiB | 678.8 MiB |
+| **`q_fib_off.txt` AR (`M=1`, 64 tok)** | **`WPACK=1` Tune 2 (`ksplit=2/1` + hoisted `asum`)** | **293.3** | **80.29** | **83.46** | **80.90** | **84.84** | **`moe_p1=5.686 ms` (-11.5%)** | — | 685.5 MiB |
+| `q_fib_off.txt` DF K=7 `adp=1` (128 tok) | `WPACK=0` (raw stream v2) | 341.5 | 112.37 | 156.35 | 76.76 | 166.23 | rounds 18 / acc 86 (AL 5.778) | 1,188.2 MiB | 761.3 MiB |
+| `q_fib_off.txt` DF K=7 `adp=1` (128 tok) | `WPACK=1` v0 (`ksplit=4/2`) | 300.4 | 128.55 | 166.65 | 86.42 | 198.58 | AL 5.778, `p50_ms=6.00` | 1,185.3 MiB | 771.2 MiB |
+| `q_fib_off.txt` DF K=7 `adp=1` (128 tok) | `WPACK=1` Tune 1 (`ksplit=4/2` + hoisted `asum`) | 299.2 | 128.69 | 168.44 | 88.74 | **203.17** | `min_ms=4.92 ms`, 117 tok | — | 763.1 MiB |
+| **`q_fib_off.txt` DF K=7 `adp=1` (128 tok)** | **`WPACK=1` Tune 2 (`ksplit=2/1` + hoisted `asum`)** | **273.2** | **128.49** | **168.58** | **85.62** | **196.35** | **`p50_ms=5.93 ms`, 103 tok** | — | 771.2 MiB |
+| `b4k.txt` (3,798 tok, `PREFILL_PROFILE=1`) | `1c159e8` baseline (`stream`) | 4,783.3 | — | — | — | — | `794.0 tok/s`, `moe=3,378.8 ms` | 1,396.9 MiB | 703.6 MiB |
+| **`b4k.txt` (3,798 tok, `PREFILL_PROFILE=1`)** | **`WPACK=1` Tune 2** | **3,140.7** | — | — | — | — | **`1,209.3 tok/s (+52.3%)`, `moe=1,668.3 ms` (2.03×), exact `COBALT-HERON-4827.`** | 1,310.5 MiB | 707.4 MiB |
+
+- **Prefill breakdown (`b4k.txt` Tune 2, 3,797 tok, 8 chunks):** `wall=2990.06 emb=13.31 ple=94.25 gdn=833.88 qsa=328.40 moe=1668.26 (vram=1369.22 nonvram=0.00) sum=2938.10 ms`; `dup=0`, `disk_wb=0`.
+- **128-tok `ndiff` cross-check (`q_fib_off.txt`):** `W0 AR vs W0 DF`, `W0 AR vs W1 AR`, `W0 DF vs W1 DF`, and `W1 AR vs W1 DF` all flip at char 100 between the two equivalent `fib` base cases (`'if n <= 1:'` vs `'if n == 0:'`). Both `WPACK=0` and `WPACK=1` exhibit the exact same pre-existing razor-thin logit tie (Test 16 confirms `max_abs_err <= 2.64e-6` vs `stream`).

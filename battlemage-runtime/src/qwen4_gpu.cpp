@@ -770,7 +770,9 @@ struct Qwen4GpuBackend::Impl {
     int expert_q2_mode = 0;       // 0=off, 1=tiered hot + Q2-tail, 2=all routed Q2
     bool spill_is_q2 = false;     // pinned spillover pool stores BMG-Q2 slots
     bool exl3_active = false;     // 100%-VRAM-resident EXL3 (mul1, 2-bit) routed experts
+    bool exl3_wpack_active = false; // repacked BMGEWP01 ESIMD dp4a + XMX DPAS layout
     std::string exl3_path;
+    std::string exl3_wpack_path;
     std::unique_ptr<Buffer> exl3_arena;
     std::uint64_t exl3_slot_bytes = 0;
     std::uint64_t exl3_gu_proj_bytes = 0;
@@ -6219,6 +6221,7 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
         im.expert_q3_cache_path = base + "qwen4-experts.bmgq3";
         im.expert_q2_cache_path = base + "qwen4-experts.bmgq2";
         im.exl3_path = base + "qwen4-experts.bmgexl3";
+        im.exl3_wpack_path = base + "qwen4-experts-wpack.bmgexl3";
         im.mtp_res_cache_path_ = base + "qwen4-mtp-res.bmgq4";
         im.mtp_exp_cache_path_ = base + "qwen4-mtp-experts.bmgq4";
     }
@@ -6443,10 +6446,23 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
 
     // Optional 100%-VRAM-resident EXL3 (mul1, 2-bit) routed expert arena.
     im.exl3_active = false;
+    im.exl3_wpack_active = false;
     im.exl3_stream = true;
     if (const char* es = bm_getenv_cstr("BATTLEMAGE_EXL3_STREAM")) im.exl3_stream = (es[0] != '0');
+    int exl3_wpack_env = -1; // -1 = auto (use wpack if file exists), 0 = force raw, 1 = require wpack
+    if (const char* ew = bm_getenv_cstr("BATTLEMAGE_EXL3_WPACK")) {
+        if (ew[0] == '0') exl3_wpack_env = 0;
+        else if (ew[0] == '1') exl3_wpack_env = 1;
+    }
+    if (!im.exl3_stream) exl3_wpack_env = 0;
     if (const char* e3 = bm_getenv_cstr("BATTLEMAGE_EXPERT_EXL3"); e3 && e3[0] != '\0' && e3[0] != '0') {
-        const std::string ep = (std::strcmp(e3, "1") == 0) ? im.exl3_path : std::string(e3);
+        std::string ep = (std::strcmp(e3, "1") == 0) ? im.exl3_path : std::string(e3);
+        if (exl3_wpack_env != 0 && std::strcmp(e3, "1") == 0 && !im.exl3_wpack_path.empty()) {
+            LargeBinaryFile wf;
+            if (wf.open_readwrite_existing(im.exl3_wpack_path)) {
+                ep = im.exl3_wpack_path;
+            }
+        }
         LargeBinaryFile ef;
         if (ef.open_readwrite_existing(ep)) {
             struct Exl3Hdr {
@@ -6464,7 +6480,8 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
             const std::uint64_t need_bytes = static_cast<std::uint64_t>(im.n_layers) *
                                              static_cast<std::uint64_t>(im.n_experts) * exp_slot;
             if (fsz >= 64u + need_bytes && ef.read_at(0, &hdr, sizeof(hdr)) &&
-                std::memcmp(hdr.magic, "BMGEEXL3", 8) == 0 &&
+                (std::memcmp(hdr.magic, "BMGEEXL3", 8) == 0 ||
+                 std::memcmp(hdr.magic, "BMGEWP01", 8) == 0) &&
                 hdr.version == 1u && hdr.bits == 2u &&
                 hdr.nl == static_cast<std::uint32_t>(im.n_layers) &&
                 hdr.ne == static_cast<std::uint32_t>(im.n_experts) &&
@@ -6472,6 +6489,7 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
                 hdr.ffn == static_cast<std::uint32_t>(exp_ffn) &&
                 hdr.slot_bytes == static_cast<std::uint32_t>(exp_slot) &&
                 gu_tr == d_tr) {
+                const bool is_wpack = (std::memcmp(hdr.magic, "BMGEWP01", 8) == 0);
                 try {
                     const auto t_e0 = std::chrono::high_resolution_clock::now();
                     im.exl3_arena = std::make_unique<Buffer>(static_cast<std::size_t>(need_bytes));
@@ -6493,11 +6511,14 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
                     im.exl3_m1_mask_dev = Buffer(64u * sizeof(std::uint32_t));
                     im.exl3_m1_w_dev = Buffer(64u * 8u * sizeof(float));
                     im.exl3_active = true;
+                    im.exl3_wpack_active = is_wpack && (exl3_wpack_env != 0);
                     im.expert_budget = 0;
                     const double ms_ld = std::chrono::duration<double, std::milli>(
                         std::chrono::high_resolution_clock::now() - t_e0).count();
                     std::cout << std::fixed << std::setprecision(1)
-                              << "Qwen4GpuBackend: loaded EXL3-2bit arena "
+                              << "Qwen4GpuBackend: loaded EXL3-2bit "
+                              << (im.exl3_wpack_active ? "W_pack " : "")
+                              << "arena "
                               << (static_cast<double>(need_bytes) / (1024.0 * 1024.0))
                               << " MiB (" << (im.n_layers * im.n_experts) << "/"
                               << (im.n_layers * im.n_experts) << " experts, 0 spill) from "
@@ -7631,7 +7652,26 @@ bool Qwen4GpuBackend::moe_hc_dev_step(int il, const float* hc_norm, int hc, int 
         const std::uint64_t l_base = reinterpret_cast<std::uint64_t>(im.exl3_arena->data()) +
                                      static_cast<std::uint64_t>(il) * static_cast<std::uint64_t>(n_exp) * im.exl3_slot_bytes;
         const double e3_tp0 = do_prof ? (get_sycl_queue().wait(), subprof_now_ms()) : 0.0;
-        if (im.exl3_stream) {
+        if (im.exl3_wpack_active) {
+            kernel_moe_router_topk_exl3_desc_par(
+                router_dev,
+                static_cast<std::uint32_t*>(im.desc_dev.data()),
+                static_cast<std::uint32_t*>(im.exl3_m1_mask_dev.data()),
+                static_cast<float*>(im.exl3_m1_w_dev.data()),
+                static_cast<std::uint32_t*>(im.moe_meta_dev.data()),
+                l_base, im.exl3_slot_bytes, im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, im.exl3_d_tr_bytes,
+                1, static_cast<std::uint32_t>(n_exp), static_cast<std::uint32_t>(n_used));
+            kernel_moe_exl3_wpack_hc_f16(
+                cur16,
+                static_cast<const std::uint32_t*>(im.desc_dev.data()),
+                static_cast<const std::uint32_t*>(im.exl3_m1_mask_dev.data()),
+                static_cast<const float*>(im.exl3_m1_w_dev.data()),
+                static_cast<const std::uint32_t*>(im.moe_meta_dev.data()),
+                static_cast<float*>(im.hc_res_dev.data()),
+                static_cast<const float*>(im.hc_inject.data()),
+                1, static_cast<std::size_t>(n_used), embd_z, ffn_z, hc);
+            if (do_prof) { get_sycl_queue().wait(); im.subprof.ffn_moe_p1_ms += subprof_now_ms() - e3_tp0; }
+        } else if (im.exl3_stream) {
             kernel_moe_router_topk_exl3_desc_par(
                 router_dev,
                 static_cast<std::uint32_t*>(im.desc_dev.data()),
@@ -10610,13 +10650,23 @@ bool Qwen4GpuBackend::prefill_chunk_moe(int il, int M, const float* hc_ffn_norm,
                                           row_tok_dev, row_ex_dev, layer_base, im.exl3_slot_bytes,
                                           im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, xrot_g, xrot_u,
                                           n_rows, embd_z);
-                kernel_exl3_pref_gateup_stream_f32(blocks_dev, xrot_g, xrot_u, layer_base, im.exl3_slot_bytes,
-                                                   im.exl3_gu_proj_bytes, yg_f32, yu_f32, n_blocks, embd_z, ffn_z);
+                if (im.exl3_wpack_active) {
+                    kernel_exl3_pref_gateup_wpack_f32(blocks_dev, xrot_g, xrot_u, layer_base, im.exl3_slot_bytes,
+                                                      im.exl3_gu_proj_bytes, yg_f32, yu_f32, n_blocks, embd_z, ffn_z);
+                } else {
+                    kernel_exl3_pref_gateup_stream_f32(blocks_dev, xrot_g, xrot_u, layer_base, im.exl3_slot_bytes,
+                                                       im.exl3_gu_proj_bytes, yg_f32, yu_f32, n_blocks, embd_z, ffn_z);
+                }
                 kernel_exl3_pref_swiglu_dprep_f16(yg_f32, yu_f32, row_ex_dev, layer_base, im.exl3_slot_bytes,
                                                   im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, im.exl3_d_tr_bytes,
                                                   ard_f16, n_rows, embd_z, ffn_z);
-                kernel_exl3_pref_down_stream_f32(blocks_dev, ard_f16, layer_base, im.exl3_slot_bytes,
-                                                 im.exl3_gu_proj_bytes, d_rows_f32, n_blocks, ffn_z, embd_z);
+                if (im.exl3_wpack_active) {
+                    kernel_exl3_pref_down_wpack_f32(blocks_dev, ard_f16, layer_base, im.exl3_slot_bytes,
+                                                    im.exl3_gu_proj_bytes, d_rows_f32, n_blocks, ffn_z, embd_z);
+                } else {
+                    kernel_exl3_pref_down_stream_f32(blocks_dev, ard_f16, layer_base, im.exl3_slot_bytes,
+                                                     im.exl3_gu_proj_bytes, d_rows_f32, n_blocks, ffn_z, embd_z);
+                }
                 kernel_exl3_pref_final_hc_f32(d_rows_f32,
                                               static_cast<const std::uint32_t*>(im.pre_moe_sel_ids.data()),
                                               static_cast<const float*>(im.pre_moe_sel_w.data()),
@@ -13951,7 +14001,25 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
             if (im.exl3_active) {
                 const std::uint64_t l_base = reinterpret_cast<std::uint64_t>(im.exl3_arena->data()) +
                                              static_cast<std::uint64_t>(il) * static_cast<std::uint64_t>(n_exp) * im.exl3_slot_bytes;
-                if (im.exl3_stream) {
+                if (im.exl3_wpack_active) {
+                    kernel_moe_router_topk_exl3_desc_par(
+                        static_cast<const float*>(im.verify_router_dev_.data()),
+                        static_cast<std::uint32_t*>(im.verify_desc_dev_.data()),
+                        static_cast<std::uint32_t*>(im.verify_tok_mask_dev_.data()),
+                        static_cast<float*>(im.verify_tok_w_dev_.data()),
+                        static_cast<std::uint32_t*>(im.verify_meta_dev_.data()),
+                        l_base, im.exl3_slot_bytes, im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, im.exl3_d_tr_bytes,
+                        M, static_cast<std::uint32_t>(n_exp), static_cast<std::uint32_t>(n_used));
+                    kernel_moe_exl3_wpack_hc_f16(
+                        static_cast<const std::uint16_t*>(im.pre_hc_mixed_f16.data()),
+                        static_cast<const std::uint32_t*>(im.verify_desc_dev_.data()),
+                        static_cast<const std::uint32_t*>(im.verify_tok_mask_dev_.data()),
+                        static_cast<const float*>(im.verify_tok_w_dev_.data()),
+                        static_cast<const std::uint32_t*>(im.verify_meta_dev_.data()),
+                        res_ptr,
+                        static_cast<const float*>(im.pre_inject.data()),
+                        M, max_u, ec, static_cast<std::size_t>(ffn), hc);
+                } else if (im.exl3_stream) {
                     kernel_moe_router_topk_exl3_desc_par(
                         static_cast<const float*>(im.verify_router_dev_.data()),
                         static_cast<std::uint32_t*>(im.verify_desc_dev_.data()),
