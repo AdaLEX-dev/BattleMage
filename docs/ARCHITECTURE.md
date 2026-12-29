@@ -16,7 +16,7 @@ Battlemage is a from-scratch C++20 LLM inference engine targeting **Intel Arc Ba
 | CPU | [`battlemage-cpu/`](../battlemage-cpu/) | `Model` loader (`cpu_kernels.cpp`), `Qwen4Config` parser, complete `Qwen4CpuEngine` reference (`qwen4_cpu.cpp`: 4-stream HC, GDN, QSA indexer + top-k, PLE n-gram + dilated conv, MoE top-8 + shared expert, IMROPE). |
 | Kernels | [`battlemage-kernels/`](../battlemage-kernels/) | All SYCL/ESIMD/XMX GPU kernels (`src/kernels_sycl.cpp`), CPU reference fallbacks (`src/kernels.cpp`), public declarations ([`include/kernels.h`](../battlemage-kernels/include/kernels.h)). |
 | Runtime | [`battlemage-runtime/`](../battlemage-runtime/) | Dense Llama/Qwen/Gemma GPU runtime + prefix CoW cache + `SYCL command_graph` (`runtime.cpp`), `ContinuousBatchScheduler` (`batch_scheduler.cpp`), Qwen4 Arc B580 backend (`src/qwen4_gpu.h`, `src/qwen4_gpu.cpp`). |
-| CLI & Bench | [`tools/`](../tools/) | `battlemage.exe` interactive CLI & ChatML streaming ([`main.cpp`](../tools/main.cpp)), `battlemage-bench.exe` benchmark harness (`bench.cpp`), optional loopback SSE API (`api_server.h`), thin in-process C-ABI DLL ([`battlemage_capi.cpp`](../tools/battlemage_capi.cpp) → `battlemage_capi.dll` for PhantomBlood). |
+| CLI & Bench | [`tools/`](../tools/) | `battlemage.exe` interactive CLI & ChatML streaming ([`main.cpp`](../tools/main.cpp)), `battlemage-bench.exe` benchmark harness (`bench.cpp`), optional loopback SSE API (`api_server.h`), thin in-process C-ABI DLL ([`battlemage_capi.cpp`](../tools/battlemage_capi.cpp) → `battlemage_capi.dll` for in-process harnesses). |
 | Tests | [`tests/`](../tests/) | Unit & parity suites: device, memory, tokenizer, sampling, quant, `quant_sycl`, `sycl_kernels`, `gpu_inference`, `paged_kv`, `qwen4` (CPU: 8 tests; SYCL AOT: 10 tests with v0.9.0 WIP). |
 | Docs | [`docs/`](../docs/) | Index ([`README.md`](README.md)), master roadmap ([`roadmap.md`](roadmap.md)), Qwen4 checklist ([`qwen4-roadmap.md`](qwen4-roadmap.md)), architecture ([`ARCHITECTURE.md`](ARCHITECTURE.md)), memory map ([`MEMORY_MAP.md`](MEMORY_MAP.md)), model seams ([`architecture-seams.md`](architecture-seams.md)), `BattleTendency` ([`battletendency-bake.md`](battletendency-bake.md)), `ROADMAP_V09_V12.md`, and static HQ Pages portal ([`index.html`](index.html)). |
 
@@ -171,7 +171,7 @@ Used for standard dense GGUF models (`!model->is_qwen4()`):
 | `--cpu` | off | Force CPU reference backend. |
 | `--info` | off | Print detected compute device info and exit. |
 | `--show-tokens` | off | Print tokenized prompt IDs and exit. |
-| `--serve` / `--port <n>` | off / `18080` | Optional loopback `127.0.0.1` OpenAI-compatible SSE API (not needed by PhantomBlood, which uses `battlemage_capi.dll` in-process). |
+| `--serve` / `--port <n>` | off / `18080` | Optional loopback `127.0.0.1` OpenAI-compatible SSE API (the Hermes bridge loads `battlemage_capi.dll` in-process instead). |
 
 ### `battlemage_capi.dll` C-ABI (`tools/battlemage_capi.cpp`)
 - Exports: `bm_capi_version`, `bm_is_loaded`, `bm_unload`, `bm_load(path, ctx, quant, kv_q8, err, err_cap)`, `bm_generate_chat`, `bm_generate_messages` (multi-turn JSON history, Qwen4 `Reasoning effort is set to high/off.` + ``/`` prefill + control-token reconstruction for ``, ``, `<tool_call>`, `</tool_call>` + native `"tool"` role), `bm_last_stats_json`.

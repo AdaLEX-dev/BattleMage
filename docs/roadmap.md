@@ -1,6 +1,6 @@
 # Battlemage Master Roadmap (Phases 1–9)
 
-> **Status:** **Phase 1 (`v1.0.5`, Qwen4 Final + Heretic-v3 default + graph UAF fix)**, **Phase 2 (`PhantomBlood` workbench, zero-server in-process, 66/66 tests, live tools/sub-agents/processes)**, and **`BowandArrow` converter/verifier/archiver** are complete and verified on Arc B580 (`experimental`). **Phase 4 (`BattleTendency` / `NemoChonk-Nano-95B-A7B`)** and further new-model onboarding are next, using [`docs/architecture-seams.md`](architecture-seams.md) and [`F:\Programming\PhantomBlood\docs\next-model-onboarding.md`](../../PhantomBlood/docs/next-model-onboarding.md). Detailed receipts: [`docs/qwen4-roadmap.md`](qwen4-roadmap.md), [`docs/ARCHITECTURE.md`](ARCHITECTURE.md), [`docs/breakthrough-audit-200tps.md`](breakthrough-audit-200tps.md), [`README.md`](../README.md).
+> **Status:** **Phase 1 (`v1.0.5`, Qwen4 Final + Heretic-v3 default + graph UAF fix)**, **agent-harness integration (Hermes bridge + BowandArrow)**, and **`BowandArrow` converter/verifier/archiver** are complete and verified on Arc B580 (`experimental`). **Phase 4 (`BattleTendency` / `NemoChonk-Nano-95B-A7B`)** and further new-model onboarding are next, using [`docs/architecture-seams.md`](architecture-seams.md) and [`docs/battletendency-bake.md`](battletendency-bake.md). Detailed receipts: [`docs/qwen4-roadmap.md`](qwen4-roadmap.md), [`docs/ARCHITECTURE.md`](ARCHITECTURE.md), [`docs/breakthrough-audit-200tps.md`](breakthrough-audit-200tps.md), [`README.md`](../README.md).
 
 ---
 
@@ -17,12 +17,11 @@
 
 ---
 
-## Phase 2 — Build `PhantomBlood` Agent Harness — ✅ COMPLETE
+## Phase 2 — Agent-Harness Integration — ✅ COMPLETE
 
-- Built in pure **Blood** (`anomalyco/blood` v0.0.26, Windows x64) + minimal Win32 C shims, **zero Rust**, **zero HTTP server** (in-process `battlemage_capi.dll`). See [`F:\Programming\PhantomBlood\README.md`](../../PhantomBlood/README.md).
-- Features: Antigravity-style Fullscreen/Halfscreen WinRust Green UI, Project Directories + git branch detection, separate `Processes` tab (Job Objects + live stdout tail), Tasks (`set_tasks`/`update_task`), cooperative depth-1 Sub-Agents (`spawn_subagent`), gated Computer Control (`OFF` by default), Base Prompt Editor (global + per-model, v4 PowerShell 5.1 / `yt-dlp` / `imageio_ffmpeg` guidance), `+ Attach` uploads, `@` mention & `/` slash popovers, 48-step agent loop with duplicate-call / `inspect.getsource` loop breaker, history compaction, and `--agent-run` harness. **66/66 Blood tests passing.**
+- Native in-process harness retired Dec 2026. Battlemage now serves the Hermes Agent harness via BowandArrow's `hermes` bridge: loopback OpenAI-compatible endpoint with native `tools`/`tool_calls`, streaming, hosted base prompt, and Hermes skills discovery, backed by `battlemage_capi.dll` in-process.
 
-## Phase 3 — Test Flagship Model inside `PhantomBlood` & Calibrate — ✅ COMPLETE (`Qwen4 Heretic-v3`)
+## Phase 3 — Flagship Model Calibration (`Qwen4 Heretic-v3`) — ✅ COMPLETE
 
 - Flagship swapped to `Qwen4-35B-A3B-Uncensored-Heretic-v3` (`UD-Q4_K_XL`, `EXL3 2.0 W_pack`) via `BowandArrow` bake + A/B compare; OG Qwen4 archived intact at `models/archive/qwen4-og/`.
 - Live 27-step autonomous coding verification on the Dio Tkinter GUI prompt (`F:\Programming\DioEasterEgg`, commit `5d390c9`, `95`-frame `dio.wav` player + `smoke_test.py` PASS).
@@ -31,7 +30,7 @@
 ## Phase 4 — Bake `BattleTendency` (`NemoChonk-Nano-95B-A7B`) — NEXT
 
 - **Goal:** Custom `.bmg` build of `BattleTendency` using **Path B**: exact patched dense trunk (`CreeJee Arm H4`: `Heretic-Uncensored` + orthogonal `Concise v2`) + code-weighted Q4 + low-bit routed experts calibrated on Phase 3 transcripts (target ~35 GB on disk).
-- **Recipe & guardrails:** [`docs/battletendency-bake.md`](battletendency-bake.md), [`docs/architecture-seams.md`](architecture-seams.md), and [`F:\Programming\PhantomBlood\docs\next-model-onboarding.md`](../../PhantomBlood/docs/next-model-onboarding.md).
+- **Recipe & guardrails:** [`docs/battletendency-bake.md`](battletendency-bake.md) and [`docs/architecture-seams.md`](architecture-seams.md).
 
 ---
 
@@ -49,15 +48,15 @@
 
 ---
 
-## Phase 7 — Add `BattleTendency` to `PhantomBlood`
+## Phase 7 — Add `BattleTendency` to the Agent Harness
 
-- **Goal:** Register `BattleTendency` as a first-class harness model with per-model sampling and `--effort low|high|max` configs, alongside `MemKernel`, `Zword`, and `REA` lazy tool loading.
+- **Goal:** Register `BattleTendency` as a first-class harness model with per-model sampling and `--effort low|high|max` configs, plus lazy tool loading.
 
 ---
 
 ## Phase 8 — End-to-End Testing
 
-- **Goal:** Test both models (Qwen4 and `BattleTendency`), both harnesses (Battlemage loopback API + `PhantomBlood`), adding/swapping models dynamically, tool calling (`Zword`, `REA`), long-context recall, and regression suites.
+- **Goal:** Test both models (Qwen4 and `BattleTendency`), both harness paths (the Hermes bridge + the Battlemage loopback API), adding/swapping models dynamically, tool calling (`Zword`, `REA`), long-context recall, and regression suites.
 
 ---
 

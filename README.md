@@ -2,7 +2,7 @@
 
 **From-scratch C++20 / SYCL / ESIMD XMX LLM inference engine targeting Intel Arc Battlemage (`bmg-g21`, Xe2-HPG, 12 GB VRAM, 456 GB/s GDDR6).**
 
-Battlemage runs **Qwen4-35B-A3B (`qwen4exp`)** 100% VRAM-resident (`0` spill / `0` disk / `0` CPU misses) under a 16 GB host RAM ceiling and exposes both a standalone CLI (`battlemage.exe`) and a zero-server in-process C-ABI library (`battlemage_capi.dll`) consumed by [PhantomBlood](..\PhantomBlood\README.md).
+Battlemage runs **Qwen4-35B-A3B (`qwen4exp`)** 100% VRAM-resident (`0` spill / `0` disk / `0` CPU misses) under a 16 GB host RAM ceiling and exposes both a standalone CLI (`battlemage.exe`) and a zero-server in-process C-ABI library (`battlemage_capi.dll`) consumed by the Hermes agent harness through the `bowandarrow.py hermes-gui` bridge.
 
 > **Current default flagship (Dec 2026):** **`Qwen4-35B-A3B-Uncensored-Heretic-v3` (`UD-Q4_K_XL`, `EXL3 2.0 W_pack`, `10,240/10,240` experts in VRAM)** at `F:\Programming\Battlemage\models\qwen4-heretic-v3\`. Original OG Qwen4 is archived intact in `F:\Programming\Battlemage\models\archive\qwen4-og\`.
 
@@ -57,7 +57,7 @@ python F:\Programming\BowandArrow\bowandarrow.py verify <dir>
 # A/B compare two models (integrity, fingerprints, perf, quality trio, refusal battery)
 python F:\Programming\BowandArrow\bowandarrow.py compare <og.gguf> <new.gguf> --out ab_report.json
 
-# Archive old model intact (zero deletion; PhantomBlood skips archive/)
+# Archive old model intact (zero deletion; model discovery skips archive/)
 python F:\Programming\BowandArrow\bowandarrow.py archive <old_dir> --archive-root models\archive --name <slug>
 ```
 
@@ -91,4 +91,3 @@ python F:\Programming\BowandArrow\bowandarrow.py archive <old_dir> --archive-roo
 - [`docs/excavation-audit.md`](docs/excavation-audit.md) — 5-repo architecture excavation & measured integrations
 - [`docs/roadmap.md`](docs/roadmap.md) — Master roadmap (Phases 1–9)
 - [`HANDOFF.MD`](HANDOFF.MD) — Onboarding handoff & operational rules
-- [`F:\Programming\PhantomBlood\docs\next-model-onboarding.md`](../PhantomBlood/docs/next-model-onboarding.md) — End-to-end checklist to add another model to Battlemage + PhantomBlood

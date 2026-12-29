@@ -6,7 +6,7 @@ This document is a complete, standalone handoff for any model picking up this pr
 
 ## 0. Documentation Index (Start Here)
 - [`docs/README.md`](docs/README.md) — Full documentation index and current active stage.
-- [`docs/roadmap.md`](docs/roadmap.md) — Master roadmap (Phases 1–9 across Qwen4, PhantomBlood, BattleTendency).
+- [`docs/roadmap.md`](docs/roadmap.md) — Master roadmap (Phases 1–9 across Qwen4, agent-harness integration, BattleTendency).
 - [`docs/qwen4-roadmap.md`](docs/qwen4-roadmap.md) — Qwen4 verified state and sequential remaining checklist (Item 1 quick wins/safety, Phase C v1.0.0, Phase D v1.0.5, seams, verification).
 - [`docs/architecture-seams.md`](docs/architecture-seams.md) — Shared core vs. Qwen4 / `NemoChonk-Nano-95B-A7B` module seams.
 - [`docs/battletendency-bake.md`](docs/battletendency-bake.md) — `BattleTendency` Path B baking recipe.

@@ -138,7 +138,7 @@
   - `M=1` AR floor ≈ `2.79 ms` ideal / `3.99 ms` @ 70% BW (measured `12.32 ms`, `~103 GB/s` eff.).
   - `M=8` (`ne=45`) verify floor ≈ `5.88 ms` ideal / `8.39 ms` @ 70% BW (measured `round_ms = 34.20 ms` `sag` prose — `4.1×` above 70%-BW floor).
   - Speculative break-even is `AL > 2.78`; cold prose `AL = 2.127` needs `round_ms <= 10.63 ms` (**`3.22×` faster**, near hardware BW ceiling) to reach `200+ tok/s` sustained cold prose, or a `~15–18 ms` round paired with `AL >= 3.0–3.6`.
-  - **vs `ArcAngel v1.2.1` B580 Q4 public marks (`1,056` prefill / `101` code dec / `145` Q4 file-edit):** Battlemage `EXL3 2.0 W_pack` **beats** prefill (`1,086.5` real C++ / `1,209.3` `b4k.txt`; `BMG-Q2` `1,562.7`) and code median (`111.2–113.0 tok/s`, peak `204.8`), and trails `145` Q4 file-edit sustained mean (`97.44` mean / `131.26` med / `204.74` peak). **Cleared for `PhantomBlood` (Phase 2).**
+  - **vs `ArcAngel v1.2.1` B580 Q4 public marks (`1,056` prefill / `101` code dec / `145` Q4 file-edit):** Battlemage `EXL3 2.0 W_pack` **beats** prefill (`1,086.5` real C++ / `1,209.3` `b4k.txt`; `BMG-Q2` `1,562.7`) and code median (`111.2–113.0 tok/s`, peak `204.8`), and trails `145` Q4 file-edit sustained mean (`97.44` mean / `131.26` med / `204.74` peak). **Cleared for harness integration (Phase 2).**
 
 
 ---
@@ -158,4 +158,4 @@
     - `src_dump_4k`: **`1,133.9 tok/s`** | `b4k`: **`1,258.7 tok/s`** | `src_dump_16k`: **`1,008.5 tok/s`** | **`b96k_104k`:** **`851.0 tok/s` (`122.7 s`, down from `231.1 s`, 1.88× faster!)** in **`695.8 MiB` RAM**.
 - **Remaining gap to `200+` sustained cold prose (Arc B580, `456 GB/s`):**
   - `M=8` verify round (~`34–44 ms`) is still **`~4.1–5.2×` above the `8.39 ms` 70%-BW floor** (`moe_k` `~19–20 ms`, `gdn_r` `~4 ms`, dense projections/dispatch). At `AL = 2.19–2.34`, `200+ tok/s` sustained cold prose requires `round_ms <= 11.0–11.7 ms`, i.e., **another `~3×` kernel-level compression** across `EXL3 W_pack` `M=4..8` and `GDN` fused recurrence — real engineering work (weeks, not a quick tweak), while Qwen4 now **beats `ArcAngel Q4` across prefill, prose, and code in `<1 GiB` RAM**.
-- **Stage 8 Verdict:** **NO further Qwen4 micro-optimization before `PhantomBlood`** (diminishing returns on remaining B580 `moe_k` / `gdn_r` / `tile8_union` work — save those as optional Phase 3+/v1.1 follow-ups so `PhantomBlood` and `BattleTendency` start now).
+- **Stage 8 Verdict:** **NO further Qwen4 micro-optimization before harness integration** (diminishing returns on remaining B580 `moe_k` / `gdn_r` / `tile8_union` work — save those as optional Phase 3+/v1.1 follow-ups so harness integration and `BattleTendency` start now).
