@@ -320,7 +320,7 @@ bool Qwen4CpuEngine::init(const Model* model) {
     layers_.clear();
     layers_.resize(static_cast<std::size_t>(cfg_.n_layers));
     seqs_.clear();
-    moe_lam_ = 0.2f;
+    moe_lam_ = 0.0f;
     moe_prot_ = 5;
     if (const char* e = bm_getenv_cstr("BATTLEMAGE_MOE_CBIAS")) moe_lam_ = std::max(0.0f, std::strtof(e, nullptr));
     if (const char* e = bm_getenv_cstr("BATTLEMAGE_MOE_CPROT")) moe_prot_ = std::max(0, std::atoi(e));
@@ -1701,7 +1701,7 @@ void Qwen4CpuEngine::moe_ffn_layer(const LayerWeights& lw, int il, const float* 
     const std::string lpfx = "blk." + std::to_string(il) + ".";
     // Fast path: fully fused MoE layer on the GPU (router + experts + shared expert, ~2 syncs).
     {
-        float lam = 0.2f;
+        float lam = 0.0f;
         int prot = 5;
         if (const char* e = bm_getenv_cstr("BATTLEMAGE_MOE_CBIAS")) lam = std::max(0.0f, std::strtof(e, nullptr));
         if (const char* e = bm_getenv_cstr("BATTLEMAGE_MOE_CPROT")) prot = std::max(0, std::atoi(e));
@@ -1733,8 +1733,8 @@ void Qwen4CpuEngine::moe_ffn_layer(const LayerWeights& lw, int il, const float* 
     // LocalMaxxer-style resident-expert routing bias (model.rs route_biased):
     //   keep top `prot` experts unbiased; re-rank the remaining experts with a bonus
     //   +lam*(max_p - min_p) on unnormalized softmax p for experts resident in VRAM.
-    // Defaults: lam=0.2, prot=5.
-    float lam = 0.2f;
+    // Disabled by default (lam=0) to preserve exact quality; opt-in via BATTLEMAGE_MOE_CBIAS.
+    float lam = 0.0f;
     int prot = 5;
     if (const char* e = bm_getenv_cstr("BATTLEMAGE_MOE_CBIAS")) lam = std::max(0.0f, std::strtof(e, nullptr));
     if (const char* e = bm_getenv_cstr("BATTLEMAGE_MOE_CPROT")) prot = std::max(0, std::atoi(e));
@@ -2611,6 +2611,20 @@ bool Qwen4CpuEngine::commit_verify_accept(int seq_id,
         }
     }
     return true;
+}
+
+bool Qwen4CpuEngine::has_dflash() const {
+    return backend_ && backend_->has_dflash();
+}
+
+bool Qwen4CpuEngine::dflash_draft_tokens(std::int64_t anchor_pos, std::int32_t anchor_tok,
+                                         int k, std::vector<std::int32_t>& out_drafts) {
+    if (!backend_ || !backend_->has_dflash()) return false;
+    return backend_->dflash_draft_tokens(anchor_pos, anchor_tok, k, out_drafts);
+}
+
+void Qwen4CpuEngine::dflash_reset_state() {
+    if (backend_) backend_->dflash_reset_state();
 }
 
 } // namespace battlemage

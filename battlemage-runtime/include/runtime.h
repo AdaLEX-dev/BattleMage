@@ -47,6 +47,8 @@ struct SpecStats {
     std::size_t ngram_accepted = 0;
     std::size_t mtp_rounds = 0;
     std::size_t mtp_accepted = 0;
+    std::size_t dflash_rounds = 0;
+    std::size_t dflash_accepted = 0;
     std::size_t mtp_paused_tokens = 0;
 };
 

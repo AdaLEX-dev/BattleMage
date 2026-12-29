@@ -43,6 +43,7 @@ void dequantize_gguf_q5_k(const std::uint8_t* block_data, float* out);
 void dequantize_gguf_q6_k(const std::uint8_t* block_data, float* out);
 void dequantize_gguf_iq4_nl(const std::uint8_t* block_data, float* out);
 void dequantize_gguf_iq4_xs(const std::uint8_t* block_data, float* out);
+void dequantize_gguf_mxfp4(const std::uint8_t* block_data, float* out);
 
 // Generic dequantizer: takes a TensorInfo (from GGUF) and raw bytes, produces F32 tensor
 bool dequantize_tensor(const TensorInfo& info, const std::uint8_t* raw, Tensor& out);

@@ -237,6 +237,29 @@ void dequantize_gguf_iq4_nl(const std::uint8_t* block, float* out) {
     }
 }
 
+void dequantize_gguf_mxfp4(const std::uint8_t* block, float* out) {
+    // Bit-exact llama.cpp ggml_e8m0_to_fp32_half(e) * doubled integer E2M1 table.
+    // Prevents inf * 0.0f = NaN when e == 255 and matches subnormals for e < 2.
+    static constexpr std::int8_t kValuesMXFP4[16] = {
+        0, 1, 2, 3, 4, 6, 8, 12,
+        0, -1, -2, -3, -4, -6, -8, -12,
+    };
+    const std::uint8_t e = block[0];
+    std::uint32_t bits;
+    if (e < 2) {
+        bits = 0x00200000u << e;
+    } else {
+        bits = static_cast<std::uint32_t>(e - 1) << 23;
+    }
+    float d;
+    std::memcpy(&d, &bits, sizeof(d));
+    const std::uint8_t* qs = block + 1;
+    for (int j = 0; j < 16; ++j) {
+        out[j]      = d * static_cast<float>(kValuesMXFP4[qs[j] & 0x0Fu]);
+        out[j + 16] = d * static_cast<float>(kValuesMXFP4[qs[j] >> 4]);
+    }
+}
+
 // IQ4_XS: 256-weight super-block (136 bytes): fp16 d, u16 scales_h, u8 scales_l[4], u8 qs[128]
 void dequantize_gguf_iq4_xs(const std::uint8_t* block, float* out) {
     const float d = fp16_to_f32(block);
@@ -355,6 +378,14 @@ bool dequantize_tensor(const TensorInfo& info, const std::uint8_t* raw, Tensor& 
             float* f32 = static_cast<float*>(out.data());
             for (std::size_t b = 0; b * 256 < numel; ++b) {
                 dequantize_gguf_iq4_xs(raw + b * 136, f32 + b * 256);
+            }
+            return true;
+        }
+        case GGMLType::MXFP4: {
+            out = Tensor(Tensor::DType::F32, info.dims);
+            float* f32 = static_cast<float*>(out.data());
+            for (std::size_t b = 0; b * 32 < numel; ++b) {
+                dequantize_gguf_mxfp4(raw + b * 17, f32 + b * 32);
             }
             return true;
         }
@@ -894,6 +925,20 @@ void transcode_gguf_to_bmg_q4(GGMLType type, const std::uint8_t* raw, std::size_
                 for (std::size_t b = 0; b < nb; ++b) {
                     float tmp[32];
                     dequantize_gguf_iq4_nl(src + b * 18, tmp);
+                    quantize_group32_to_bmg_q4(tmp, dst_p + b * 4, dst_s + b);
+                }
+            }
+            break;
+        }
+        case GGMLType::MXFP4: {
+            const std::size_t nb = cols / 32;
+            for (std::size_t r = 0; r < rows; ++r) {
+                const std::uint8_t* src = raw + r * nb * 17;
+                std::uint32_t* dst_p = packed_out + r * groups_per_row * 4;
+                std::uint16_t* dst_s = scales_out + r * groups_per_row;
+                for (std::size_t b = 0; b < nb; ++b) {
+                    float tmp[32];
+                    dequantize_gguf_mxfp4(src + b * 17, tmp);
                     quantize_group32_to_bmg_q4(tmp, dst_p + b * 4, dst_s + b);
                 }
             }

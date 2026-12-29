@@ -157,6 +157,121 @@ int main() {
         std::cout << "BMG-Q2 MSE transcode test passed (mse_abs=" << (mse_abs / w.size())
                   << " vs mse_mse=" << (mse_mse / w.size()) << ").\n";
     }
+
+    // Test MXFP4 E8M0_TO_FP32_HALF exact bit parity (incl. e=0,1,2,126,127,128,254,255) & matmul cosine
+    {
+        static constexpr std::int8_t kRefMXFP4[16] = {
+            0, 1, 2, 3, 4, 6, 8, 12,
+            0, -1, -2, -3, -4, -6, -8, -12,
+        };
+        const int exps[] = {0, 1, 2, 126, 127, 128, 254, 255};
+        for (int e : exps) {
+            std::uint8_t blk[17];
+            blk[0] = static_cast<std::uint8_t>(e);
+            for (int j = 0; j < 16; ++j) {
+                blk[1 + j] = static_cast<std::uint8_t>(j | (((15 - j) & 0x0F) << 4));
+            }
+            float got[32];
+            battlemage::dequantize_gguf_mxfp4(blk, got);
+            // Reference formula from llama.cpp ggml_e8m0_to_fp32_half * doubled E2M1 integer LUT
+            const float d_ref = (e < 2)
+                ? std::ldexp(1.0f, -127 + e) * 0.5f
+                : std::ldexp(1.0f, e - 128);
+            for (int j = 0; j < 16; ++j) {
+                const float r0 = d_ref * static_cast<float>(kRefMXFP4[j]);
+                const float r1 = d_ref * static_cast<float>(kRefMXFP4[15 - j]);
+                // IEEE-754 FP32 max is < 2^128, so e >= 253 with large |k| legitimately overflows to +-inf
+                // while k == 0 is strictly 0.0f (never NaN). For e <= 252, all 16 E2M1 values are finite.
+                assert(!std::isnan(got[j]) && !std::isnan(got[j + 16]));
+                if (e <= 252) {
+                    assert(std::isfinite(got[j]) && std::isfinite(got[j + 16]));
+                }
+                std::uint32_t g0b = 0, r0b = 0, g1b = 0, r1b = 0;
+                std::memcpy(&g0b, &got[j], 4);
+                std::memcpy(&r0b, &r0, 4);
+                std::memcpy(&g1b, &got[j + 16], 4);
+                std::memcpy(&r1b, &r1, 4);
+                assert(g0b == r0b && g1b == r1b);
+            }
+        }
+        // Matmul cosine check: 16 x 128 MXFP4 transcoded to BMG-Q4 vs FP32 reference
+        const std::size_t rows = 16, cols = 128, nb = cols / 32;
+        std::mt19937 rng(98765);
+        std::uniform_int_distribution<int> ed(118, 130);
+        std::uniform_int_distribution<int> nib(0, 15);
+        std::vector<std::uint8_t> raw(rows * nb * 17);
+        std::vector<float> ref(rows * cols);
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t b = 0; b < nb; ++b) {
+                std::uint8_t* blk = raw.data() + (r * nb + b) * 17;
+                blk[0] = static_cast<std::uint8_t>(ed(rng));
+                for (int j = 0; j < 16; ++j) {
+                    blk[1 + j] = static_cast<std::uint8_t>(nib(rng) | (nib(rng) << 4));
+                }
+                battlemage::dequantize_gguf_mxfp4(blk, ref.data() + r * cols + b * 32);
+            }
+        }
+        std::vector<std::uint32_t> pk(rows * nb * 4);
+        std::vector<std::uint16_t> sc(rows * nb);
+        battlemage::transcode_gguf_to_bmg_q4(
+            battlemage::GGMLType::MXFP4, raw.data(), rows, cols, pk.data(), sc.data());
+        std::vector<float> x(cols), y_ref(rows, 0.0f), y_q4(rows, 0.0f);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (auto& v : x) v = nd(rng);
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t c = 0; c < cols; ++c) y_ref[r] += ref[r * cols + c] * x[c];
+            for (std::size_t b = 0; b < nb; ++b) {
+                const float d = battlemage::fp16_bits_to_f32(sc[r * nb + b]);
+                const std::uint32_t* w = pk.data() + (r * nb + b) * 4;
+                for (int k = 0; k < 32; ++k) {
+                    const int q4 = static_cast<int>((w[k / 8] >> ((k % 8) * 4)) & 0xFu) - 8;
+                    y_q4[r] += (static_cast<float>(q4) * d) * x[b * 32 + k];
+                }
+            }
+        }
+        double dot = 0.0, nr = 0.0, nq = 0.0;
+        for (std::size_t r = 0; r < rows; ++r) {
+            dot += y_ref[r] * y_q4[r];
+            nr += y_ref[r] * y_ref[r];
+            nq += y_q4[r] * y_q4[r];
+        }
+        const double cs = dot / std::sqrt(nr * nq);
+        std::cout << "MXFP4 E8M0_TO_FP32_HALF parity & matmul check (cos=" << cs << ").\n";
+        assert(cs > 0.99);
+        // Also check same-exponent MXFP4->BMG-Q4 cosine (pure E2M1->INT4 rounding)
+        std::vector<std::uint8_t> raw_same(raw);
+        std::vector<float> ref_same(rows * cols);
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t b = 0; b < nb; ++b) {
+                std::uint8_t* blk = raw_same.data() + (r * nb + b) * 17;
+                blk[0] = 127;
+                battlemage::dequantize_gguf_mxfp4(blk, ref_same.data() + r * cols + b * 32);
+            }
+        }
+        battlemage::transcode_gguf_to_bmg_q4(
+            battlemage::GGMLType::MXFP4, raw_same.data(), rows, cols, pk.data(), sc.data());
+        std::fill(y_ref.begin(), y_ref.end(), 0.0f);
+        std::fill(y_q4.begin(), y_q4.end(), 0.0f);
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t c = 0; c < cols; ++c) y_ref[r] += ref_same[r * cols + c] * x[c];
+            for (std::size_t b = 0; b < nb; ++b) {
+                const float d = battlemage::fp16_bits_to_f32(sc[r * nb + b]);
+                const std::uint32_t* w = pk.data() + (r * nb + b) * 4;
+                for (int k = 0; k < 32; ++k) {
+                    const int q4 = static_cast<int>((w[k / 8] >> ((k % 8) * 4)) & 0xFu) - 8;
+                    y_q4[r] += (static_cast<float>(q4) * d) * x[b * 32 + k];
+                }
+            }
+        }
+        dot = nr = nq = 0.0;
+        for (std::size_t r = 0; r < rows; ++r) {
+            dot += y_ref[r] * y_q4[r]; nr += y_ref[r] * y_ref[r]; nq += y_q4[r] * y_q4[r];
+        }
+        const double cs_same = dot / std::sqrt(nr * nq);
+        std::cout << "MXFP4 same-exp->BMG-Q4 matmul cos=" << cs_same << "\n";
+        assert(cs_same > 0.99);
+        std::cout << "MXFP4 E8M0_TO_FP32_HALF parity & matmul test passed.\n";
+    }
     std::cout << "Quantization test passed.\n";
     return 0;
 }

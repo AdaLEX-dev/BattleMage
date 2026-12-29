@@ -68,6 +68,7 @@ enum class GGMLType : std::uint32_t {
     F64 = 28,
     IQ1_M = 29,
     BF16 = 30,
+    MXFP4 = 39,
 };
 
 struct GGUFMetaKV {

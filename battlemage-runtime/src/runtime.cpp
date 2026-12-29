@@ -24,6 +24,22 @@ namespace battlemage {
 
 namespace {
 
+inline bool rt_getenv_eq1(const char* name) {
+#ifdef _WIN32
+    char* p = nullptr;
+    std::size_t len = 0;
+    bool ok = false;
+    if (_dupenv_s(&p, &len, name) == 0 && p != nullptr) {
+        ok = (p[0] == '1');
+        std::free(p);
+    }
+    return ok;
+#else
+    const char* e = std::getenv(name);
+    return e && e[0] == '1';
+#endif
+}
+
 #ifdef BATTLEMAGE_USE_SYCL
 std::string resolve_layer_tensor_name(const Model& model,
                                       std::int64_t layer,
@@ -1216,6 +1232,8 @@ bool Runtime::forward_batch_paged_impl(const BatchStepInput& batch,
             const int seq_id = batch.seq_ids[s];
             auto it = sequences_.find(seq_id);
             if (it == sequences_.end() || batch.token_chunks[s].empty()) return false;
+            // Ensure DFlash context ring has prefill taps before decoding (supports any direct caller of forward_batch_paged
+            // after prefill_prompt, as well as generate_stream, without double-ingesting if already ingested).
             if (next_tokens_per_seq && !last_logits_per_seq &&
                 using_gpu() && qwen4_engine_->has_backend() && batch.token_chunks[s].size() == 1) {
                 // Greedy decode fast path: GPU argmax LM head (4-byte D2H instead of 1 MB).
@@ -2084,7 +2102,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
     const bool is_qwen4_gpu = (model_ && model_->is_qwen4() && qwen4_engine_ &&
                                qwen4_engine_->has_backend() && using_gpu());
     const int spec_mode = (is_qwen4_gpu && !logits_hook_) ? qwen4_engine_->spec_mode() : 0;
-    const int spec_k_cfg = is_qwen4_gpu ? std::clamp(qwen4_engine_->spec_draft_k(), 1, 4) : 1;
+    const int spec_k_cfg = is_qwen4_gpu ? std::clamp(qwen4_engine_->spec_draft_k(), 1, (spec_mode == 4) ? 7 : 4) : 1;
 
     if (spec_mode > 0) {
         // ---- Phase D (v1.0.5): Speculative Decode (MTP / suffix n-gram / hybrid) ----
@@ -2140,6 +2158,11 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
             return full_output;
         }
         std::string piece0 = tokenizer_->decode({first_tok}, true);
+#ifdef BATTLEMAGE_DEBUG_TRACE
+        if (rt_getenv_eq1("BATTLEMAGE_TOKEN_TRACE")) {
+            std::fprintf(stderr, "[tok] first id=%d piece=%s\n", first_tok, piece0.c_str());
+        }
+#endif
         full_output += piece0;
         if (on_text && !piece0.empty()) on_text(piece0);
         if (token_hook_ && !token_hook_(first_tok, 1)) {
@@ -2157,6 +2180,15 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
         std::size_t mtp_ring_n = 0;
         int mtp_pause = 0;
         std::vector<float> p_probs, q_probs, res_probs;
+        const bool df_adaptive = (spec_mode == 4) && rt_getenv_eq1("BATTLEMAGE_DFLASH_ADAPTIVE");
+        int cur_df_k = std::min(spec_k_cfg, 4);
+        int df_zero_streak = 0;
+        std::size_t df_prev_misses = 0;
+        if (spec_mode == 4) {
+            Qwen4BackendStats bs{};
+            qwen4_engine_->get_backend_stats(bs);
+            df_prev_misses = bs.cpu_misses + bs.disk_hits;
+        }
 
         auto emit_one_ar = [&]() -> bool {
             const auto st0 = std::chrono::high_resolution_clock::now();
@@ -2199,7 +2231,8 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
         };
 
         while (emitted < max_new_tokens) {
-            const int draft_k = std::min(spec_k_cfg, max_new_tokens - emitted - 1);
+            const int active_k = (spec_mode == 4 && df_adaptive) ? cur_df_k : spec_k_cfg;
+            const int draft_k = std::min(active_k, max_new_tokens - emitted - 1);
             if (draft_k <= 0) {
                 if (!emit_one_ar()) break;
                 continue;
@@ -2211,8 +2244,23 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
             std::vector<std::vector<float>> q_logits;
             bool used_ngram = false;
             bool used_mtp = false;
+            bool used_dflash = false;
+#ifdef BATTLEMAGE_DEBUG_TRACE
+            double t_after_draft = 0.0;
+#endif
 
-            if (spec_mode == 2 || spec_mode == 3) {
+            if (spec_mode == 4 && qwen4_engine_->has_dflash()) {
+                if (qwen4_engine_->dflash_draft_tokens(draft_pos, history.back(), draft_k, drafts) &&
+                    !drafts.empty()) {
+                    used_dflash = true;
+                }
+#ifdef BATTLEMAGE_DEBUG_TRACE
+                t_after_draft = std::chrono::duration<double, std::milli>(
+                    std::chrono::high_resolution_clock::now() - st0).count();
+#endif
+            }
+
+            if (!used_dflash && (spec_mode == 2 || spec_mode == 3)) {
                 drafts = suffix_ngram_draft(history, draft_k, 3, 8);
                 if (!drafts.empty()) {
                     used_ngram = true;
@@ -2307,6 +2355,15 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
                     ++n_acc;
                 }
                 t_bonus = v_argmax[static_cast<std::size_t>(n_acc)];
+#ifdef BATTLEMAGE_DEBUG_TRACE
+                if (rt_getenv_eq1("BATTLEMAGE_TOKEN_TRACE")) {
+                    std::fprintf(stderr, "[verify] pos=%lld drafts=[", static_cast<long long>(draft_pos));
+                    for (int di = 0; di < k_drafted; ++di) std::fprintf(stderr, "%s%d", di ? "," : "", drafts[static_cast<std::size_t>(di)]);
+                    std::fprintf(stderr, "] argmax=[");
+                    for (int di = 0; di <= k_drafted; ++di) std::fprintf(stderr, "%s%d", di ? "," : "", v_argmax[static_cast<std::size_t>(di)]);
+                    std::fprintf(stderr, "] n_acc=%d bonus=%d\n", n_acc, t_bonus);
+                }
+#endif
             } else {
                 // Exact Leviathan/Chen rejection sampling.
                 bool rejected = false;
@@ -2380,6 +2437,43 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
                         mtp_ring_n = 0;
                     }
                 }
+            }
+            if (used_dflash) {
+                last_spec_stats_.dflash_rounds++;
+                last_spec_stats_.dflash_accepted += static_cast<std::size_t>(n_acc);
+                if (df_adaptive) {
+                    Qwen4BackendStats bs{};
+                    qwen4_engine_->get_backend_stats(bs);
+                    const std::size_t cur_misses = bs.cpu_misses + bs.disk_hits;
+                    const std::size_t delta_misses = (cur_misses >= df_prev_misses) ? (cur_misses - df_prev_misses) : 0;
+                    df_prev_misses = cur_misses;
+                    if (delta_misses > 0) {
+                        cur_df_k = std::max(1, cur_df_k / 2);
+                        df_zero_streak = 0;
+                    } else if (n_acc == k_drafted) {
+                        cur_df_k = std::min(spec_k_cfg, cur_df_k + 2);
+                        df_zero_streak = 0;
+                    } else if (n_acc >= 2) {
+                        cur_df_k = std::min(spec_k_cfg, std::max(cur_df_k, n_acc + 2));
+                        df_zero_streak = 0;
+                    } else if (n_acc == 0) {
+                        ++df_zero_streak;
+                        if (df_zero_streak >= 2) cur_df_k = std::max(1, cur_df_k - 1);
+                    } else {
+                        df_zero_streak = 0;
+                        if (cur_df_k > 3) --cur_df_k;
+                    }
+                }
+#ifdef BATTLEMAGE_DEBUG_TRACE
+                if (rt_getenv_eq1("BATTLEMAGE_DFLASH_DEBUG")) {
+                    std::fprintf(stderr,
+                                 "[df-round] pos=%lld drafted=%d accepted=%d draft_ms=%.2f verify_ms=%.2f round_ms=%.2f\n",
+                                 static_cast<long long>(draft_pos), k_drafted, n_acc,
+                                 t_after_draft,
+                                 round_ms - t_after_draft,
+                                 round_ms);
+                }
+#endif
             }
 
             int emitted_this = 0;
@@ -2488,6 +2582,11 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
         }
 
         int next_token = next_ids[0];
+#ifdef BATTLEMAGE_DEBUG_TRACE
+        if (rt_getenv_eq1("BATTLEMAGE_TOKEN_TRACE")) {
+            std::fprintf(stderr, "[ar] pos=%zu tok=%d\n", tokens.size() + i, next_token);
+        }
+#endif
         if (next_token == tokenizer_->eos_id()) break;
 
         std::string piece = tokenizer_->decode({next_token}, true);

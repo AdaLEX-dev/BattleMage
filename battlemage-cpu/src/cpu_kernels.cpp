@@ -490,6 +490,7 @@ bool Model::load_tensor_f32_rows(const std::string& name, std::uint64_t row_star
         case GGMLType::Q8_0: bs = 32; bb = 34; break;
         case GGMLType::Q8_1: bs = 32; bb = 36; break;
         case GGMLType::IQ4_NL: bs = 32; bb = 18; break;
+        case GGMLType::MXFP4: bs = 32; bb = 17; break;
         case GGMLType::Q4_K: bs = 256; bb = 144; break;
         case GGMLType::Q5_K: bs = 256; bb = 176; break;
         case GGMLType::Q6_K: bs = 256; bb = 210; break;

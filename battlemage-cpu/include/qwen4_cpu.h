@@ -343,6 +343,24 @@ public:
     }
     virtual void mtp_sync_last_trunk_h(std::int64_t /*pos*/) {}
     virtual void mtp_reset_state() {}
+
+    // Track C (DFlash-2 / Sagittarius-A): draft block + target tap ingest.
+    // Loads drafter from `gguf_path` when BATTLEMAGE_SPEC_MODE=4 and enabled.
+    virtual void init_dflash(const Model* /*model*/, const std::string& /*gguf_path*/) {}
+    virtual void dflash_reset_state() {}
+    virtual bool has_dflash() const { return false; }
+    // Stage 1: after prefill/verify tokens are committed at positions pos0..pos0+N-1,
+    // compute context K/V from the captured target taps and write into the ring.
+    virtual bool dflash_ingest_taps(int /*pos0*/, int /*N*/) { return false; }
+    // Stage 2: draft `k` tokens after `anchor_pos` using `anchor_tok`; returns token ids.
+    virtual bool dflash_draft_tokens(std::int64_t /*anchor_pos*/, std::int32_t /*anchor_tok*/,
+                                     int /*k*/, std::vector<std::int32_t>& /*out_drafts*/) {
+        return false;
+    }
+    virtual bool dflash_verify_commit(std::int64_t /*pos0*/, int /*n_total*/) { return false; }
+    // Internal tap-capture state captured in verify/ingest paths.
+    struct DFlashTap {};
+    virtual void set_dflash_tap_capture(bool /*on*/) {}
 };
 
 // Complete CPU reference implementation for Qwen4 (qwen4exp) inference:
@@ -418,6 +436,10 @@ public:
     bool commit_verify_accept(int seq_id,
                               const std::vector<std::int32_t>& tokens,
                               int accepted_idx);
+    bool has_dflash() const;
+    bool dflash_draft_tokens(std::int64_t anchor_pos, std::int32_t anchor_tok,
+                             int k, std::vector<std::int32_t>& out_drafts);
+    void dflash_reset_state();
 
 private:
     struct LayerWeights;
@@ -475,7 +497,7 @@ private:
     mutable bool head_hc_loaded_ = false;
     std::map<int, SeqState> seqs_;
     // Cached runtime env knobs (parsed once in init()).
-    float moe_lam_ = 0.2f;
+    float moe_lam_ = 0.0f;
     int moe_prot_ = 5;
     bool timing_enabled_ = false;
     bool use_gpu_argmax_ = true;

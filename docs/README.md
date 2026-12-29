@@ -4,10 +4,10 @@ This directory is the primary index for Battlemage (`v1.0.5` Phase D, `experimen
 
 ## Current Active Stage
 
-- **Version:** `v1.0.5` Phase D complete (native `blk.40` MTP + suffix n-gram + hybrid spec decode + Split-KV FlashDecoding QSA Q8; branch `experimental`)
+- **Version:** `v1.0.5` Phase D + Stage 1 audit + Track A/B/C/D completed checkpoint (branch `experimental`, Track C DFlash-2 `sagittarius-a` verified)
 - **Live portal:** <https://foccidant.pages.dev/sites/Battlemage/>
 - **Primary model:** `Qwen4-35B-A3B` (`qwen4exp`) on Intel Arc B580 (`bmg-g21`, 12 GB VRAM) under a 16 GB host RAM ceiling.
-- **Next milestones:** Architecture seam cleanup + minimal loopback OpenAI API (`127.0.0.1`), final Qwen4 verification matrix, then `PhantomBlood` (Phase 2) and `BattleTendency` (Phase 4).
+- **Next milestones:** v1.1 Track E kernel work (fused batched GDN scan + `moe_k` verify optimization + `EXL3`/LM4 PLE/`Glimpse v1`), `api_server.h` `json_object` grammar fix, then `PhantomBlood` (Phase 2) and `BattleTendency` (Phase 4).
 
 ## Master & Stage Roadmaps
 

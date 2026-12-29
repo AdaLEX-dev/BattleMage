@@ -123,6 +123,11 @@ void write_env_flags_json(std::ostream& os) {
         "BATTLEMAGE_EXPERT_MODEL",
         "BATTLEMAGE_PLE_LM4_PATH",
         "BATTLEMAGE_G2_G3",
+        "BATTLEMAGE_DFLASH_PATH",
+        "BATTLEMAGE_DFLASH_TAP",
+        "BATTLEMAGE_DFLASH_LAYER_SHIFT",
+        "BATTLEMAGE_DFLASH_ADAPTIVE",
+        "BATTLEMAGE_DFLASH_W4A8",
     };
     os << "{";
     bool first = true;
@@ -439,6 +444,8 @@ int main(int argc, char** argv) {
             jf << "  \"spec_ngram_accepted\": " << sp_stats.ngram_accepted << ",\n";
             jf << "  \"spec_mtp_rounds\": " << sp_stats.mtp_rounds << ",\n";
             jf << "  \"spec_mtp_accepted\": " << sp_stats.mtp_accepted << ",\n";
+            jf << "  \"spec_dflash_rounds\": " << sp_stats.dflash_rounds << ",\n";
+            jf << "  \"spec_dflash_accepted\": " << sp_stats.dflash_accepted << ",\n";
             jf << "  \"spec_mtp_paused_tokens\": " << sp_stats.mtp_paused_tokens << ",\n";
             jf << "  \"model\": \"" << json_escape(model_path) << "\",\n";
             jf << "  \"prompt_tokens\": " << rt.last_prompt_tokens() << ",\n";

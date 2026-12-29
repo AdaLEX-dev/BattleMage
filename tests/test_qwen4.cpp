@@ -2397,6 +2397,377 @@ void test_qwen4_spec_lossless_and_rollback() {
     set_env("BATTLEMAGE_SPEC_MODE", "0");
     set_env("BATTLEMAGE_MTP_PERTURB_TEST", "0");
 }
+
+void test_dflash_top16_and_m8_verify() {
+    std::cout << "[test 13] DFlash exact top-16, M=6..8 linear/MoE/QSA parity...\n";
+    std::mt19937 rng(20261230);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    // 1) Exact top-16 across rows=7, vocab=248320 with adversarial id%128==7 cluster, exact ties, NaN, -inf
+    {
+        constexpr int rows = 7;
+        constexpr std::size_t vocab = 248320;
+        std::vector<float> logits(static_cast<std::size_t>(rows) * vocab);
+        for (auto& v : logits) v = nd(rng) * 3.0f;
+        // Row 0: plant top-20 all sharing id % 128 == 7 (breaks old top-2/thread kernel)
+        for (int k = 0; k < 20; ++k) {
+            const std::size_t id = static_cast<std::size_t>(k * 256 + 7);
+            logits[id] = 100.0f - static_cast<float>(k) * 0.5f;
+        }
+        // Row 1: exact ties across wide indices (lowest id must win)
+        logits[5000] = 50.0f;
+        logits[123] = 50.0f;
+        logits[200000] = 50.0f;
+        logits[12] = 50.0f;
+        // Row 2: NaN and -inf mixed with finite values
+        logits[2 * vocab + 3] = std::numeric_limits<float>::quiet_NaN();
+        logits[2 * vocab + 4] = std::numeric_limits<float>::infinity();
+        logits[2 * vocab + 5] = -std::numeric_limits<float>::infinity();
+        logits[2 * vocab + 1000] = 42.0f;
+
+        Buffer l_d(logits.size() * sizeof(float));
+        Buffer ov_d(rows * 16 * sizeof(float));
+        Buffer oi_d(rows * 16 * sizeof(std::int32_t));
+        l_d.host_to_device(logits.data(), l_d.size());
+
+        // Warmup + timed run
+        kernel_dflash_top16_f32(static_cast<const float*>(l_d.data()),
+                                static_cast<float*>(ov_d.data()),
+                                static_cast<std::int32_t*>(oi_d.data()), rows, vocab);
+        get_sycl_queue().wait();
+        const auto t0 = std::chrono::high_resolution_clock::now();
+        kernel_dflash_top16_f32(static_cast<const float*>(l_d.data()),
+                                static_cast<float*>(ov_d.data()),
+                                static_cast<std::int32_t*>(oi_d.data()), rows, vocab);
+        get_sycl_queue().wait();
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - t0).count();
+
+        std::vector<float> got_v(rows * 16);
+        std::vector<std::int32_t> got_i(rows * 16);
+        ov_d.device_to_host(got_v.data(), got_v.size() * sizeof(float));
+        oi_d.device_to_host(got_i.data(), got_i.size() * sizeof(std::int32_t));
+
+        for (int r = 0; r < rows; ++r) {
+            std::vector<std::int32_t> idx;
+            idx.reserve(vocab);
+            const float* lr = logits.data() + static_cast<std::size_t>(r) * vocab;
+            for (std::size_t t = 0; t < vocab; ++t) {
+                if (std::isfinite(lr[t])) idx.push_back(static_cast<std::int32_t>(t));
+            }
+            auto cmp = [&](std::int32_t a, std::int32_t b) {
+                const float va = (lr[a] == 0.0f) ? 0.0f : lr[a];
+                const float vb = (lr[b] == 0.0f) ? 0.0f : lr[b];
+                if (va != vb) return va > vb;
+                return a < b;
+            };
+            std::partial_sort(idx.begin(), idx.begin() + 16, idx.end(), cmp);
+            for (int k = 0; k < 16; ++k) {
+                const std::int32_t ri = idx[static_cast<std::size_t>(k)];
+                const float rv = lr[static_cast<std::size_t>(ri)];
+                BM_CHECK(got_i[r * 16 + k] == ri);
+                BM_CHECK(got_v[r * 16 + k] == rv);
+            }
+        }
+        std::cout << "  [exact top-16 rows=7 vocab=248320] EXACT bit-for-bit match (" << ms << " ms)\n";
+    }
+
+    // 2) M=6,7,8 low-M Q4 linear parity vs M=1 row-by-row
+    {
+        constexpr std::size_t in_f = 256, out_f = 512;
+        std::vector<float> wf(out_f * in_f);
+        for (auto& v : wf) v = nd(rng) * 0.2f;
+        auto wq = quantize_matrix_bmg_q4(wf.data(), out_f, in_f);
+        Buffer wp(wq.packed.size() * 4), ws(wq.scales.size() * 2);
+        wp.host_to_device(wq.packed.data(), wp.size());
+        ws.host_to_device(wq.scales.data(), ws.size());
+
+        for (int M : {6, 7, 8}) {
+            std::vector<std::uint16_t> xh(static_cast<std::size_t>(M) * in_f);
+            for (auto& v : xh) v = f32_to_fp16_bits(nd(rng) * 0.5f);
+            Buffer xd(xh.size() * 2), yd(static_cast<std::size_t>(M) * out_f * 4), y1d(out_f * 4);
+            xd.host_to_device(xh.data(), xd.size());
+            kernel_linear_q4_f16_f32(static_cast<const std::uint16_t*>(xd.data()),
+                                     static_cast<const std::uint32_t*>(wp.data()),
+                                     static_cast<const std::uint16_t*>(ws.data()),
+                                     nullptr, static_cast<float*>(yd.data()),
+                                     static_cast<std::size_t>(M), in_f, out_f);
+            std::vector<float> ym(static_cast<std::size_t>(M) * out_f), y1(out_f);
+            get_sycl_queue().wait();
+            yd.device_to_host(ym.data(), yd.size());
+            float max_e = 0.0f;
+            for (int r = 0; r < M; ++r) {
+                kernel_linear_q4_f16_f32(static_cast<const std::uint16_t*>(xd.data()) + static_cast<std::size_t>(r) * in_f,
+                                         static_cast<const std::uint32_t*>(wp.data()),
+                                         static_cast<const std::uint16_t*>(ws.data()),
+                                         nullptr, static_cast<float*>(y1d.data()), 1, in_f, out_f);
+                get_sycl_queue().wait();
+                y1d.device_to_host(y1.data(), y1d.size());
+                for (std::size_t o = 0; o < out_f; ++o) {
+                    max_e = std::max(max_e, std::fabs(ym[static_cast<std::size_t>(r) * out_f + o] - y1[o]));
+                }
+            }
+            std::cout << "  [linear_q4 M=" << M << "] max_abs_err=" << max_e << "\n";
+            BM_CHECK(max_e < 1e-5f);
+        }
+    }
+
+    // 3) M=8 MoE verify mixed Q4+Q3+Q2 parity vs single-token dyn_hc
+    {
+        constexpr int M = 8, hc = 4;
+        constexpr std::size_t embd = 128, ffn = 64, ng_e = embd / 32, ng_f = ffn / 32;
+        constexpr std::uint32_t n_exp = 4, n_used = 2;
+        auto align256 = [](std::size_t v) { return (v + 255u) & ~std::size_t(255u); };
+        const std::size_t q4_g_pb = align256(ffn * ng_e * 16), q4_g_sb = ffn * ng_e * 2;
+        const std::size_t q4_u_pb = align256(ffn * ng_e * 16), q4_u_sb = ffn * ng_e * 2;
+        const std::size_t q4_d_pb = align256(embd * ng_f * 16), q4_d_sb = embd * ng_f * 2;
+        const std::size_t q4_u_off = align256(q4_g_pb + q4_g_sb);
+        const std::size_t q4_d_off = q4_u_off + align256(q4_u_pb + q4_u_sb);
+        const std::size_t q4_slot_sz = align256(q4_d_off + q4_d_pb + q4_d_sb);
+        const std::size_t q3_g_pb = align256(ffn * ng_e * 12), q3_g_sb = ffn * ng_e * 2;
+        const std::size_t q3_u_pb = align256(ffn * ng_e * 12), q3_u_sb = ffn * ng_e * 2;
+        const std::size_t q3_d_pb = align256(embd * ng_f * 12), q3_d_sb = embd * ng_f * 2;
+        const std::size_t q3_u_off = align256(q3_g_pb + q3_g_sb);
+        const std::size_t q3_d_off = q3_u_off + align256(q3_u_pb + q3_u_sb);
+        const std::size_t q3_slot_sz = align256(q3_d_off + q3_d_pb + q3_d_sb);
+        const std::size_t q2_g_pb = align256(ffn * ng_e * 8), q2_g_sb = ffn * ng_e * 2;
+        const std::size_t q2_u_pb = align256(ffn * ng_e * 8), q2_u_sb = ffn * ng_e * 2;
+        const std::size_t q2_d_pb = align256(embd * ng_f * 8), q2_d_sb = embd * ng_f * 2;
+        const std::size_t q2_u_off = align256(q2_g_pb + q2_g_sb);
+        const std::size_t q2_d_off = q2_u_off + align256(q2_u_pb + q2_u_sb);
+        const std::size_t q2_slot_sz = align256(q2_d_off + q2_d_pb + q2_d_sb);
+
+        auto make_mat = [&](std::size_t r, std::size_t c) {
+            std::vector<float> m(r * c);
+            for (auto& v : m) v = nd(rng) * 0.4f;
+            return m;
+        };
+        std::vector<std::uint8_t> arena_h(3 * q4_slot_sz + q3_slot_sz + q2_slot_sz, 0);
+        auto pack_q4 = [&](std::size_t off) {
+            auto g = quantize_matrix_bmg_q4(make_mat(ffn, embd).data(), ffn, embd);
+            auto u = quantize_matrix_bmg_q4(make_mat(ffn, embd).data(), ffn, embd);
+            auto d = quantize_matrix_bmg_q4(make_mat(embd, ffn).data(), embd, ffn);
+            std::memcpy(arena_h.data() + off, g.packed.data(), g.packed.size() * 4);
+            std::memcpy(arena_h.data() + off + q4_g_pb, g.scales.data(), g.scales.size() * 2);
+            std::memcpy(arena_h.data() + off + q4_u_off, u.packed.data(), u.packed.size() * 4);
+            std::memcpy(arena_h.data() + off + q4_u_off + q4_u_pb, u.scales.data(), u.scales.size() * 2);
+            std::memcpy(arena_h.data() + off + q4_d_off, d.packed.data(), d.packed.size() * 4);
+            std::memcpy(arena_h.data() + off + q4_d_off + q4_d_pb, d.scales.data(), d.scales.size() * 2);
+        };
+        auto pack_q3 = [&](std::size_t off) {
+            auto gf = make_mat(ffn, embd), uf = make_mat(ffn, embd), df = make_mat(embd, ffn);
+            std::vector<std::uint32_t> gp(ffn * ng_e * 3), up(ffn * ng_e * 3), dp(embd * ng_f * 3);
+            std::vector<std::uint16_t> gs(ffn * ng_e), us(ffn * ng_e), ds(embd * ng_f);
+            transcode_gguf_to_bmg_q3(GGMLType::F32, reinterpret_cast<const std::uint8_t*>(gf.data()), ffn, embd, gp.data(), gs.data());
+            transcode_gguf_to_bmg_q3(GGMLType::F32, reinterpret_cast<const std::uint8_t*>(uf.data()), ffn, embd, up.data(), us.data());
+            transcode_gguf_to_bmg_q3(GGMLType::F32, reinterpret_cast<const std::uint8_t*>(df.data()), embd, ffn, dp.data(), ds.data());
+            std::memcpy(arena_h.data() + off, gp.data(), gp.size() * 4);
+            std::memcpy(arena_h.data() + off + q3_g_pb, gs.data(), gs.size() * 2);
+            std::memcpy(arena_h.data() + off + q3_u_off, up.data(), up.size() * 4);
+            std::memcpy(arena_h.data() + off + q3_u_off + q3_u_pb, us.data(), us.size() * 2);
+            std::memcpy(arena_h.data() + off + q3_d_off, dp.data(), dp.size() * 4);
+            std::memcpy(arena_h.data() + off + q3_d_off + q3_d_pb, ds.data(), ds.size() * 2);
+        };
+        auto pack_q2 = [&](std::size_t off) {
+            auto gf = make_mat(ffn, embd), uf = make_mat(ffn, embd), df = make_mat(embd, ffn);
+            std::vector<std::uint32_t> gp(ffn * ng_e * 2), up(ffn * ng_e * 2), dp(embd * ng_f * 2);
+            std::vector<std::uint16_t> gs(ffn * ng_e), us(ffn * ng_e), ds(embd * ng_f);
+            transcode_gguf_to_bmg_q2(GGMLType::F32, reinterpret_cast<const std::uint8_t*>(gf.data()), ffn, embd, gp.data(), gs.data());
+            transcode_gguf_to_bmg_q2(GGMLType::F32, reinterpret_cast<const std::uint8_t*>(uf.data()), ffn, embd, up.data(), us.data());
+            transcode_gguf_to_bmg_q2(GGMLType::F32, reinterpret_cast<const std::uint8_t*>(df.data()), embd, ffn, dp.data(), ds.data());
+            std::memcpy(arena_h.data() + off, gp.data(), gp.size() * 4);
+            std::memcpy(arena_h.data() + off + q2_g_pb, gs.data(), gs.size() * 2);
+            std::memcpy(arena_h.data() + off + q2_u_off, up.data(), up.size() * 4);
+            std::memcpy(arena_h.data() + off + q2_u_off + q2_u_pb, us.data(), us.size() * 2);
+            std::memcpy(arena_h.data() + off + q2_d_off, dp.data(), dp.size() * 4);
+            std::memcpy(arena_h.data() + off + q2_d_off + q2_d_pb, ds.data(), ds.size() * 2);
+        };
+        pack_q4(0);
+        pack_q4(q4_slot_sz);
+        pack_q4(2 * q4_slot_sz); // shexp
+        const std::size_t q3_off_a = 3 * q4_slot_sz;
+        const std::size_t q2_off_a = q3_off_a + q3_slot_sz;
+        pack_q3(q3_off_a);
+        pack_q2(q2_off_a);
+
+        Buffer arena_d(arena_h.size());
+        arena_d.host_to_device(arena_h.data(), arena_h.size());
+        const std::uint64_t ab = reinterpret_cast<std::uint64_t>(arena_d.data());
+        const std::uint64_t shb = ab + 2 * q4_slot_sz;
+        const std::uint64_t q3_base = ab + q3_off_a;
+        const std::uint64_t q2_base = ab + q2_off_a;
+
+        std::vector<std::uint32_t> slot_tab = {0u, 1u, 0x40000000u | 0u, 0x20000000u | 0u};
+        std::vector<float> rlogits(M * n_exp);
+        for (int t = 0; t < M; ++t) {
+            rlogits[t * n_exp + (t % 4)] = 5.0f;
+            rlogits[t * n_exp + ((t + 1) % 4)] = 4.0f;
+            rlogits[t * n_exp + ((t + 2) % 4)] = -2.0f;
+            rlogits[t * n_exp + ((t + 3) % 4)] = -3.0f;
+        }
+        std::vector<float> xf(M * embd), gate_inp(embd), inject(M * hc), res_init(M * hc * embd);
+        std::vector<std::uint16_t> xh(M * embd);
+        for (std::size_t i = 0; i < xf.size(); ++i) { xh[i] = f32_to_fp16_bits(nd(rng) * 0.5f); xf[i] = fp16_bits_to_f32(xh[i]); }
+        for (auto& v : gate_inp) v = nd(rng) * 0.3f;
+        for (auto& v : inject) v = 0.25f + 0.05f * nd(rng);
+        for (auto& v : res_init) v = nd(rng) * 0.1f;
+
+        Buffer rld(rlogits.size() * 4), std_tab(slot_tab.size() * 4), xd(xh.size() * 2), xfd(xf.size() * 4);
+        Buffer gid(gate_inp.size() * 4), injd(inject.size() * 4);
+        rld.host_to_device(rlogits.data(), rld.size());
+        std_tab.host_to_device(slot_tab.data(), std_tab.size());
+        xd.host_to_device(xh.data(), xd.size());
+        xfd.host_to_device(xf.data(), xfd.size());
+        gid.host_to_device(gate_inp.data(), gid.size());
+        injd.host_to_device(inject.data(), injd.size());
+
+        const std::size_t max_u = M * n_used + 1;
+        Buffer v_desc(max_u * 16 * 4), v_mask(max_u * 4), v_w(max_u * 8 * 4), v_meta(16);
+        Buffer v_sel(M * n_used * 4), v_mt(max_u * 4), v_mi(max_u * 4), v_mw(max_u * 4), v_res(res_init.size() * 4);
+        v_res.host_to_device(res_init.data(), v_res.size());
+        kernel_moe_router_topk_verify_desc(
+            static_cast<const float*>(rld.data()), static_cast<const std::uint32_t*>(std_tab.data()),
+            static_cast<const float*>(xfd.data()), static_cast<const float*>(gid.data()),
+            static_cast<std::uint32_t*>(v_desc.data()), static_cast<std::uint32_t*>(v_mask.data()),
+            static_cast<float*>(v_w.data()), static_cast<std::uint32_t*>(v_meta.data()),
+            static_cast<std::uint32_t*>(v_sel.data()), static_cast<std::uint32_t*>(v_mt.data()),
+            static_cast<std::uint32_t*>(v_mi.data()), static_cast<float*>(v_mw.data()),
+            ab, 0ull, 0ull, q4_slot_sz, 0ull,
+            0ull, q4_g_pb, q4_u_off, q4_u_pb, q4_d_off, q4_d_pb,
+            shb, shb + q4_g_pb, shb + q4_u_off, shb + q4_u_off + q4_u_pb, shb + q4_d_off, shb + q4_d_off + q4_d_pb,
+            0.0f, 0, M, n_exp, n_used, static_cast<int>(embd), nullptr, nullptr,
+            q3_base, q3_slot_sz, 0ull, q3_g_pb, q3_u_off, q3_u_pb, q3_d_off, q3_d_pb,
+            q2_base, q2_slot_sz, 0ull, q2_g_pb, q2_u_off, q2_u_pb, q2_d_off, q2_d_pb);
+        kernel_moe_verify_batch_hc_f16(
+            static_cast<const std::uint16_t*>(xd.data()), static_cast<const std::uint32_t*>(v_desc.data()),
+            static_cast<const std::uint32_t*>(v_mask.data()), static_cast<const float*>(v_w.data()),
+            static_cast<const std::uint32_t*>(v_meta.data()), static_cast<float*>(v_res.data()),
+            static_cast<const float*>(injd.data()), M, max_u, embd, ffn, hc);
+        get_sycl_queue().wait();
+        std::vector<float> got(res_init.size());
+        v_res.device_to_host(got.data(), got.size() * 4);
+
+        float max_e = 0.0f;
+        Buffer s_desc(16 * 16 * 4), s_meta(16), s_sel(16 * 4), s_mi(16 * 4), s_mw(16 * 4), s_res(hc * embd * 4);
+        for (int t = 0; t < M; ++t) {
+            s_res.host_to_device(res_init.data() + t * hc * embd, hc * embd * 4);
+            kernel_moe_router_topk_desc(
+                static_cast<const float*>(rld.data()) + t * n_exp,
+                static_cast<const std::uint32_t*>(std_tab.data()),
+                static_cast<const float*>(xfd.data()) + t * embd,
+                static_cast<const float*>(gid.data()),
+                static_cast<std::uint32_t*>(s_desc.data()), static_cast<std::uint32_t*>(s_meta.data()),
+                static_cast<std::uint32_t*>(s_sel.data()), static_cast<std::uint32_t*>(s_mi.data()),
+                static_cast<float*>(s_mw.data()),
+                ab, 0ull, 0ull, q4_slot_sz, 0ull,
+                0ull, q4_g_pb, q4_u_off, q4_u_pb, q4_d_off, q4_d_pb,
+                shb, shb + q4_g_pb, shb + q4_u_off, shb + q4_u_off + q4_u_pb, shb + q4_d_off, shb + q4_d_off + q4_d_pb,
+                0.0f, 0, n_exp, n_used, static_cast<int>(embd), nullptr, nullptr,
+                q3_base, q3_slot_sz, 0ull, q3_g_pb, q3_u_off, q3_u_pb, q3_d_off, q3_d_pb,
+                q2_base, q2_slot_sz, 0ull, q2_g_pb, q2_u_off, q2_u_pb, q2_d_off, q2_d_pb);
+            kernel_moe_bmg_q4_f16_dyn_hc(
+                static_cast<const std::uint16_t*>(xd.data()) + t * embd, nullptr,
+                static_cast<const std::uint32_t*>(s_desc.data()),
+                static_cast<const std::uint32_t*>(s_meta.data()),
+                static_cast<float*>(s_res.data()),
+                static_cast<const float*>(injd.data()) + t * hc,
+                n_used + 1, embd, ffn, hc);
+            get_sycl_queue().wait();
+            std::vector<float> ref_t(hc * embd);
+            s_res.device_to_host(ref_t.data(), ref_t.size() * 4);
+            for (std::size_t i = 0; i < ref_t.size(); ++i) {
+                max_e = std::max(max_e, std::fabs(got[t * hc * embd + i] - ref_t[i]));
+            }
+        }
+        std::cout << "  [verify MoE M=8 mixed Q4+Q3+Q2] max_abs_err=" << max_e << "\n";
+        BM_CHECK(max_e < 2e-3f);
+    }
+
+    // 4) M=8 QSA FlashDecoding Q8 parity (n_heads=16, n_kv=2, hd=256 crossing Bq=4 -> n_tb=2)
+    {
+        const int M = 8, n_heads = 16, n_kv = 2, hd = 256;
+        const std::size_t pos0 = 64;
+        const std::size_t max_tok = pos0 + static_cast<std::size_t>(M) + 8u;
+        const std::size_t q_dim = static_cast<std::size_t>(n_heads) * hd;
+        const std::size_t kv_dim = static_cast<std::size_t>(n_kv) * hd;
+        const std::size_t ng = (static_cast<std::size_t>(hd) + 63u) / 64u;
+        const std::size_t sc_pt = static_cast<std::size_t>(n_kv) * ng;
+
+        std::vector<float> k_pre(pos0 * kv_dim), v_pre(pos0 * kv_dim);
+        std::vector<float> q_in(M * q_dim), k_new(M * kv_dim), v_new(M * kv_dim), gate(M * q_dim);
+        for (auto& v : k_pre) v = nd(rng) * 0.6f;
+        for (auto& v : v_pre) v = nd(rng) * 0.6f;
+        for (auto& v : q_in) v = nd(rng) * 0.6f;
+        for (auto& v : k_new) v = nd(rng) * 0.6f;
+        for (auto& v : v_new) v = nd(rng) * 0.6f;
+        for (auto& v : gate) v = nd(rng) * 0.5f;
+
+        Buffer kc(max_tok * kv_dim), vc(max_tok * kv_dim);
+        Buffer ks(max_tok * sc_pt * 2), vs(max_tok * sc_pt * 2);
+        Buffer k_f32(max_tok * kv_dim * 4), v_f32(max_tok * kv_dim * 4);
+        Buffer kp_d(k_pre.size() * 4), vp_d(v_pre.size() * 4);
+        Buffer qp_d(pos0 * q_dim * 4), gp_d(pos0 * q_dim * 4), op_d(pos0 * q_dim * 2);
+        std::vector<float> qp(pos0 * q_dim, 0.1f), gp(pos0 * q_dim, 0.0f);
+        kp_d.host_to_device(k_pre.data(), kp_d.size());
+        vp_d.host_to_device(v_pre.data(), vp_d.size());
+        qp_d.host_to_device(qp.data(), qp_d.size());
+        gp_d.host_to_device(gp.data(), gp_d.size());
+        kernel_qsa_attention_batch_q8(static_cast<std::int8_t*>(kc.data()), static_cast<std::int8_t*>(vc.data()),
+                                      static_cast<std::uint16_t*>(ks.data()), static_cast<std::uint16_t*>(vs.data()),
+                                      max_tok, static_cast<const float*>(qp_d.data()),
+                                      static_cast<const float*>(kp_d.data()), static_cast<const float*>(vp_d.data()),
+                                      static_cast<const float*>(gp_d.data()), nullptr,
+                                      static_cast<std::uint16_t*>(op_d.data()),
+                                      static_cast<int>(pos0), 0, n_heads, n_kv, hd);
+        kernel_qsa_attention_batch_f32(static_cast<float*>(k_f32.data()), static_cast<float*>(v_f32.data()),
+                                       max_tok, static_cast<const float*>(qp_d.data()),
+                                       static_cast<const float*>(kp_d.data()), static_cast<const float*>(vp_d.data()),
+                                       static_cast<const float*>(gp_d.data()), nullptr,
+                                       static_cast<std::uint16_t*>(op_d.data()),
+                                       static_cast<int>(pos0), 0, n_heads, n_kv, hd);
+
+        Buffer q_d(q_in.size() * 4), k_d(k_new.size() * 4), v_d(v_new.size() * 4), g_d(gate.size() * 4);
+        Buffer o_q8_d(M * q_dim * 2), o_f32_d(M * q_dim * 2);
+        q_d.host_to_device(q_in.data(), q_d.size());
+        k_d.host_to_device(k_new.data(), k_d.size());
+        v_d.host_to_device(v_new.data(), v_d.size());
+        g_d.host_to_device(gate.data(), g_d.size());
+        kernel_qsa_attention_batch_q8(static_cast<std::int8_t*>(kc.data()), static_cast<std::int8_t*>(vc.data()),
+                                      static_cast<std::uint16_t*>(ks.data()), static_cast<std::uint16_t*>(vs.data()),
+                                      max_tok, static_cast<const float*>(q_d.data()),
+                                      static_cast<const float*>(k_d.data()), static_cast<const float*>(v_d.data()),
+                                      static_cast<const float*>(g_d.data()), nullptr,
+                                      static_cast<std::uint16_t*>(o_q8_d.data()),
+                                      M, pos0, n_heads, n_kv, hd);
+        kernel_qsa_attention_batch_f32(static_cast<float*>(k_f32.data()), static_cast<float*>(v_f32.data()),
+                                       max_tok, static_cast<const float*>(q_d.data()),
+                                       static_cast<const float*>(k_d.data()), static_cast<const float*>(v_d.data()),
+                                       static_cast<const float*>(g_d.data()), nullptr,
+                                       static_cast<std::uint16_t*>(o_f32_d.data()),
+                                       M, pos0, n_heads, n_kv, hd);
+        get_sycl_queue().wait();
+        std::vector<std::uint16_t> o_q8_h(M * q_dim), o_f32_h(M * q_dim);
+        o_q8_d.device_to_host(o_q8_h.data(), o_q8_h.size() * 2);
+        o_f32_d.device_to_host(o_f32_h.data(), o_f32_h.size() * 2);
+        auto to_f32 = [](const std::vector<std::uint16_t>& h) {
+            std::vector<float> f(h.size());
+            for (std::size_t i = 0; i < h.size(); ++i) f[i] = fp16_bits_to_f32(h[i]);
+            return f;
+        };
+        auto o_q8 = to_f32(o_q8_h);
+        auto o_f32 = to_f32(o_f32_h);
+        double max_abs = 0.0, dot_c = 0.0, na = 0.0, nb = 0.0;
+        for (std::size_t i = 0; i < o_q8.size(); ++i) {
+            max_abs = std::max(max_abs, static_cast<double>(std::fabs(o_q8[i] - o_f32[i])));
+            dot_c += static_cast<double>(o_q8[i]) * static_cast<double>(o_f32[i]);
+            na += static_cast<double>(o_q8[i]) * static_cast<double>(o_q8[i]);
+            nb += static_cast<double>(o_f32[i]) * static_cast<double>(o_f32[i]);
+        }
+        const double cs = dot_c / std::sqrt(na * nb);
+        std::cout << "  [QSA FlashDecode Q8 M=8 n_tb=2] cos=" << cs << " max_abs=" << max_abs << "\n";
+        BM_CHECK(cs > 0.9999 && max_abs < 5e-3);
+    }
+}
 #endif
 
 } // namespace
@@ -2417,6 +2788,7 @@ int main() {
         test_qwen4_bmg_q3_moe_and_unpack();
         test_qwen4_verify_w4a8_and_moe();
         test_qwen4_spec_lossless_and_rollback();
+        test_dflash_top16_and_m8_verify();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;

@@ -774,4 +774,56 @@ void kernel_sample_top64_f32(const float* logits, const std::uint32_t* bitmask_w
                              std::size_t bitmask_words_n, float* out_val64,
                              std::int32_t* out_idx64, std::size_t vocab);
 
+// ----- Track C: DFlash-2 (Sagittarius-A) drafter kernels -----
+void kernel_zero_f32(float* dst, std::size_t n);
+// Mean across hc residual streams: out[m, d] = (1/hc) * sum_s res_hc[(m*hc+s)*embd + d].
+void kernel_hc_stream_mean_f32(const float* res_hc, float* out, int M, int hc, int embd);
+// Same, writing into a ring buffer dst_ring[slot, d] at slot (pos0+m) % ring_cap.
+// If pos_dev != nullptr, per-row position is read from *pos_dev (for command_graph replay).
+void kernel_hc_stream_mean_ring_f32(const float* res_hc, float* dst_ring, int pos0,
+                                    const std::int64_t* pos_dev, int M, int hc, int embd,
+                                    int ring_cap);
+
+// Grouped dynamic 2-tap causal conv over a block [B, H] (rows p=0..B-1 within block).
+void kernel_dflash_gconv_f32(const float* x, const float* dyn_coeff, const float* base,
+                             const float* add_residual, const float* norm_w, float* norm_out,
+                             float* y_out, int B, int H, int group_size, int side, float eps);
+
+// Per-head Q/K RMSNorm + full 128-dim NeoX RoPE + V copy (separate q/k/v projections).
+// q_in: [B, Hq, 128]; k_in/v_in: [B, Hkv, 128].
+void kernel_dflash_qkv_norm_rope_f32(const float* q_in, const float* k_in, const float* v_in,
+                                     const float* q_norm_w, const float* k_norm_w,
+                                     const float* inv_freq, float* q_out, float* kb_out,
+                                     float* vb_out, int anchor_pos, int B, int Hq, int Hkv,
+                                     float eps, const std::int64_t* anchor_pos_dev = nullptr);
+
+// Context K/V norm+rope+ring store: k_in/v_in [M, Hkv*128] -> ring[pos % ring_cap, Hkv, 128].
+// If pos_dev != nullptr, positions start at *pos_dev (for command_graph replay).
+void kernel_dflash_ctx_kv_store_f32(const float* k_in, const float* v_in,
+                                    const float* k_norm_w, const float* inv_freq,
+                                    float* k_ring, float* v_ring,
+                                    int pos0, int M, int Hkv, int ring_cap, float eps,
+                                    const std::int64_t* pos_dev = nullptr);
+
+// Gather 5 taps for rows [start_pos, start_pos+m) from tap buffers.
+// tap_src: either contiguous [n_taps, ring_cap, H] (ring_mode=1) or [n_taps, max_rows, H] (ring_mode=0).
+// Output dst: [m, n_taps * H] (tap-major per row).
+void kernel_dflash_gather_taps_f32(const float* tap_src, float* dst, int start_pos, int m,
+                                   int n_taps, int H, int ring_cap, int max_rows,
+                                   int ring_mode);
+
+// Top-16 values + indices per row over [rows, vocab] FP32 logits (values descending, ties lower id).
+void kernel_dflash_top16_f32(const float* logits, float* out_vals, std::int32_t* out_ids,
+                             int rows, std::size_t vocab);
+
+// Block causal GQA attention over context ring [ring_cap, Hkv, 128] + block K/V [B, Hkv, 128].
+// Query row b at position anchor_pos+b attends to context positions
+// q in [max(0, anchor_pos+b-(window-1)), anchor_pos-1] and block keys j=0..b.
+// q_in: [B, Hq, 128] -> out: [B, Hq, 128].
+void kernel_dflash_attn_f32(const float* q_in, const float* k_ring, const float* v_ring,
+                            const float* k_blk, const float* v_blk, float* out,
+                            int anchor_pos, int B, int Hq, int Hkv,
+                            int window, int ring_cap, float scale,
+                            const std::int64_t* anchor_pos_dev = nullptr);
+
 } // namespace battlemage

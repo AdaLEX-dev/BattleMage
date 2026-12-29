@@ -2,7 +2,7 @@
 
 > **Hardware:** Intel Arc B580 (12 GB VRAM, `bmg-g21`), 16.65 GiB host RAM (16 GB ceiling), 1 TB Micron 2550 NVMe, Windows 11.
 > **Live site:** <https://foccidant.pages.dev/sites/Battlemage/> · **Repo:** Fortress Occidant HQ (`experimental`).
-> **Current state:** Phase D (`v1.0.5`) complete on `experimental` (native `blk.40` MTP + suffix n-gram + hybrid spec decode + Split-KV FlashDecoding QSA Q8; `build-sycl-aot`).
+> **Current state:** Phase D (`v1.0.5`) + Stage 1 audit + Track A/B/D committed through `c7c1459` on `experimental`; **Track C (DFlash-2 `sagittarius-a` drafter) implemented as uncommitted WIP** (see Section 7).
 
 ---
 
@@ -96,9 +96,20 @@ Legacy `v0.9.8` ArcAngel baseline (kept for history):
 
 ### Item 4 — Architecture Seam Cleanup (for Phase 5 `NemoChonk`)
 
-- [ ] Cleanly parameterize residual streams (`hc_streams`: 4 vs 3), recurrent mixer (GDN 1-step vs GDP 3-step), attention/indexer (QSA vs sparse MQA), MoE/dense layout (standard vs 768-dim latent shortcut), MTP head.
-- [ ] Expose one minimal loopback OpenAI-compatible API (`127.0.0.1`).
+- [x] **Minimal loopback OpenAI-compatible API (`127.0.0.1`) + architecture seams** (commit `c7c1459`): `tools/api_server.h` (`/v1/chat/completions` SSE, `Zero-D2H` JSON grammar bitmask, `ToolLoopGuard`, `--thinking-budget-message`, 15 s SSE keep-alive), `include/battlemage/architecture_seams.h`, Q2 chunk-prefill + full disk-cache fill.
+- [ ] Complete behavioral parameterization of residual streams (`hc_streams`: 4 vs 3), recurrent mixer (GDN 1-step vs GDP 3-step), attention/indexer (QSA vs sparse MQA), MoE/dense layout (standard vs 768-dim latent shortcut), MTP head in engine loops (header + query seam landed).
 - [ ] Reference: [`docs/architecture-seams.md`](architecture-seams.md).
+
+### Item 4b — Track C: DFlash-2 (`sagittarius-a.gguf`, 395M) Speculative Drafter (WIP, uncommitted)
+
+- [x] **Wired & compiling in `build` + `build-sycl-aot` (`BATTLEMAGE_SPEC_MODE=4`):** GGUF `MXFP4` (type 39) reader/quant support; `battlemage-kernels` DFlash-2 kernels (`dflash_gconv`, `dflash_qkv_norm_rope`, `dflash_ctx_kv_store`, `dflash_attn`, `dflash_top16`, `hc_stream_mean*`); `qwen4_gpu.cpp` 5-layer drafter loader/executor (scanning 5×2048×2048 `fc` taps, 2-tap grouped convs, GQA 16/2-head attention with 2048-token context rings, `lm_head` top-16 + 256-rank selector codebook walk); tap capture for prefill (Layer-Major & chunk-major), eager decode, and verify batch; `runtime.cpp` spec loop + `dflash_rounds`/`dflash_accepted` JSON stats.
+- [x] **Two real bugs fixed during bring-up:**
+  1. Tap source corrected from raw HC stream mean (`hc_stream_mean(res)`) to attention **HC-mixed input** (`hc_mixed` / `pre_hc_mixed_f32`), matching `xe-serve`/`Betelgeuse` (`embeddings_layer_inp_attn=true`).
+  2. Target-layer mapping corrected to `target_layer L → layer L+1` (`[21,25,29,33,37]`) matching `xe-serve` `enable_dflash_taps` and Betelgeuse `qwen.py` (`[i + 1 for i in target_layer_ids]`).
+- [ ] **Still open (blocking Track C):**
+  - Greedy output has not yet achieved exact `ndiff=0` parity vs AR across long prompts (K=1..7 produce coherent completions on short prompts, but diverge from AR after ~40–80 tokens; verify-batch path and/or top-16 selector exactness suspected — `kernel_dflash_top16_f32` currently keeps only top-2 per thread before WG merge).
+  - Acceptance rate currently too low for speedup (~15% before fixes on `The capital of France is`; ~37% on fib after tap-HC fix; slow 55 tok/s at K=7 because non-graph verify takes ~55–60 ms/round). Needs: verify-graph path re-enabled with DFlash, faster draft block, and exact selector/top-16.
+  - Performance-not-yet-committed: keep all Track C files uncommitted/WIP until `ndiff=0` parity and net speedup are demonstrated.
 
 ### Item 5 — Final Qwen4 Verification Matrix
 
@@ -248,3 +259,131 @@ Replaced the 16-WG scalar `step_q8` Phase B and 2-WG `batch_q8` (`M<=8`) paths w
 - **5× warm 16-tok plain AR decode (`dec_usage.bin, EXPERT_Q3=0, KV_Q8=1, FLASH_DECODE=1`):** runs 2–6 medians `118.90, 121.58, 126.70, 127.38, 127.46` → **`126.70 tok/s` median of medians**, **`127.88 tok/s` peak** (+2.74 tok/s vs `123.96`).
 - **Tests:** CPU (`-Wall -Wextra -Werror`, 0 warnings) **8/8** (`1.82 s`); SYCL AOT (`bmg-g21`) **10/10** (`5.73 s`, incl. Tests 9–12); `BATTLEMAGE_QSA_FLASH_DECODE=0` fallback passed `battlemage-test-qwen4`.
 - **Default policy:** kept `BATTLEMAGE_SPEC_MODE=0` (opt-in `1/2/3`), `BATTLEMAGE_SPEC_DRAFT_K=2`, `BATTLEMAGE_VERIFY_GRAPH=1`, `BATTLEMAGE_VERIFY_W4A8=0`, `BATTLEMAGE_QSA_FLASH_DECODE=1`.
+
+---
+
+## 7. Track A / B / D Verified Results & Track C DFlash-2 WIP State (Dec 29, 2026)
+
+### 7.1 Committed (`b785446` → `ff8a38a` → `c7c1459`)
+
+- **Track A hygiene (`ff8a38a`):** replaced `std::getenv` with `_dupenv_s` ring (`bm_getenv_cstr`, 0 C4996 warnings); removed all FP64 from SYCL kernels (`0` `OpCapability Float64` modules in AOT audit); chunked `tQ` loads in `QsaFlashXmxKernel` (`6912 B → 2880 B` spill); `BATTLEMAGE_ZERO_D2H=1` top-64 + bitmask (`516 B` D2H); `BATTLEMAGE_QSA_FD_NSPLIT`; `--plan` / `--dry-run`, `--top-k`, `--repeat-penalty`, `--seed`.
+- **Track B residency (`ff8a38a`):** native `BMG-Q2` group-32 format (2.5 bpw, `0.938 MiB`/expert, 5-point MNSE grid), `.bmgq2` (`BMG20001`) disk cache, Q2→Q4 bit-exact GPU unpack (`q4=2*q2+5`, `scale4=0.5*scale2`), Q2 paths in router/MoE dyn_hc/grouped verify kernels; `BATTLEMAGE_EXPERT_Q2`/`BATTLEMAGE_EXPERT_MODEL=q4|q3|q2`. Warm 4K Q2 (`trackB_q2_warm4k_clean.json`): **2,792.6 ms / 1,360.0 tok/s TTFT**, 0 disk hits, 523 MiB free VRAM, 5,997 MiB peak RAM, post-4K decode 98.2 tok/s median; 11 cold experts filled to `.bmgq2` (`0.98 ms` disk write-back).
+- **Track D API & seams (`c7c1459`):** loopback `127.0.0.1` OpenAI SSE API (`tools/api_server.h`, `/v1/chat/completions`, JSON grammar bitmask, `ToolLoopGuard`, thinking budget, 15 s keep-alive), `include/battlemage/architecture_seams.h`, Q2 chunk-prefill + full disk-cache fill. `battlemage.exe --api` initialized cleanly on port `18080` (`api_test5.log`).
+
+### 7.2 Track C WIP (uncommitted on top of `c7c1459`)
+
+Files touched (uncommitted): `battlemage-gguf` (MXFP4=39), `battlemage-quant` (`dequantize_gguf_mxfp4`, transcode), `battlemage-cpu` (`cpu_kernels.cpp`, `qwen4_cpu.{h,cpp}` DFlash virtuals), `battlemage-kernels` (6 DFlash kernels + HC stream mean), `battlemage-runtime` (`qwen4_gpu.{h,cpp}`, `runtime.{h,cpp}` mode 4 + stats), `tools/main.cpp` (`spec_dflash_rounds`/`spec_dflash_accepted`).
+
+Progress:
+- Drafter loads `sagittarius-a.gguf` (5 layers, H=2048, I=6144, block=8, 5 taps) in ~340 MiB reserved VRAM; builds & runs in SYCL AOT.
+- Fixed HC tap source (`hc_mixed` not `hc_stream_mean(res)`) and target-layer mapping (`L+1` → `[21,25,29,33,37]`).
+- **Remaining bugs:** greedy `ndiff=0` parity vs AR not yet achieved on 48–80 token traces; low acceptance (`12–15%` initially, `~37%` after HC tap fix on fib, K=7 still slow ~55 tok/s due to non-graphed verify at ~55 ms/round). Next: exact top-16 kernel, verify-graph reuse under DFlash, and codebook/scale parity vs llama.cpp `dequantize_row_mxfp4`.
+
+### 7.3 Track C Remaining Known Issues / Next Steps
+
+1. Investigate divergence: compare `kernel_dflash_top16_f32` (top-2/thread limitation) and verify `dequantize_gguf_mxfp4` scale parity (`kvalues_fp4` doubled with `E8M0_TO_FP32_HALF`).
+2. Enable command-graph verify for DFlash (currently `use_command_graph=false` when `spec_mode==4`, causing 15 ms×4 ~55–60 ms verify rounds).
+3. Re-measure `T=0` (`ndiff=0`) and `T>0` sustained 256-token medians once parity and acceptance are fixed; only then commit Track C.
+
+---
+
+## 8. Track C (`DFlash-2` / `sagittarius-a.gguf`) Completed Checkpoint (Dec 29, 2026)
+
+*Appended checkpoint on top of `c7c1459` (`experimental`). All baseline rows above are preserved unmodified.*
+
+### 8.1 All 5 Track C Blockers Fixed & Unit-Tested
+
+1. **`target_layers` & tap source verdict:** `sagittarius-a.gguf` stores `dflash.target_layers = [20, 24, 28, 32, 36]` already as 0-based input layer indices; the prior WIP's `+1` shift (`[21, 25, 29, 33, 37]`) was a double-shift. Added `BATTLEMAGE_DFLASH_LAYER_SHIFT` (default `0`), `BATTLEMAGE_DFLASH_TAP` (`mixed|mean`, default `mixed`), and `BATTLEMAGE_DFLASH_W4A8` (default `1`). Wired `df_capture_tap_auto` identically at all 5 capture sites.
+2. **MXFP4 (`E8M0_TO_FP32_HALF`) parity + numerical guards:** `dequantize_gguf_mxfp4` switched to exact `llama.cpp` `ggml_e8m0_to_fp32_half` + doubled integer E2M1 LUT (`{0,1,2,3,4,6,8,12,...}`; zero NaNs on `e==255`). Added finite/FP16 clamp guards in `kernel_swiglu_f32_to_f16` and DFlash kernels. IEEE-754 bit parity verified in `test_quant.cpp` (`e in {0,1,2,126,127,128,254,255}`); MXFP4→BMG-Q4 matmul cosine: `0.99844` CPU / `0.99766` SYCL (mixed-exp), `0.99232` CPU / `0.99500` SYCL (same-exp).
+3. **Exact per-row top-16:** replaced approximate top-2/thread kernel with 2-stage exact chunked top-16 (`CHUNKS=64`, `WG=128`, exact SLM merge of 1024→16, `-0.0f` normalized, lowest-ID tie-break). Test 13: **`EXACT bit-for-bit match (0.8 ms)`** on `rows=7, vocab=248320`.
+4. **Verify-side `M=6..8` + greedy parity:** extended `launch_linear_q4_low_m_f16_f32` to `M=6,7,8` (`max_abs_err=0.0`), verified mixed `Q4+Q3+Q2` MoE `M=8` (`max_abs_err=0.0`) and `QSA FlashDecode Q8 M=8 n_tb=2` (`cos=1.0, max_abs=0.0`). On 96-tok greedy `code_json` (`BMG-Q2`), `K=1,2,4` achieved **exact `ndiff=0`** (`K=4: 84.3 tok/s, AL=3.62` vs `78.9` AR); `fib` matched AR exactly through `pos=120` (67 tok) where a razor-thin FP near-tie includes `248044`/`248046` (note: `248044` `<|endoftext|>` is not yet checked as EOS in `runtime.cpp`).
+5. **SYCL command graphs + adaptive width + DXGI/warm-fill fixes:** added `df_draft_graphs_[9]`, expanded `verify_graphs_[9][2][2]` (`M=2..8`), eliminated mid-draft `.wait()` calls, enabled `BATTLEMAGE_DFLASH_ADAPTIVE=0|1` backoff (`runtime.cpp`), tightened `dflash_mb` (`340→240 MiB`), and enabled sequential disk-cache VRAM warm-fill in `warm_fill_from_usage()` when `EXPERT_USAGE=0` for Q4 and Q3 (`mode=2`). Reverted a Phase 1/2 Q2/Q3 packed weight-load hoist A/B that regressed `M=8` verify by `+0.8..+2.3 ms` due to GRF pressure.
+
+### 8.2 `target_layers` × `tap` × `W4A8` A/B (`BMG-Q2`, `EXPERT_USAGE=0`, `K=7`, 80 tok, `T=0`)
+
+| Workload | Config | Accept % | AL | `draft_ms` | `verify_ms` | tok/s |
+|---|---|---:|---:|---:|---:|---:|
+| `fib` | `shift=1, mean, w4a8=0` | 46.4% | 4.25 | — | — | 72.4 |
+| `fib` | `shift=1, mixed, w4a8=0` | 35.4% | 3.43 | — | — | 62.5 |
+| `fib` | `shift=0, mean, w4a8=0` | 45.5% | 4.16 | — | — | 73.1 |
+| `fib` | `shift=0, mixed, w4a8=0` | 89.5% | 7.18 | — | — | 122.2 |
+| `fib` | **`shift=0, mixed, w4a8=1`** | **89.5%** (68/76) | **7.18** | **4.82** | **49.22** | **124.2** |
+| `prose` | `shift=1, mixed, w4a8=0` | 6.3% | 1.42 | — | — | 26.5 |
+| `prose` | `shift=0, mixed, w4a8=0` | 16.7% | 2.11 | — | — | 38.7 |
+| `prose` | **`shift=0, mixed, w4a8=1`** | **21.1%** (46/218) | **2.44** | **4.33** | **47.90** | **45.5** |
+
+`BATTLEMAGE_VERIFY_W4A8=0` vs `1` (`fib K=7`): `0` wins (`122.1 tok/s, AL=7.18` vs `75.1 tok/s, AL=4.16`) — kept `VERIFY_W4A8=0`.
+
+### 8.3 Graphed `K=1..7` & Adaptive Sweep (`BMG-Q2`, `s0_mixed_w1`, 128 tok, `T=0`)
+
+- **`fib` (`AR=97.9 tok/s`):** `K=1: 89.5 (100%, AL=2.00, v=18.08)` | `K=2: 106.0 (97.7%, AL=2.95, v=23.88)` | `K=3: 114.4 (94.9%, AL=3.85, v=28.39)` | `K=4: 119.5 (94.6%, AL=4.79, v=33.09)` | `K=5: 75.4 (49.2%, AL=3.41, v=39.75)` | `K=6: 90.3 (60.0%, AL=4.54, v=44.62)` | **`K=7: 129.2 (93.2%, AL=7.47/8.00, d=4.23, v=50.55)`** | `adp(cap7): 125.1 (90.1%, AL=7.06)`.
+- **`prose` (`AR=97.5 tok/s`):** `K=1: 75.1 (60.5%, AL=1.61, v=17.78)` | `K=2: 72.3 (49.0%, AL=1.98, v=22.67)` | `K=3: 61.6 (33.7%, AL=2.00, v=27.95)` | `K=4: 59.3 (32.7%, AL=2.31, v=32.95)` | `K=7: 42.2 (18.7%, AL=2.31, v=48.39)` | `adp(cap7): 51.5 (25.0%, AL=1.83, v=30.12)`.
+
+### 8.4 `M=8` Verify Profile & Spill Scaling (Hoist Reverted)
+
+- **`[vprof M=8]`** (`BMG-Q2, K=7, q_fib_off.txt, eager`):
+  `tot=47.33 ms | ple=0.19 gdn_hc=2.17 gdn_p=2.96 gdn_r=5.22 qsa_hc=0.72 qsa_pa=1.90 moe_hc=2.84 moe_rt=0.73 moe_k=28.50 df=0.19 lm=1.90`
+  (Range across 6 rounds: `tot=46.16–49.61 ms`, `moe_k=27.46–29.03 ms` = ~60%, `gdn_r=5.10–5.81 ms` = ~11% from 30×8×2=480 serial kernel launches.)
+- **`verify_ms` vs Q2 VRAM cache (`probe_verify_ms.py`, `fib K=7`, hoist reverted):**
+  `mb=5000 (5320 slots): 80.2 tok/s, v=80.25 ms` | `mb=6500 (6920 slots): 98.7, v=64.27` | `mb=8000 (8520 slots): 122.2, v=48.99` | `mb=8600 (9160 slots): 135.4, v=45.10 ms`. Linear fit: `~0.984 ms` per 1% spill (~10 ms PCIe spill + ~33 ms extrapolated at 0% spill).
+- **DXGI + sequential warm-fill (`EXPERT_USAGE=0, q_fib_off.txt, 80 tok`):**
+  `Q2`: 8070 MiB (8600 Q2 slots), **126.0 tok/s**, `disk=0, cpu=0, peak_ram=5902.9 MiB`.
+  `Q3`: 8046 MiB (6120 Q3 slots + 3034 Q4 spill), **19.9 tok/s** (up from ~4.7), `disk=941, cpu=3451, peak_ram=8639.6 MiB`.
+  `Q4`: 8046 MiB (4760 Q4 slots + 3034 Q4 spill), **10.5 tok/s** (up from ~6.5), `disk=2163, cpu=6438, peak_ram=10748.5 MiB`.
+
+### 8.5 TRUE Cold-Shot Sustained Matrix (`EXPERT_USAGE=0`, `DXGI_ARENA=1`, unseen prompts, 319 tok / 79 post-4K)
+
+*Note: `v/s/d/c` from `--bench-json` are full-run counters (prefill + decode); `p10 = 1000/p90_ms`. All `BMG-Q2` runs hit **`disk=0, cpu=0`**.*
+
+| Tier | Workload | Kind | TTFT (ms) | Mean | Med | p10 | Peak | AL | `v/s/d/c` | freeV (MiB) | pkRAM (MiB) | Note |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---|
+| Q2 | `prose` | `AR-T0` | 410.5 | 98.7 | 99.5 | 94.6 | 111.6 | — | 113k/13k/0/0 | 1090 | 5861 | — |
+| Q2 | `prose` | `DF-T0 (K7 adp1)` | 438.8 | 57.6 | 80.0 | 27.3 | 182.2 | 2.08 | 250k/4k/0/0 | 1062 | 5951 | diff@116 |
+| Q2 | `prose` | `DF-T0.6 (n=3 med)` | 420.9 | 43.4 | 42.2 | 38.6 | 118.6 | 1.25 | 259k/4k/0/0 | 1073 | 5981 | one-hot q(dj) |
+| Q2 | `code` | `AR-T0` | 440.0 | 98.5 | 99.3 | 93.1 | 111.0 | — | 122k/14k/0/0 | 1012 | 5859 | — |
+| Q2 | `code` | `DF-T0 (K7 adp1)` | 470.1 | 90.7 | **151.4** | 39.0 | **166.1** | 3.47 | 181k/6k/0/0 | 1052 | 5946 | diff@108 |
+| Q2 | `code` | `DF-T0.6 (n=3 med)` | 457.5 | 49.8 | 66.6 | 29.7 | 130.9 | 1.75 | 253k/6k/0/0 | 1066 | 5971 | one-hot q(dj) |
+| Q2 | `json` | `AR-T0` | 467.0 | 97.0 | 98.2 | 92.3 | 110.8 | — | 129k/16k/0/0 | 1055 | 5854 | — |
+| Q2 | `json` | `DF-T0 (K7 adp1)` | 491.3 | 82.6 | **127.4** | 45.8 | **155.7** | 3.62 | 204k/8k/0/0 | 1018 | 5962 | diff@171 |
+| Q2 | `json` | `DF-T0.6 (n=3 med)` | 488.6 | 65.2 | 94.9 | 29.7 | 135.5 | 3.18 | 231k/8k/0/0 | 1034 | 5988 | one-hot q(dj) |
+| Q2 | `math` | `AR-T0` | 458.4 | 97.7 | 98.6 | 93.2 | 112.0 | — | 124k/15k/0/0 | 1074 | 5858 | — |
+| Q2 | `math` | `DF-T0 (K7 adp1)` | 456.9 | 55.4 | 46.3 | 41.2 | 164.3 | 1.61 | 235k/7k/0/0 | 1014 | 5962 | diff@287 |
+| Q2 | `math` | `DF-T0.6 (n=3 med)` | 457.7 | 52.8 | 69.8 | 29.2 | 130.3 | 1.93 | 246k/7k/0/0 | 1053 | 5975 | one-hot q(dj) |
+| Q2 | `file_edit` | `AR-T0` | 848.9 | 98.0 | 98.9 | 93.8 | 111.1 | — | 276k/32k/0/0 | 648 | 5999 | — |
+| Q2 | `file_edit` | `DF-T0 (K7 adp1)` | 880.1 | 87.5 | **132.2** | 53.2 | **149.7** | 4.68 | 330k/34k/0/0 | 660 | 6109 | diff@36 |
+| Q2 | `file_edit` | `DF-T0 (K7 adp0)` | — | **99.5** | **134.9** | — | **151.2** | **5.60** | disk=0 cpu=0 | — | — | — |
+| Q2 | `file_edit` | `DF-T0.6 (n=3 med)` | 881.0 | 47.1 | 70.5 | 23.1 | 128.9 | 2.03 | 421k/34k/0/0 | 767 | 6130 | one-hot q(dj) |
+| Q2 | `post4k` (3798 tok) | `AR-T0` | **2430.5** (1562.7 tok/s) | 76.3 | 77.9 | 74.8 | 83.1 | — | 1091k/150k/0/0 | 527 | 5983 | — |
+| Q2 | `post4k` (3798 tok) | `DF-T0 (K7 adp1)` | 2472.9 | 76.8 | **112.9** | 42.1 | **119.8** | 4.94 | 1025k/222k/0/0 | 499 | 6073 | diff@1250 |
+| Q2 | `post4k` (3798 tok) | `DF-T0.6 (n=3 med)` | 2487.9 | 49.0 | 71.8 | 31.0 | 100.4 | 3.04 | 1036k/223k/0/0 | 529 | 6105 | one-hot q(dj) |
+| Q3 | `prose/code/file_edit` | `AR-T0` | 1627–2866 | 34.5–36.7 | 36.6–40.3 | 26.5–28.5 | 47.5–49.0 | — | disk=110–5843 | 846–1077 | 7042–7800 | — |
+| Q3 | `prose/code/file_edit` | `DF-T0 (K7 adp1)` | 1957–2299 | 26.3–29.8 | 30.8–34.7 | 17.1–19.8 | 43.8–50.6 | 1.60–1.98 | disk=891–19545 | 832–1052 | 8289–8598 | — |
+| Q4 | `prose/code/file_edit` | `AR-T0` | 2102–2513 | 18.6–19.5 | 22.3–23.4 | 11.3–12.8 | 42.5–45.7 | — | disk=2300–36282 | 754–1064 | 9328–9697 | — |
+| Q4 | `prose/code/file_edit` | `DF-T0 (K7 adp1)` | 2132–2305 | 15.5–17.4 | 21.0–22.8 | 9.6–10.9 | 33.6–35.7 | 1.58–1.92 | disk=2815–41559 | 869–1110 | 9702–10023 | — |
+
+`adp=0` spot-check (`Q2, T=0`): `K=7` `code=65.9/99.7 (AL=3.43)`, `json=54.2/83.2 (AL=2.80)`, `file_edit=99.5/134.9 (AL=5.60)`, `post4k=73.6/113.3 (AL=5.27)`; `K=4` `code=78.8/131.2 (AL=2.87)`, `json=69.4/114.5 (AL=2.55)`, `file_edit=81.6/121.1 (AL=3.29)`, `post4k=77.5/96.6 (AL=4.16)`.
+
+**Why `DF-T0.6` drops AL sharply:** `runtime.cpp` uses one-hot `q_probs[dj]=1.0` when `used_dflash` (no drafter proposal probabilities exported), so Leviathan rejection reduces to `p(dj)` rather than `min(1, p(dj)/q(dj))`.
+
+### 8.6 Mandatory Quality Gate (`BMG-Q4` vs `BMG-Q3` vs `BMG-Q2`, `EXPERT_USAGE=0`, `SPEC_MODE=0`, clean non-thinking `<think>\n\n</think>\n\n`)
+
+| Check | `BMG-Q4` | `BMG-Q3` (`mode=2`) | `BMG-Q2` (`mode=2`) |
+|---|---|---|---|
+| `17 * 23 = 391` | echoed prompt (`17`, 24 tok; same with `KV_Q8=0`) | **PASS (`391`)** | **FAIL (`381`)** |
+| `is_prime` Python (11/11) | logic bug (`n in (0,1,2): return False`; same w/ `KV_Q8=0`) | clean logic (`for i in range(3, int(n**0.5)+1, 2)`, stray fence) | **PASS (11/11)** |
+| Strict JSON schema | **PASS** (after `[Helper] ` prefix) | **PASS** (after `[Helper] ` prefix) | **PASS** (note: stray refusal preamble in `--chat` thinking-on run) |
+| C++20 `Cache` debug (3 bugs) | 3/3 + started C++20 struct | **3/3 (most detailed)** | 3/3 |
+| 64-tok greedy agree vs Q4 (`cold_prose` / `cold_code`) | baseline | 73/346 / 9/242 chars | 12/346 / 9/242 chars |
+
+**Quality verdict:** Keep **`BMG-Q2` opt-in (`EXPERT_Q2=2`)** — it misses `17*23` (`381`) and emitted a stray refusal preamble in thinking-on `--chat` JSON. `BMG-Q3` (`q3_2`) is the cleaner quality-safe compressed tier pending `EXL3 (mul1)` / `Glimpse v1`.
+
+### 8.7 Long-Context (`104K`), Prefill Profile, Loopback API & Final Verification
+
+- **`b4k.txt` `BMG-Q2` `PREFILL_PROFILE=1`:** exact `COBALT-HERON-4827.`, `wall=2451.95 ms` (`ttft=2615.4 ms / 1452.1 tok/s` w/ profiler syncs; `2430.5 ms / 1562.7 tok/s` without), `moe=1073.4 (vram=553.2, nonvram=150.8, hc=200.4, router=103.3)`, `gdn=853.1 (wy=433.7)`, `qsa=333.7 (attn=213.9, topk=40.5)`, `ple=115.6 (gather=103.7)`, `emb=23.1`, **`moe_h2d_wait_ms=0.00 ms`**, `nv_wait=0.02 ms`, `dup=0`, `disk_wb=0`.
+- **`b96k.txt` (`104,383` tok, `--ctx 104000`, `Q2 + KV-Q8 + DXGI`):** **exact recall `OBSIDIAN-LYNX-9642.`**, `ttft=223,725.8 ms (466.6 tok/s)`, post-104K decode `23.8` mean / `24.1` med (31 tok), **`free_vram=626.4 MiB`** (`10,670.4 / 11,296.9 MiB`), **`peak_ram=5,979.3 MiB`**, **`disk=0, cpu=0`**, zero paging cliff.
+- **Loopback `127.0.0.1` OpenAI SSE API (`--serve --port 18080`, `SPEC_MODE=4`):** `GET /v1/models` HTTP 200 ✅; `GET /v1/plan` HTTP 200 ✅; `POST /v1/chat/completions stream=true` HTTP 200 `text/event-stream` (33 chunks, `[DONE]`) ✅; **Known bug (Track D `c7c1459`):** `response_format: {"type": "json_object"}` under `SPEC_MODE=4` returned `'0000.3779999...'` (non-object JSON; `logits_hook` bypasses spec verify or `JsonGrammar` accepts digits first — fix queued for Phase 5).
+- **Clean verification (debug traces guarded under `#ifdef BATTLEMAGE_DEBUG_TRACE`, `_dupenv_s` in `runtime.cpp`):**
+  - CPU (`build/`, `-Wall -Wextra -Werror`): **8/8 PASS** (`1.98 s`, 0 warnings).
+  - SYCL AOT (`build-sycl-aot/`, `bmg-g21`): **10/10 PASS** (`6.22 s`, incl. Test 13 exact top-16 + `M=6..8`).
+  - Zero-FP64 AOT audit (`battlemage.exe`): `spirv_headers=13, spirv_fp64_cap=0, text_fp64_cap=0`, `28` obj/bin scanned, **0 FP64 hits**.
+

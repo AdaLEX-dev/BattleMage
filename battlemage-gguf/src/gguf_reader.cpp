@@ -87,6 +87,7 @@ std::size_t GGUFReader::ggml_type_block_size(GGMLType type) {
         case GGMLType::Q8_0:
         case GGMLType::Q8_1:
         case GGMLType::IQ4_NL:
+        case GGMLType::MXFP4:
             return 32;
         case GGMLType::Q2_K:
         case GGMLType::Q3_K:
@@ -125,6 +126,7 @@ std::size_t GGUFReader::ggml_type_block_bytes(GGMLType type) {
         case GGMLType::Q8_0: return 34;
         case GGMLType::Q8_1: return 36;
         case GGMLType::IQ4_NL: return 18;
+        case GGMLType::MXFP4: return 17;
         case GGMLType::Q2_K: return 84;
         case GGMLType::Q3_K: return 110;
         case GGMLType::Q4_K: return 144;
