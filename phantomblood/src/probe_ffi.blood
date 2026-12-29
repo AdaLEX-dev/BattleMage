@@ -1,0 +1,13 @@
+namespace phantomblood.probe_ffi
+
+extern service Win32Probe {
+    fn get_pid() -> u32 = "GetCurrentProcessId"
+    fn get_tick64() -> u64 = "GetTickCount64"
+}
+
+pub fn run_probe() -> u8 needs { Win32Probe, std.sys.Stdio } fails { std.sys.IoError } {
+    let pid = Win32Probe.get_pid()
+    let tick = Win32Probe.get_tick64()
+    std.sys.Stdio.write_out(std.bytes.of_str("[PROBE_FFI] kernel32 pid=${pid} tick64=${tick}\n"))?
+    if pid > 0u32 && tick > 0u64 { 0u8 } else { 2u8 }
+}

@@ -46,3 +46,7 @@ desktop.ini
 *.tmp
 *.log
 scratch/
+.tools/
+phantomblood/.blood-cache/
+phantomblood/build/
+phantomblood/target/

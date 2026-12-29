@@ -1,0 +1,19 @@
+namespace phantomblood.probe_tests
+
+test "winrust green palette tokens are distinct and opaque" {
+    assert phantomblood.theme.BG_OBSIDIAN != phantomblood.theme.BG_SURFACE
+    assert phantomblood.theme.ACCENT_EMERALD == 0x22C55Eu32
+    assert phantomblood.theme.ACCENT_PHOSPHOR == 0x4ADE80u32
+    assert phantomblood.theme.HIGHLIGHT_GOLD == 0xFFD166u32
+}
+
+test "ui.terminal PaneState instantiates on Windows" {
+    let pane = ui.terminal.PaneState.new(24u64, 80u64, .Dark)
+    assert pane.theme_kind() == .Dark
+}
+
+test "headless ui.lint_layout compiles and runs cleanly" {
+    let scene = ui.Scene.open<phantomblood.probe_ui.Msg>(64u64, 640.0, 360.0)
+    let findings = ui.lint_layout(scene, ui.LayoutLintConfig.strict())
+    assert findings.len() == 0u64
+}
