@@ -2617,6 +2617,10 @@ bool Qwen4CpuEngine::has_dflash() const {
     return backend_ && backend_->has_dflash();
 }
 
+void Qwen4CpuEngine::dflash_observe_tokens(const std::int32_t* tokens, std::size_t count) {
+    if (backend_ && tokens && count > 0) backend_->dflash_observe_tokens(tokens, count);
+}
+
 bool Qwen4CpuEngine::dflash_draft_tokens(std::int64_t anchor_pos, std::int32_t anchor_tok,
                                          int k, std::vector<std::int32_t>& out_drafts,
                                          float temperature, float top_p,

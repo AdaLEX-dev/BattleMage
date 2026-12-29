@@ -4,6 +4,7 @@
 #include "cpu_kernels.h"
 #include "kernels.h"
 #include "quant.h"
+#include "xedraft_ar32.h"
 
 #include <battlemage/memory.h>
 #include <battlemage/sycl_context.h>
@@ -1922,14 +1923,20 @@ struct Qwen4GpuBackend::Impl {
         ResidentW w_q, w_k, w_v, w_o;
         ResidentW w_gate, w_up, w_down;
         ResidentW w_aconv, w_fconv;
+        std::unique_ptr<Buffer> w_aconv_f16, w_fconv_f16; // Glimpse v1 FP16 sensitive conv projs
         std::unique_ptr<Buffer> attn_norm_dev, ffn_norm_dev;
         std::unique_ptr<Buffer> q_norm_dev, k_norm_dev;
         std::unique_ptr<Buffer> a_conv_base_dev, f_conv_base_dev;
+        std::unique_ptr<Buffer> inj_gate_dev; // [H] fp32 (Glimpse v1 elementwise gate)
         std::unique_ptr<Buffer> k_ring_dev, v_ring_dev; // [ring_cap, n_kv, 128] fp32
     };
     struct DFlashGpuState {
         bool ready = false;
         bool enabled = false;
+        bool is_glimpse = false;
+        float proposal_top_p = 0.95f;
+        int min_hint_match = 3;
+        int copy_inject_min_len = 3;
         int n_layers = 5;
         int hidden = 2048;
         int ffn = 6144;
@@ -1951,7 +1958,8 @@ struct Qwen4GpuBackend::Impl {
         std::vector<int> target_slot_of_layer; // n_layers x target index or -1
 
         std::vector<ResidentW> w_fc_taps; // [n_taps] each [hidden, hidden]
-        ResidentW w_sel_h;   // 256 x 2048
+        ResidentW w_sel_h;   // 256 x 2048 (or 768 x 2048 Glimpse)
+        std::unique_ptr<Buffer> w_sel_h_f16; // Glimpse v1 FP16 ar_decoder.hidden_proj
         std::unique_ptr<Buffer> enc_norm_dev;   // [hidden] fp32
         std::unique_ptr<Buffer> out_norm_dev;   // [hidden] fp32
         std::unique_ptr<Buffer> inv_freq_dev;   // [64] fp32
@@ -1971,6 +1979,7 @@ struct Qwen4GpuBackend::Impl {
 
         // Scratch buffers for draft block B<=8
         Buffer h_dev;        // [8, hidden] fp32
+        Buffer h_alt_dev;    // [8, hidden] fp32 (Glimpse v1 ping-pong residual)
         Buffer hh_dev;       // [8, hidden] fp32
         Buffer norm_dev;     // [8, hidden] fp32
         Buffer norm2_dev;    // [8, hidden] fp32
@@ -2021,6 +2030,18 @@ struct Qwen4GpuBackend::Impl {
         Buffer top16_val_h;
         Buffer top16_idx_h;
         Buffer sel_hproj_h;
+        // Glimpse v1 compact LM head + top-64 + host-RAM AR32 + 16K suffix ring
+        ResidentW compact_lm_w;
+        std::vector<std::int32_t> compact_vocab_map;
+        int compact_vocab_size = 0;
+        Buffer top64_val_dev;
+        Buffer top64_idx_dev;
+        PinnedBuf<float> p_top64_val;
+        PinnedBuf<std::int32_t> p_top64_idx;
+        std::vector<std::uint16_t> tmp_hproj_bf16;
+        XeDraftAR32Weights ar32_w;
+        XeDraftAR32Workspace ar32_ws;
+        XeDraftHashSuffixRing xe_hash_hist;
         PinnedBuf<float> p_top16_val;
         PinnedBuf<std::int32_t> p_top16_idx;
         PinnedBuf<float> p_sel_hproj;
@@ -2381,6 +2402,523 @@ struct Qwen4GpuBackend::Impl {
         return true;
     }
 
+    static bool glimpse_is_dir_checkpoint(const std::string& path) {
+        if (path.empty()) return false;
+        std::error_code ec;
+        if (!std::filesystem::is_directory(path, ec)) return false;
+        return std::filesystem::exists(path + "/config.json", ec) &&
+               std::filesystem::exists(path + "/model.safetensors", ec);
+    }
+
+    bool load_glimpse_gpu(const Model* target_model, const std::string& dir) {
+        df_gpu = DFlashGpuState{};
+        if (dir.empty() || !target_model) return false;
+        // Read config.json
+        std::ifstream cfg_ifs(dir + "/config.json");
+        if (!cfg_ifs) return false;
+        const std::string cfg_txt((std::istreambuf_iterator<char>(cfg_ifs)),
+                                  std::istreambuf_iterator<char>());
+        if (cfg_txt.find("\"xedraft_config\"") == std::string::npos) return false;
+
+        auto json_find_num = [&](const std::string& src, const std::string& key, double def) -> double {
+            const std::string pat = "\"" + key + "\"";
+            const std::size_t p = src.find(pat);
+            if (p == std::string::npos) return def;
+            const std::size_t col = src.find(':', p + pat.size());
+            if (col == std::string::npos) return def;
+            std::size_t i = col + 1;
+            while (i < src.size() && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n')) ++i;
+            char* endp = nullptr;
+            const double val = std::strtod(src.c_str() + i, &endp);
+            return (endp != src.c_str() + i) ? val : def;
+        };
+        auto json_find_str = [&](const std::string& src, const std::string& key, const std::string& def) -> std::string {
+            const std::string pat = "\"" + key + "\"";
+            const std::size_t p = src.find(pat);
+            if (p == std::string::npos) return def;
+            const std::size_t col = src.find(':', p + pat.size());
+            if (col == std::string::npos) return def;
+            const std::size_t q1 = src.find('"', col + 1);
+            if (q1 == std::string::npos) return def;
+            const std::size_t q2 = src.find('"', q1 + 1);
+            if (q2 == std::string::npos) return def;
+            return src.substr(q1 + 1, q2 - q1 - 1);
+        };
+        auto json_find_int_arr = [&](const std::string& src, const std::string& key) -> std::vector<int> {
+            std::vector<int> out;
+            const std::string pat = "\"" + key + "\"";
+            const std::size_t p = src.find(pat);
+            if (p == std::string::npos) return out;
+            const std::size_t b1 = src.find('[', p + pat.size());
+            const std::size_t b2 = (b1 == std::string::npos) ? std::string::npos : src.find(']', b1 + 1);
+            if (b1 == std::string::npos || b2 == std::string::npos) return out;
+            const char* s = src.c_str() + b1 + 1;
+            const char* e = src.c_str() + b2;
+            while (s < e) {
+                while (s < e && (*s == ' ' || *s == ',' || *s == '\n' || *s == '\r' || *s == '\t')) ++s;
+                if (s >= e) break;
+                char* endp = nullptr;
+                const long v = std::strtol(s, &endp, 10);
+                if (endp == s) break;
+                out.push_back(static_cast<int>(v));
+                s = endp;
+            }
+            return out;
+        };
+
+        df_gpu.is_glimpse = true;
+        df_gpu.n_layers = static_cast<int>(json_find_num(cfg_txt, "num_hidden_layers", 5));
+        df_gpu.hidden = static_cast<int>(json_find_num(cfg_txt, "hidden_size", 2048));
+        df_gpu.ffn = static_cast<int>(json_find_num(cfg_txt, "intermediate_size", 6144));
+        df_gpu.n_heads = static_cast<int>(json_find_num(cfg_txt, "num_attention_heads", 16));
+        df_gpu.n_kv = static_cast<int>(json_find_num(cfg_txt, "num_key_value_heads", 2));
+        df_gpu.head_dim = static_cast<int>(json_find_num(cfg_txt, "head_dim", 128));
+        df_gpu.block_size = static_cast<int>(json_find_num(cfg_txt, "block_size", 8));
+        df_gpu.conv_kernel = 2;
+        df_gpu.conv_group = static_cast<int>(json_find_num(cfg_txt, "conv_group_size", 16));
+        df_gpu.sliding_window = static_cast<int>(json_find_num(cfg_txt, "context_window", 2048));
+        df_gpu.ring_cap = std::max(2048, df_gpu.sliding_window);
+        df_gpu.rope_theta = static_cast<float>(json_find_num(cfg_txt, "rope_theta", 10000000.0));
+        df_gpu.rms_eps = static_cast<float>(json_find_num(cfg_txt, "rms_norm_eps", 1e-6));
+        df_gpu.compact_vocab_size = static_cast<int>(json_find_num(cfg_txt, "compact_vocab_size", 65536));
+        df_gpu.selector_top_k = static_cast<int>(json_find_num(cfg_txt, "selector_top_k", 64));
+        df_gpu.proposal_top_p = static_cast<float>(json_find_num(cfg_txt, "proposal_top_p", 0.95));
+        df_gpu.min_hint_match = static_cast<int>(json_find_num(cfg_txt, "min_hint_match", 3));
+        df_gpu.copy_inject_min_len = static_cast<int>(json_find_num(cfg_txt, "copy_inject_min_len", 3));
+        const int ar_dim = static_cast<int>(json_find_num(cfg_txt, "ar_dim", 256));
+        const int ar_ffn = static_cast<int>(json_find_num(cfg_txt, "ar_ffn_dim", 384));
+        const int ar_heads = static_cast<int>(json_find_num(cfg_txt, "ar_heads", 4));
+        const int ar_cal = static_cast<int>(json_find_num(cfg_txt, "ar_cal_hidden", 64));
+        const int suffix_cap = static_cast<int>(json_find_num(cfg_txt, "suffix_ring_cap", 16384));
+        df_gpu.selector_rank = 3 * ar_dim; // 768 for ar_decoder.hidden_proj
+        const std::string vocab_map_file = json_find_str(cfg_txt, "vocab_map_file", "dflash_vocab_map.i32");
+        const std::vector<int> target_ids = json_find_int_arr(cfg_txt, "target_layer_ids");
+        if (target_ids.empty() || df_gpu.n_layers <= 0 || df_gpu.hidden <= 0 || df_gpu.selector_top_k != 64) {
+            std::cerr << "Qwen4GpuBackend: Glimpse v1 config validation failed\n";
+            return false;
+        }
+        // Official target_layer_ids [19,23,27,31,35] -> tap entering layers [20,24,28,32,36].
+        df_gpu.target_layers.clear();
+        for (int lid : target_ids) df_gpu.target_layers.push_back(lid + 1);
+        df_gpu.layer_shift = 0;
+        if (const char* es = bm_getenv_cstr("BATTLEMAGE_DFLASH_LAYER_SHIFT")) {
+            const int sh = std::atoi(es);
+            if (sh == 0 || sh == 1) df_gpu.layer_shift = sh;
+        }
+        df_gpu.tap_use_mean = false;
+        df_gpu.use_w4a8 = false; // Glimpse v1 is W4A16-QAT; explicit env overrides
+        if (const char* ew = bm_getenv_cstr("BATTLEMAGE_DFLASH_W4A8")) {
+            df_gpu.use_w4a8 = (ew[0] != '0');
+        }
+        const int n_t_layers = static_cast<int>(target_model->qwen4_config().n_layers);
+        const std::size_t vocab = static_cast<std::size_t>(target_model->qwen4_config().vocab_size);
+        df_gpu.target_slot_of_layer.assign(static_cast<std::size_t>(n_t_layers), -1);
+        for (std::size_t i = 0; i < df_gpu.target_layers.size(); ++i) {
+            const int il = df_gpu.target_layers[i] + df_gpu.layer_shift;
+            if (il >= 0 && il < n_t_layers) df_gpu.target_slot_of_layer[static_cast<std::size_t>(il)] = static_cast<int>(i);
+        }
+
+        // Load and validate dflash_vocab_map.i32
+        {
+            std::ifstream vm(dir + "/" + vocab_map_file, std::ios::binary);
+            if (!vm) {
+                std::cerr << "Qwen4GpuBackend: Glimpse v1 missing vocab map " << vocab_map_file << "\n";
+                return false;
+            }
+            df_gpu.compact_vocab_map.resize(static_cast<std::size_t>(df_gpu.compact_vocab_size));
+            if (!vm.read(reinterpret_cast<char*>(df_gpu.compact_vocab_map.data()),
+                         static_cast<std::streamsize>(df_gpu.compact_vocab_map.size() * sizeof(std::int32_t)))) {
+                return false;
+            }
+            std::vector<std::uint8_t> seen(vocab, 0);
+            for (std::size_t i = 0; i < df_gpu.compact_vocab_map.size(); ++i) {
+                const std::int32_t tid = df_gpu.compact_vocab_map[i];
+                if (tid < 0 || static_cast<std::size_t>(tid) >= vocab || seen[static_cast<std::size_t>(tid)]) {
+                    std::cerr << "Qwen4GpuBackend: Glimpse v1 invalid vocab map entry at " << i << "\n";
+                    return false;
+                }
+                seen[static_cast<std::size_t>(tid)] = 1;
+            }
+        }
+
+        // Build compact_lm_w [compact_vocab, H] BMG-Q4 from target output.weight
+        {
+            const ResidentW* lm_src = lm_head_w;
+            if (!lm_src) {
+                auto it = resident.find("output.weight");
+                if (it == resident.end()) return false;
+                lm_src = &it->second;
+                lm_head_w = lm_src;
+            }
+            const std::size_t cv = static_cast<std::size_t>(df_gpu.compact_vocab_size);
+            const std::size_t H = static_cast<std::size_t>(df_gpu.hidden);
+            const std::size_t gpr = H / BMG_QUANT_GROUP;
+            const std::size_t p_row_u32 = gpr * 4u;
+            const std::size_t s_row_u16 = gpr;
+            std::vector<std::uint32_t> full_p(lm_src->rows * p_row_u32);
+            std::vector<std::uint16_t> full_s(lm_src->rows * s_row_u16);
+            lm_src->packed.device_to_host(full_p.data(), lm_src->packed.size());
+            lm_src->scales.device_to_host(full_s.data(), lm_src->scales.size());
+            std::vector<std::uint32_t> comp_p(cv * p_row_u32);
+            std::vector<std::uint16_t> comp_s(cv * s_row_u16);
+            for (std::size_t r = 0; r < cv; ++r) {
+                const std::size_t src_r = static_cast<std::size_t>(df_gpu.compact_vocab_map[r]);
+                std::memcpy(comp_p.data() + r * p_row_u32, full_p.data() + src_r * p_row_u32,
+                            p_row_u32 * sizeof(std::uint32_t));
+                std::memcpy(comp_s.data() + r * s_row_u16, full_s.data() + src_r * s_row_u16,
+                            s_row_u16 * sizeof(std::uint16_t));
+            }
+            df_gpu.compact_lm_w.rows = cv;
+            df_gpu.compact_lm_w.cols = H;
+            df_gpu.compact_lm_w.packed = Buffer(comp_p.size() * sizeof(std::uint32_t));
+            df_gpu.compact_lm_w.scales = Buffer(comp_s.size() * sizeof(std::uint16_t));
+            df_gpu.compact_lm_w.packed.host_to_device(comp_p.data(), df_gpu.compact_lm_w.packed.size());
+            df_gpu.compact_lm_w.scales.host_to_device(comp_s.data(), df_gpu.compact_lm_w.scales.size());
+        }
+
+        // Minimal safetensors header parser + on-demand reader
+        std::ifstream st_ifs(dir + "/model.safetensors", std::ios::binary);
+        if (!st_ifs) return false;
+        std::uint64_t hdr_len = 0;
+        if (!st_ifs.read(reinterpret_cast<char*>(&hdr_len), 8) || hdr_len == 0 || hdr_len > (64ull << 20)) return false;
+        std::string hdr(static_cast<std::size_t>(hdr_len), '\0');
+        if (!st_ifs.read(hdr.data(), static_cast<std::streamsize>(hdr_len))) return false;
+        const std::uint64_t data_base = 8ull + hdr_len;
+
+        struct StEntry {
+            std::string dtype;
+            std::vector<std::int64_t> shape;
+            std::uint64_t off0 = 0, off1 = 0;
+        };
+        std::unordered_map<std::string, StEntry> st_map;
+        {
+            std::size_t pos = 0;
+            while (pos < hdr.size()) {
+                const std::size_t k1 = hdr.find('"', pos);
+                if (k1 == std::string::npos) break;
+                const std::size_t k2 = hdr.find('"', k1 + 1);
+                if (k2 == std::string::npos) break;
+                const std::string key = hdr.substr(k1 + 1, k2 - k1 - 1);
+                const std::size_t ob = hdr.find('{', k2 + 1);
+                if (ob == std::string::npos) break;
+                int depth = 0;
+                std::size_t cb = ob;
+                for (; cb < hdr.size(); ++cb) {
+                    if (hdr[cb] == '{') ++depth;
+                    else if (hdr[cb] == '}') { if (--depth == 0) break; }
+                }
+                if (cb >= hdr.size()) break;
+                const std::string obj = hdr.substr(ob, cb - ob + 1);
+                if (key != "__metadata__") {
+                    StEntry e;
+                    e.dtype = json_find_str(obj, "dtype", "");
+                    for (int d : json_find_int_arr(obj, "shape")) e.shape.push_back(d);
+                    const std::size_t dp = obj.find("\"data_offsets\"");
+                    if (dp != std::string::npos) {
+                        const std::size_t b1 = obj.find('[', dp);
+                        const std::size_t b2 = (b1 == std::string::npos) ? std::string::npos : obj.find(']', b1);
+                        if (b1 != std::string::npos && b2 != std::string::npos) {
+                            const char* sp = obj.c_str() + b1 + 1;
+                            char* ep1 = nullptr;
+                            e.off0 = std::strtoull(sp, &ep1, 10);
+                            if (ep1) {
+                                while (*ep1 == ' ' || *ep1 == ',') ++ep1;
+                                e.off1 = std::strtoull(ep1, nullptr, 10);
+                            }
+                        }
+                    }
+                    st_map.emplace(key, std::move(e));
+                }
+                pos = cb + 1;
+            }
+        }
+
+        auto read_bf16 = [&](const std::string& name, std::vector<std::uint16_t>& out,
+                             std::vector<std::int64_t>* out_shape = nullptr) -> bool {
+            auto it = st_map.find(name);
+            if (it == st_map.end() || it->second.dtype != "BF16") return false;
+            const std::uint64_t nb = it->second.off1 - it->second.off0;
+            out.resize(static_cast<std::size_t>(nb / 2u));
+            st_ifs.seekg(static_cast<std::streamoff>(data_base + it->second.off0));
+            if (!st_ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(nb))) return false;
+            if (out_shape) *out_shape = it->second.shape;
+            return true;
+        };
+        auto read_f32 = [&](const std::string& name, std::vector<float>& out) -> bool {
+            auto it = st_map.find(name);
+            if (it == st_map.end() || it->second.dtype != "F32") return false;
+            const std::uint64_t nb = it->second.off1 - it->second.off0;
+            out.resize(static_cast<std::size_t>(nb / 4u));
+            st_ifs.seekg(static_cast<std::streamoff>(data_base + it->second.off0));
+            return static_cast<bool>(st_ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(nb)));
+        };
+        auto load_bf16_as_res = [&](const std::string& name, ResidentW& dst) -> bool {
+            std::vector<std::uint16_t> bf;
+            std::vector<std::int64_t> sh;
+            if (!read_bf16(name, bf, &sh) || sh.size() < 2) return false;
+            const std::size_t rows = static_cast<std::size_t>(sh[0]);
+            const std::size_t cols = static_cast<std::size_t>(sh[1]);
+            if (rows == 0 || cols == 0 || (cols % BMG_QUANT_GROUP) != 0) return false;
+            const std::size_t gpr = cols / BMG_QUANT_GROUP;
+            std::vector<std::uint32_t> packed(rows * gpr * 4u);
+            std::vector<std::uint16_t> scales(rows * gpr);
+            transcode_gguf_to_bmg_q4(GGMLType::BF16, reinterpret_cast<const std::uint8_t*>(bf.data()),
+                                     rows, cols, packed.data(), scales.data());
+            dst.rows = rows;
+            dst.cols = cols;
+            dst.packed = Buffer(packed.size() * sizeof(std::uint32_t));
+            dst.scales = Buffer(scales.size() * sizeof(std::uint16_t));
+            dst.packed.host_to_device(packed.data(), dst.packed.size());
+            dst.scales.host_to_device(scales.data(), dst.scales.size());
+            return true;
+        };
+        auto make_dev_f32 = [](const std::vector<float>& v) {
+            auto b = std::make_unique<Buffer>(v.size() * sizeof(float));
+            b->host_to_device(v.data(), b->size());
+            return b;
+        };
+        auto load_bf16_as_f32_dev = [&](const std::string& name, std::unique_ptr<Buffer>& dst) -> bool {
+            std::vector<std::uint16_t> bf;
+            if (!read_bf16(name, bf)) return false;
+            std::vector<float> f(bf.size());
+            for (std::size_t i = 0; i < bf.size(); ++i) f[i] = dspine_bf16(bf[i]);
+            dst = make_dev_f32(f);
+            return true;
+        };
+        auto load_bf16_as_f16_dev = [&](const std::string& name, std::unique_ptr<Buffer>& dst) -> bool {
+            std::vector<std::uint16_t> bf;
+            if (!read_bf16(name, bf)) return false;
+            std::vector<std::uint16_t> f16(bf.size());
+            for (std::size_t i = 0; i < bf.size(); ++i) {
+                const sycl::half hv = static_cast<sycl::half>(dspine_bf16(bf[i]));
+                std::memcpy(&f16[i], &hv, 2);
+            }
+            dst = std::make_unique<Buffer>(f16.size() * sizeof(std::uint16_t));
+            dst->host_to_device(f16.data(), dst->size());
+            return true;
+        };
+
+        const std::size_t H = static_cast<std::size_t>(df_gpu.hidden);
+        const std::size_t I = static_cast<std::size_t>(df_gpu.ffn);
+        const std::size_t Q = static_cast<std::size_t>(df_gpu.n_heads) * static_cast<std::size_t>(df_gpu.head_dim);
+        const std::size_t KV = static_cast<std::size_t>(df_gpu.n_kv) * static_cast<std::size_t>(df_gpu.head_dim);
+        const std::size_t G = H / static_cast<std::size_t>(df_gpu.conv_group);
+        const int n_taps = static_cast<int>(df_gpu.target_layers.size());
+
+        // fc.weight [H, n_taps*H] BF16 -> split into 5 [H, H] BMG-Q4 tap projections
+        {
+            std::vector<std::uint16_t> fc_bf;
+            std::vector<std::int64_t> sh;
+            if (!read_bf16("fc.weight", fc_bf, &sh) || sh.size() != 2 ||
+                static_cast<std::size_t>(sh[0]) != H ||
+                static_cast<std::size_t>(sh[1]) != static_cast<std::size_t>(n_taps) * H) return false;
+            const std::size_t cols = static_cast<std::size_t>(n_taps) * H;
+            const std::size_t gpr = H / BMG_QUANT_GROUP;
+            df_gpu.w_fc_taps.resize(static_cast<std::size_t>(n_taps));
+            std::vector<std::uint16_t> slice(H * H);
+            std::vector<std::uint32_t> packed(H * gpr * 4u);
+            std::vector<std::uint16_t> scales(H * gpr);
+            for (int t = 0; t < n_taps; ++t) {
+                for (std::size_t r = 0; r < H; ++r) {
+                    std::memcpy(slice.data() + r * H,
+                                fc_bf.data() + r * cols + static_cast<std::size_t>(t) * H,
+                                H * sizeof(std::uint16_t));
+                }
+                transcode_gguf_to_bmg_q4(GGMLType::BF16, reinterpret_cast<const std::uint8_t*>(slice.data()),
+                                         H, H, packed.data(), scales.data());
+                auto& dst = df_gpu.w_fc_taps[static_cast<std::size_t>(t)];
+                dst.rows = H;
+                dst.cols = H;
+                dst.packed = Buffer(packed.size() * sizeof(std::uint32_t));
+                dst.scales = Buffer(scales.size() * sizeof(std::uint16_t));
+                dst.packed.host_to_device(packed.data(), dst.packed.size());
+                dst.scales.host_to_device(scales.data(), dst.scales.size());
+            }
+        }
+        if (!load_bf16_as_f32_dev("hidden_norm.weight", df_gpu.enc_norm_dev)) return false;
+        if (!load_bf16_as_f32_dev("norm.weight", df_gpu.out_norm_dev)) return false;
+        if (!load_bf16_as_res("ar_decoder.hidden_proj.weight", df_gpu.w_sel_h)) return false;
+        if (!load_bf16_as_f16_dev("ar_decoder.hidden_proj.weight", df_gpu.w_sel_h_f16)) return false;
+
+        // Precompute inv_freq [64] fp32
+        {
+            const std::size_t half_d = static_cast<std::size_t>(df_gpu.head_dim) / 2u;
+            std::vector<float> inv_f(half_d);
+            for (std::size_t i = 0; i < half_d; ++i) {
+                inv_f[i] = 1.0f / std::pow(df_gpu.rope_theta,
+                    static_cast<float>(2u * i) / static_cast<float>(df_gpu.head_dim));
+            }
+            df_gpu.inv_freq_dev = make_dev_f32(inv_f);
+        }
+
+        // Load 5 layers
+        df_gpu.layers.resize(static_cast<std::size_t>(df_gpu.n_layers));
+        for (int l = 0; l < df_gpu.n_layers; ++l) {
+            auto& L = df_gpu.layers[static_cast<std::size_t>(l)];
+            const std::string p = "layers." + std::to_string(l) + ".";
+            if (!load_bf16_as_res(p + "self_attn.q_proj.weight", L.w_q) ||
+                !load_bf16_as_res(p + "self_attn.k_proj.weight", L.w_k) ||
+                !load_bf16_as_res(p + "self_attn.v_proj.weight", L.w_v) ||
+                !load_bf16_as_res(p + "self_attn.o_proj.weight", L.w_o) ||
+                !load_bf16_as_res(p + "mlp.gate_proj.weight", L.w_gate) ||
+                !load_bf16_as_res(p + "mlp.up_proj.weight", L.w_up) ||
+                !load_bf16_as_res(p + "mlp.down_proj.weight", L.w_down) ||
+                !load_bf16_as_res(p + "attention_conv.kernel_projection.weight", L.w_aconv) ||
+                !load_bf16_as_res(p + "mlp_conv.kernel_projection.weight", L.w_fconv) ||
+                !load_bf16_as_f16_dev(p + "attention_conv.kernel_projection.weight", L.w_aconv_f16) ||
+                !load_bf16_as_f16_dev(p + "mlp_conv.kernel_projection.weight", L.w_fconv_f16) ||
+                !load_bf16_as_f32_dev(p + "input_layernorm.weight", L.attn_norm_dev) ||
+                !load_bf16_as_f32_dev(p + "post_attention_layernorm.weight", L.ffn_norm_dev) ||
+                !load_bf16_as_f32_dev(p + "self_attn.q_norm.weight", L.q_norm_dev) ||
+                !load_bf16_as_f32_dev(p + "self_attn.k_norm.weight", L.k_norm_dev) ||
+                !load_bf16_as_f32_dev(p + "attention_conv.base_kernel", L.a_conv_base_dev) ||
+                !load_bf16_as_f32_dev(p + "mlp_conv.base_kernel", L.f_conv_base_dev) ||
+                !load_bf16_as_f32_dev(p + "inj_gate", L.inj_gate_dev)) {
+                return false;
+            }
+            const std::size_t ring_elems = static_cast<std::size_t>(df_gpu.ring_cap) * KV;
+            L.k_ring_dev = std::make_unique<Buffer>(ring_elems * sizeof(float));
+            L.v_ring_dev = std::make_unique<Buffer>(ring_elems * sizeof(float));
+            get_sycl_queue().memset(L.k_ring_dev->data(), 0, ring_elems * sizeof(float));
+            get_sycl_queue().memset(L.v_ring_dev->data(), 0, ring_elems * sizeof(float));
+        }
+
+        // Load 27 ar_decoder.* tensors into host RAM and prepare INT8
+        {
+            auto& aw = df_gpu.ar32_w;
+            aw = XeDraftAR32Weights{};
+            aw.ar_dim = ar_dim;
+            aw.n_heads = ar_heads;
+            aw.ffn_dim = ar_ffn;
+            aw.cal_hidden = ar_cal;
+            aw.max_k = df_gpu.block_size - 1;
+            aw.vocab_size = static_cast<int>(vocab);
+            aw.rms_eps = df_gpu.rms_eps;
+            if (!read_bf16("ar_decoder.v_in", aw.v_in_bf16) ||
+                !read_bf16("ar_decoder.v_out", aw.v_out_bf16) ||
+                !read_f32("ar_decoder.b_out", aw.b_out_f32) ||
+                !read_f32("ar_decoder.w_hist", aw.w_hist) ||
+                !read_f32("ar_decoder.rms_hist", aw.rms_hist) ||
+                !read_f32("ar_decoder.e_depth", aw.e_depth) ||
+                !read_f32("ar_decoder.rms_in", aw.rms_in) ||
+                !read_f32("ar_decoder.w_rg", aw.w_rg) ||
+                !read_f32("ar_decoder.b_rg", aw.b_rg) ||
+                !read_f32("ar_decoder.w_h", aw.w_h) ||
+                !read_f32("ar_decoder.b_h", aw.b_h) ||
+                !read_f32("ar_decoder.w_q", aw.w_q) ||
+                !read_f32("ar_decoder.w_k", aw.w_k) ||
+                !read_f32("ar_decoder.w_v", aw.w_v) ||
+                !read_f32("ar_decoder.w_o", aw.w_o) ||
+                !read_f32("ar_decoder.w_gate", aw.w_gate) ||
+                !read_f32("ar_decoder.w_up", aw.w_up) ||
+                !read_f32("ar_decoder.w_down", aw.w_down) ||
+                !read_f32("ar_decoder.rms_out", aw.rms_out) ||
+                !read_f32("ar_decoder.w_sel", aw.w_sel) ||
+                !read_f32("ar_decoder.w_gamma", aw.w_gamma) ||
+                !read_f32("ar_decoder.b_gamma", aw.b_gamma) ||
+                !read_f32("ar_decoder.w_cal1", aw.w_cal1) ||
+                !read_f32("ar_decoder.b_cal1", aw.b_cal1) ||
+                !read_f32("ar_decoder.w_cal2", aw.w_cal2) ||
+                !read_f32("ar_decoder.b_cal2", aw.b_cal2)) {
+                std::cerr << "Qwen4GpuBackend: Glimpse v1 failed reading ar_decoder.* tensors\n";
+                return false;
+            }
+            aw.prepare_i8(/*release_vout_bf16=*/true);
+            df_gpu.xe_hash_hist.init(static_cast<std::uint32_t>(suffix_cap));
+        }
+
+        // Precompute slot_embed mask + slot_pos for rows 1..7
+        std::vector<std::uint16_t> mask_emb_bf, pos_emb_bf;
+        if (!read_bf16("slot_embed.mask_embed", mask_emb_bf) ||
+            !read_bf16("slot_embed.slot_pos_embed", pos_emb_bf) ||
+            mask_emb_bf.size() < H || pos_emb_bf.size() < 8 * H) {
+            return false;
+        }
+
+        // Allocate scratch buffers
+        df_gpu.h_dev = Buffer(8 * H * sizeof(float));
+        df_gpu.h_alt_dev = Buffer(8 * H * sizeof(float));
+        df_gpu.hh_dev = Buffer(8 * H * sizeof(float));
+        df_gpu.norm_dev = Buffer(8 * H * sizeof(float));
+        df_gpu.norm2_dev = Buffer(8 * H * sizeof(float));
+        df_gpu.d_dev = Buffer(8 * H * sizeof(float));
+        df_gpu.kap_dev = Buffer(8 * 4 * G * sizeof(float));
+        df_gpu.conv_out_dev = Buffer(8 * H * sizeof(float));
+        df_gpu.d_o_dev = Buffer(8 * H * sizeof(float));
+        df_gpu.q_dev = Buffer(8 * Q * sizeof(float));
+        df_gpu.q_out_dev = Buffer(8 * Q * sizeof(float));
+        df_gpu.kb_dev = Buffer(8 * KV * sizeof(float));
+        df_gpu.vb_dev = Buffer(8 * KV * sizeof(float));
+        df_gpu.kb_out_dev = Buffer(8 * KV * sizeof(float));
+        df_gpu.vb_out_dev = Buffer(8 * KV * sizeof(float));
+        df_gpu.norm_f16_dev = Buffer(1024 * H * sizeof(std::uint16_t));
+        df_gpu.mlp_act16_dev = Buffer(8 * I * sizeof(std::uint16_t));
+        df_gpu.attn_out_dev = Buffer(8 * Q * sizeof(float));
+        df_gpu.mlp_gate_dev = Buffer(8 * I * sizeof(float));
+        df_gpu.mlp_up_dev = Buffer(8 * I * sizeof(float));
+        df_gpu.mlp_act_dev = Buffer(8 * I * sizeof(float));
+        constexpr int CTX_CHUNK = 256;
+        df_gpu.ctx_taps_dev = Buffer(CTX_CHUNK * static_cast<std::size_t>(n_taps) * H * sizeof(float));
+        df_gpu.ctx_taps_f16_dev = Buffer(CTX_CHUNK * static_cast<std::size_t>(n_taps) * H * sizeof(std::uint16_t));
+        df_gpu.ctx_fc_dev = Buffer(CTX_CHUNK * H * sizeof(float));
+        df_gpu.ctx_norm_dev = Buffer(CTX_CHUNK * H * sizeof(float));
+        df_gpu.ctx_k_dev = Buffer(CTX_CHUNK * KV * sizeof(float));
+        df_gpu.ctx_v_dev = Buffer(CTX_CHUNK * KV * sizeof(float));
+        df_gpu.df_tap_work_dev = Buffer(512 * H * sizeof(float));
+        df_gpu.df_tap_out_dev = Buffer(512 * H * sizeof(float));
+        df_gpu.df_fc_acc_dev = Buffer(2048 * H * sizeof(float));
+        df_gpu.verify_acc_dev = Buffer(8 * H * sizeof(float));
+        df_gpu.verify_k_dev = Buffer(8 * KV * sizeof(float));
+        df_gpu.verify_v_dev = Buffer(8 * KV * sizeof(float));
+        df_gpu.decode_fc_acc_dev = Buffer(H * sizeof(float));
+        df_gpu.decode_fc_norm_dev = Buffer(H * sizeof(float));
+        df_gpu.decode_k_dev = Buffer(KV * sizeof(float));
+        df_gpu.decode_v_dev = Buffer(KV * sizeof(float));
+        df_gpu.h_fin_dev = Buffer(8 * H * sizeof(float));
+        df_gpu.h_norm16_dev = Buffer(8 * H * sizeof(std::uint16_t));
+        df_gpu.sel_hproj_dev = Buffer(8 * static_cast<std::size_t>(df_gpu.selector_rank) * sizeof(float));
+        df_gpu.logits_dev = Buffer(7 * static_cast<std::size_t>(df_gpu.compact_vocab_size) * sizeof(float));
+        df_gpu.top64_val_dev = Buffer(8 * 64 * sizeof(float));
+        df_gpu.top64_idx_dev = Buffer(8 * 64 * sizeof(std::int32_t));
+        df_gpu.p_top64_val.ensure(8 * 64);
+        df_gpu.p_top64_idx.ensure(8 * 64);
+        df_gpu.p_sel_hproj.ensure(8 * static_cast<std::size_t>(df_gpu.selector_rank));
+        df_gpu.p_emb_host.ensure(8 * H);
+        df_gpu.p_anchor_pos.ensure(1);
+        df_gpu.p_anchor_pos[0] = 0;
+        for (int r = 1; r < 8; ++r) {
+            float* dst = df_gpu.p_emb_host.data() + static_cast<std::size_t>(r) * H;
+            const std::uint16_t* pos_r = pos_emb_bf.data() + static_cast<std::size_t>(r) * H;
+            for (std::size_t c = 0; c < H; ++c) {
+                dst[c] = dspine_bf16(mask_emb_bf[c]) + dspine_bf16(pos_r[c]);
+            }
+        }
+        df_gpu.tmp_row_f.reserve(H);
+        df_gpu.tmp_hproj_bf16.resize(static_cast<std::size_t>(df_gpu.selector_rank));
+        ensure_sycl_scratch_capacity(16ull << 20);
+        clear_dflash_graphs();
+        kernel_zero_f32(static_cast<float*>(df_gpu.decode_fc_acc_dev.data()), H);
+        get_sycl_queue().wait();
+        df_gpu.ready = true;
+        df_gpu.enabled = true;
+        if (verbose) {
+            double free_mb = 0.0, used_mb = 0.0, budget_mb = 0.0;
+            query_dxgi_vram_mb(free_mb, used_mb, budget_mb);
+            std::cout << "Qwen4GpuBackend: Glimpse v1 loaded (" << df_gpu.n_layers
+                      << " layers, H=" << df_gpu.hidden << ", I=" << df_gpu.ffn
+                      << ", compact_vocab=" << df_gpu.compact_vocab_size
+                      << ", top_k=" << df_gpu.selector_top_k
+                      << ", ar32=i8, suffix=" << suffix_cap
+                      << ", layers=[";
+            for (std::size_t i = 0; i < df_gpu.target_layers.size(); ++i) {
+                std::cout << (i ? "," : "") << (df_gpu.target_layers[i] + df_gpu.layer_shift);
+            }
+            std::cout << "], w4a8=" << (df_gpu.use_w4a8 ? 1 : 0)
+                      << ", free_vram=" << std::fixed << std::setprecision(1) << free_mb << " MiB)\n";
+        }
+        return true;
+    }
+
     void df_capture_tap_auto(int il, float* acc_dev, const float* res_hc_ptr,
                              const float* mixed_f32, int M, int tok_off, int hc, int embd) {
         if (!df_gpu.ready || il < 0 || il >= static_cast<int>(df_gpu.target_slot_of_layer.size())) return;
@@ -2541,22 +3079,36 @@ struct Qwen4GpuBackend::Impl {
         std::memcpy(df_gpu.p_emb_host.data(), df_gpu.tmp_row_f.data(), H * sizeof(float));
         df_gpu.p_anchor_pos[0] = static_cast<std::int64_t>(anchor_pos);
 
-        // Pre-reserve scratch for exact 2-stage top-16 before any graph capture.
+        // Pre-reserve scratch for exact 2-stage top-16/top-64 before any graph capture.
         ensure_sycl_scratch_capacity(std::max<std::size_t>(4ull << 20,
-            static_cast<std::size_t>(K) * 64u * 16u * (sizeof(float) + sizeof(std::int32_t)) + 65536ull));
+            static_cast<std::size_t>(K) * 64u * 64u * (sizeof(float) + sizeof(std::int32_t)) + 65536ull));
 
         auto enqueue_draft_body = [&](bool graph_mode) {
             const std::int64_t* apos_dev = graph_mode ? df_gpu.p_anchor_pos.data() : nullptr;
+            const bool is_gl = df_gpu.is_glimpse;
             q.memcpy(df_gpu.h_dev.data(), df_gpu.p_emb_host.data(), Bz * H * sizeof(float));
             for (int l = 0; l < df_gpu.n_layers; ++l) {
                 auto& L = df_gpu.layers[static_cast<std::size_t>(l)];
-                kernel_rms_norm_f32(static_cast<const float*>(df_gpu.h_dev.data()),
+                float* h_in_ptr = is_gl
+                    ? static_cast<float*>(((l & 1) ? df_gpu.h_alt_dev : df_gpu.h_dev).data())
+                    : static_cast<float*>(df_gpu.h_dev.data());
+                float* h_out_ptr = is_gl
+                    ? static_cast<float*>(((l & 1) ? df_gpu.h_dev : df_gpu.h_alt_dev).data())
+                    : static_cast<float*>(df_gpu.h_dev.data());
+                kernel_rms_norm_f32(h_in_ptr,
                                     static_cast<float*>(df_gpu.norm_dev.data()),
                                     static_cast<const float*>(L.attn_norm_dev->data()), Bz, H, df_gpu.rms_eps);
                 kernel_cast_f32_to_f16(static_cast<const float*>(df_gpu.norm_dev.data()),
                                        static_cast<std::uint16_t*>(df_gpu.norm_f16_dev.data()), Bz * H);
-                df_linear(static_cast<const std::uint16_t*>(df_gpu.norm_f16_dev.data()),
-                          L.w_aconv, static_cast<float*>(df_gpu.d_dev.data()), Bz);
+                if (is_gl && L.w_aconv_f16) {
+                    kernel_linear_xmx_f16_f32(static_cast<const std::uint16_t*>(df_gpu.norm_f16_dev.data()),
+                                              static_cast<const std::uint16_t*>(L.w_aconv_f16->data()),
+                                              nullptr, static_cast<float*>(df_gpu.d_dev.data()),
+                                              Bz, H, 4u * static_cast<std::size_t>(df_gpu.hidden / df_gpu.conv_group));
+                } else {
+                    df_linear(static_cast<const std::uint16_t*>(df_gpu.norm_f16_dev.data()),
+                              L.w_aconv, static_cast<float*>(df_gpu.d_dev.data()), Bz);
+                }
                 kernel_dflash_gconv_f32(static_cast<const float*>(df_gpu.norm_dev.data()),
                                         static_cast<const float*>(df_gpu.d_dev.data()),
                                         static_cast<const float*>(L.a_conv_base_dev->data()),
@@ -2591,23 +3143,41 @@ struct Qwen4GpuBackend::Impl {
                     static_cast<const float*>(df_gpu.vb_out_dev.data()),
                     static_cast<float*>(df_gpu.attn_out_dev.data()),
                     anchor_pos, B, df_gpu.n_heads, df_gpu.n_kv,
-                    df_gpu.sliding_window, df_gpu.ring_cap, attn_scale, apos_dev);
+                    df_gpu.sliding_window, df_gpu.ring_cap, attn_scale, apos_dev, is_gl);
                 kernel_cast_f32_to_f16(static_cast<const float*>(df_gpu.attn_out_dev.data()),
                                        static_cast<std::uint16_t*>(df_gpu.norm_f16_dev.data()), Bz * Q);
                 df_linear(static_cast<const std::uint16_t*>(df_gpu.norm_f16_dev.data()),
                           L.w_o, static_cast<float*>(df_gpu.d_o_dev.data()), Bz);
-                kernel_dflash_gconv_f32(static_cast<const float*>(df_gpu.d_o_dev.data()),
-                                        static_cast<const float*>(df_gpu.d_dev.data()),
-                                        static_cast<const float*>(L.a_conv_base_dev->data()),
-                                        static_cast<const float*>(df_gpu.h_dev.data()),
-                                        static_cast<const float*>(L.ffn_norm_dev->data()),
-                                        static_cast<float*>(df_gpu.norm2_dev.data()),
-                                        static_cast<float*>(df_gpu.hh_dev.data()),
-                                        B, df_gpu.hidden, df_gpu.conv_group, 1, df_gpu.rms_eps);
+                if (is_gl) {
+                    kernel_dflash_gconv_f32(static_cast<const float*>(df_gpu.d_o_dev.data()),
+                                            static_cast<const float*>(df_gpu.d_dev.data()),
+                                            static_cast<const float*>(L.a_conv_base_dev->data()),
+                                            h_in_ptr,
+                                            static_cast<const float*>(L.ffn_norm_dev->data()),
+                                            static_cast<float*>(df_gpu.norm2_dev.data()),
+                                            h_out_ptr,
+                                            B, df_gpu.hidden, df_gpu.conv_group, 1, df_gpu.rms_eps);
+                } else {
+                    kernel_dflash_gconv_f32(static_cast<const float*>(df_gpu.d_o_dev.data()),
+                                            static_cast<const float*>(df_gpu.d_dev.data()),
+                                            static_cast<const float*>(L.a_conv_base_dev->data()),
+                                            static_cast<const float*>(df_gpu.h_dev.data()),
+                                            static_cast<const float*>(L.ffn_norm_dev->data()),
+                                            static_cast<float*>(df_gpu.norm2_dev.data()),
+                                            static_cast<float*>(df_gpu.hh_dev.data()),
+                                            B, df_gpu.hidden, df_gpu.conv_group, 1, df_gpu.rms_eps);
+                }
                 kernel_cast_f32_to_f16(static_cast<const float*>(df_gpu.norm2_dev.data()),
                                        static_cast<std::uint16_t*>(df_gpu.norm_f16_dev.data()), Bz * H);
-                df_linear(static_cast<const std::uint16_t*>(df_gpu.norm_f16_dev.data()),
-                          L.w_fconv, static_cast<float*>(df_gpu.d_dev.data()), Bz);
+                if (is_gl && L.w_fconv_f16) {
+                    kernel_linear_xmx_f16_f32(static_cast<const std::uint16_t*>(df_gpu.norm_f16_dev.data()),
+                                              static_cast<const std::uint16_t*>(L.w_fconv_f16->data()),
+                                              nullptr, static_cast<float*>(df_gpu.d_dev.data()),
+                                              Bz, H, 4u * static_cast<std::size_t>(df_gpu.hidden / df_gpu.conv_group));
+                } else {
+                    df_linear(static_cast<const std::uint16_t*>(df_gpu.norm_f16_dev.data()),
+                              L.w_fconv, static_cast<float*>(df_gpu.d_dev.data()), Bz);
+                }
                 kernel_dflash_gconv_f32(static_cast<const float*>(df_gpu.norm2_dev.data()),
                                         static_cast<const float*>(df_gpu.d_dev.data()),
                                         static_cast<const float*>(L.f_conv_base_dev->data()),
@@ -2625,15 +3195,30 @@ struct Qwen4GpuBackend::Impl {
                                          static_cast<std::uint16_t*>(df_gpu.mlp_act16_dev.data()), Bz * I);
                 df_linear(static_cast<const std::uint16_t*>(df_gpu.mlp_act16_dev.data()),
                           L.w_down, static_cast<float*>(df_gpu.d_o_dev.data()), Bz);
-                kernel_dflash_gconv_f32(static_cast<const float*>(df_gpu.d_o_dev.data()),
-                                        static_cast<const float*>(df_gpu.d_dev.data()),
-                                        static_cast<const float*>(L.f_conv_base_dev->data()),
-                                        static_cast<const float*>(df_gpu.hh_dev.data()),
-                                        nullptr, nullptr,
-                                        static_cast<float*>(df_gpu.h_dev.data()),
-                                        B, df_gpu.hidden, df_gpu.conv_group, 1, df_gpu.rms_eps);
+                if (is_gl) {
+                    kernel_dflash_gconv_f32(static_cast<const float*>(df_gpu.d_o_dev.data()),
+                                            static_cast<const float*>(df_gpu.d_dev.data()),
+                                            static_cast<const float*>(L.f_conv_base_dev->data()),
+                                            h_out_ptr,
+                                            nullptr, nullptr,
+                                            h_out_ptr,
+                                            B, df_gpu.hidden, df_gpu.conv_group, 1, df_gpu.rms_eps,
+                                            h_in_ptr,
+                                            static_cast<const float*>(L.inj_gate_dev->data()));
+                } else {
+                    kernel_dflash_gconv_f32(static_cast<const float*>(df_gpu.d_o_dev.data()),
+                                            static_cast<const float*>(df_gpu.d_dev.data()),
+                                            static_cast<const float*>(L.f_conv_base_dev->data()),
+                                            static_cast<const float*>(df_gpu.hh_dev.data()),
+                                            nullptr, nullptr,
+                                            static_cast<float*>(df_gpu.h_dev.data()),
+                                            B, df_gpu.hidden, df_gpu.conv_group, 1, df_gpu.rms_eps);
+                }
             }
-            kernel_rms_norm_f32(static_cast<const float*>(df_gpu.h_dev.data()),
+            const float* h_final = is_gl
+                ? static_cast<const float*>(((df_gpu.n_layers & 1) ? df_gpu.h_alt_dev : df_gpu.h_dev).data())
+                : static_cast<const float*>(df_gpu.h_dev.data());
+            kernel_rms_norm_f32(h_final,
                                 static_cast<float*>(df_gpu.hh_dev.data()),
                                 static_cast<const float*>(df_gpu.out_norm_dev->data()), Bz, H, df_gpu.rms_eps);
             q.memcpy(df_gpu.h_fin_dev.data(),
@@ -2642,22 +3227,50 @@ struct Qwen4GpuBackend::Impl {
             kernel_cast_f32_to_f16(static_cast<const float*>(df_gpu.h_fin_dev.data()),
                                    static_cast<std::uint16_t*>(df_gpu.h_norm16_dev.data()),
                                    static_cast<std::size_t>(K) * H);
-            df_linear(static_cast<const std::uint16_t*>(df_gpu.h_norm16_dev.data()),
-                      *lm_w, static_cast<float*>(df_gpu.logits_dev.data()),
-                      static_cast<std::size_t>(K));
-            kernel_dflash_top16_f32(static_cast<const float*>(df_gpu.logits_dev.data()),
-                                    static_cast<float*>(df_gpu.top16_val_dev.data()),
-                                    static_cast<std::int32_t*>(df_gpu.top16_idx_dev.data()),
-                                    K, vocab);
-            df_linear(static_cast<const std::uint16_t*>(df_gpu.h_norm16_dev.data()),
-                      df_gpu.w_sel_h, static_cast<float*>(df_gpu.sel_hproj_dev.data()),
-                      static_cast<std::size_t>(K));
-            q.memcpy(df_gpu.p_top16_val.data(), df_gpu.top16_val_dev.data(),
-                     static_cast<std::size_t>(K) * 16 * sizeof(float));
-            q.memcpy(df_gpu.p_top16_idx.data(), df_gpu.top16_idx_dev.data(),
-                     static_cast<std::size_t>(K) * 16 * sizeof(std::int32_t));
-            q.memcpy(df_gpu.p_sel_hproj.data(), df_gpu.sel_hproj_dev.data(),
-                     static_cast<std::size_t>(K) * static_cast<std::size_t>(df_gpu.selector_rank) * sizeof(float));
+            if (is_gl) {
+                const std::size_t cv = static_cast<std::size_t>(df_gpu.compact_vocab_size);
+                df_linear(static_cast<const std::uint16_t*>(df_gpu.h_norm16_dev.data()),
+                          df_gpu.compact_lm_w, static_cast<float*>(df_gpu.logits_dev.data()),
+                          static_cast<std::size_t>(K));
+                kernel_dflash_top64_f32(static_cast<const float*>(df_gpu.logits_dev.data()),
+                                        static_cast<float*>(df_gpu.top64_val_dev.data()),
+                                        static_cast<std::int32_t*>(df_gpu.top64_idx_dev.data()),
+                                        K, cv);
+                if (df_gpu.w_sel_h_f16) {
+                    kernel_linear_xmx_f16_f32(static_cast<const std::uint16_t*>(df_gpu.h_norm16_dev.data()),
+                                              static_cast<const std::uint16_t*>(df_gpu.w_sel_h_f16->data()),
+                                              nullptr, static_cast<float*>(df_gpu.sel_hproj_dev.data()),
+                                              static_cast<std::size_t>(K), H,
+                                              static_cast<std::size_t>(df_gpu.selector_rank));
+                } else {
+                    df_linear(static_cast<const std::uint16_t*>(df_gpu.h_norm16_dev.data()),
+                              df_gpu.w_sel_h, static_cast<float*>(df_gpu.sel_hproj_dev.data()),
+                              static_cast<std::size_t>(K));
+                }
+                q.memcpy(df_gpu.p_top64_val.data(), df_gpu.top64_val_dev.data(),
+                         static_cast<std::size_t>(K) * 64u * sizeof(float));
+                q.memcpy(df_gpu.p_top64_idx.data(), df_gpu.top64_idx_dev.data(),
+                         static_cast<std::size_t>(K) * 64u * sizeof(std::int32_t));
+                q.memcpy(df_gpu.p_sel_hproj.data(), df_gpu.sel_hproj_dev.data(),
+                         static_cast<std::size_t>(K) * static_cast<std::size_t>(df_gpu.selector_rank) * sizeof(float));
+            } else {
+                df_linear(static_cast<const std::uint16_t*>(df_gpu.h_norm16_dev.data()),
+                          *lm_w, static_cast<float*>(df_gpu.logits_dev.data()),
+                          static_cast<std::size_t>(K));
+                kernel_dflash_top16_f32(static_cast<const float*>(df_gpu.logits_dev.data()),
+                                        static_cast<float*>(df_gpu.top16_val_dev.data()),
+                                        static_cast<std::int32_t*>(df_gpu.top16_idx_dev.data()),
+                                        K, vocab);
+                df_linear(static_cast<const std::uint16_t*>(df_gpu.h_norm16_dev.data()),
+                          df_gpu.w_sel_h, static_cast<float*>(df_gpu.sel_hproj_dev.data()),
+                          static_cast<std::size_t>(K));
+                q.memcpy(df_gpu.p_top16_val.data(), df_gpu.top16_val_dev.data(),
+                         static_cast<std::size_t>(K) * 16 * sizeof(float));
+                q.memcpy(df_gpu.p_top16_idx.data(), df_gpu.top16_idx_dev.data(),
+                         static_cast<std::size_t>(K) * 16 * sizeof(std::int32_t));
+                q.memcpy(df_gpu.p_sel_hproj.data(), df_gpu.sel_hproj_dev.data(),
+                         static_cast<std::size_t>(K) * static_cast<std::size_t>(df_gpu.selector_rank) * sizeof(float));
+            }
         };
 
         bool ran_graph = false;
@@ -2665,7 +3278,8 @@ struct Qwen4GpuBackend::Impl {
             void* cur_scratch = get_sycl_scratch(1);
             auto& slot = df_draft_graphs_[B];
             if (!slot.valid || slot.vocab != static_cast<int>(vocab) ||
-                slot.use_w4a8 != df_gpu.use_w4a8 || slot.scratch_ptr != cur_scratch) {
+                slot.use_w4a8 != df_gpu.use_w4a8 || slot.is_glimpse != df_gpu.is_glimpse ||
+                slot.scratch_ptr != cur_scratch) {
                 try {
                     q.wait();
                     namespace syclexp = sycl::ext::oneapi::experimental;
@@ -2678,6 +3292,7 @@ struct Qwen4GpuBackend::Impl {
                     slot.exec.emplace(g.finalize());
                     slot.vocab = static_cast<int>(vocab);
                     slot.use_w4a8 = df_gpu.use_w4a8;
+                    slot.is_glimpse = df_gpu.is_glimpse;
                     slot.scratch_ptr = cur_scratch;
                     slot.valid = true;
                 } catch (const std::exception& e) {
@@ -2699,7 +3314,115 @@ struct Qwen4GpuBackend::Impl {
             q.wait();
         }
 
-        // Host selector lattice walk: predecessor starts at anchor_tok.
+        // Host selector / AR32 decoding
+        if (df_gpu.is_glimpse) {
+            const int R = df_gpu.selector_rank;
+            const int TK = 64;
+            const int cv = df_gpu.compact_vocab_size;
+            const float eff_top_p = (top_p > 0.0f && top_p < 1.0f)
+                ? std::min(top_p, df_gpu.proposal_top_p) : df_gpu.proposal_top_p;
+            xedraft_ar32_warm_start(df_gpu.ar32_w, df_gpu.ar32_ws, K,
+                                    df_gpu.xe_hash_hist.recent(1),
+                                    df_gpu.xe_hash_hist.recent(0));
+            std::int32_t pending[16];
+            pending[0] = anchor_tok;
+            int local_ids[64];
+            float sel_scores[64];
+            int order[64];
+            float probs[64];
+            out_drafts.reserve(static_cast<std::size_t>(K));
+            if (out_q_sparse) out_q_sparse->reserve(static_cast<std::size_t>(K));
+            std::mt19937_64 df_rng(seed);
+            std::uniform_real_distribution<double> df_u01(0.0, 1.0);
+            for (int step = 0; step < K; ++step) {
+                const float* raw_vals = df_gpu.p_top64_val.data() + static_cast<std::size_t>(step) * 64u;
+                const std::int32_t* raw_ids = df_gpu.p_top64_idx.data() + static_cast<std::size_t>(step) * 64u;
+                const float* hproj = df_gpu.p_sel_hproj.data() + static_cast<std::size_t>(step) * static_cast<std::size_t>(R);
+                for (int ci = 0; ci < TK; ++ci) {
+                    const std::int32_t cid = raw_ids[ci];
+                    local_ids[ci] = (cid >= 0 && cid < cv)
+                        ? df_gpu.compact_vocab_map[static_cast<std::size_t>(cid)] : -1;
+                }
+                for (int r = 0; r < R; ++r) {
+                    df_gpu.tmp_hproj_bf16[static_cast<std::size_t>(r)] = dspine_f32_to_bf16(hproj[r]);
+                }
+                int copy_len = 0;
+                const int copy_tok = df_gpu.xe_hash_hist.match_next(
+                    pending, 1 + step, std::max(3, df_gpu.min_hint_match), copy_len);
+                (void)xedraft_ar32_step(df_gpu.ar32_w, df_gpu.ar32_ws, step, pending[step],
+                                        df_gpu.tmp_hproj_bf16.data(), local_ids, raw_vals, TK,
+                                        copy_tok, copy_len, df_gpu.copy_inject_min_len, sel_scores);
+                int best_ci = 0;
+                float best_s = -std::numeric_limits<float>::infinity();
+                for (int ci = 0; ci < TK; ++ci) {
+                    if (local_ids[ci] >= 0 && sel_scores[ci] > best_s) {
+                        best_s = sel_scores[ci];
+                        best_ci = ci;
+                    }
+                }
+                int picked_ci = best_ci;
+                if (temperature > 0.0f && std::isfinite(best_s)) {
+                    int n_ord = 0;
+                    for (int ci = 0; ci < TK; ++ci) {
+                        if (local_ids[ci] >= 0 && std::isfinite(sel_scores[ci])) order[n_ord++] = ci;
+                    }
+                    std::sort(order, order + n_ord, [&](int a, int b) { return sel_scores[a] > sel_scores[b]; });
+                    if (top_k > 0 && top_k < n_ord) n_ord = top_k;
+                    const float inv_t = 1.0f / temperature;
+                    const float max_s = (n_ord > 0) ? sel_scores[order[0]] : 0.0f;
+                    double sum_e = 0.0;
+                    for (int oi = 0; oi < n_ord; ++oi) {
+                        const int ci = order[oi];
+                        const double ev = std::exp(static_cast<double>(sel_scores[ci] - max_s) * static_cast<double>(inv_t));
+                        probs[ci] = static_cast<float>(ev);
+                        sum_e += ev;
+                    }
+                    if (sum_e > 0.0 && n_ord > 0) {
+                        const float inv_s = static_cast<float>(1.0 / sum_e);
+                        for (int oi = 0; oi < n_ord; ++oi) probs[order[oi]] *= inv_s;
+                        if (eff_top_p > 0.0f && eff_top_p < 1.0f) {
+                            double cum = 0.0;
+                            int keep_n = n_ord;
+                            for (int oi = 0; oi < n_ord; ++oi) {
+                                cum += static_cast<double>(probs[order[oi]]);
+                                if (cum >= static_cast<double>(eff_top_p)) { keep_n = oi + 1; break; }
+                            }
+                            n_ord = keep_n;
+                            double re_sum = 0.0;
+                            for (int oi = 0; oi < n_ord; ++oi) re_sum += static_cast<double>(probs[order[oi]]);
+                            if (re_sum > 0.0) {
+                                const float inv_r = static_cast<float>(1.0 / re_sum);
+                                for (int oi = 0; oi < n_ord; ++oi) probs[order[oi]] *= inv_r;
+                            }
+                        }
+                        const double u = df_u01(df_rng);
+                        double cdf = 0.0;
+                        picked_ci = order[n_ord - 1];
+                        for (int oi = 0; oi < n_ord; ++oi) {
+                            cdf += static_cast<double>(probs[order[oi]]);
+                            if (u < cdf) { picked_ci = order[oi]; break; }
+                        }
+                        if (out_q_sparse) {
+                            std::vector<std::pair<std::int32_t, float>> sp;
+                            sp.reserve(static_cast<std::size_t>(n_ord));
+                            for (int oi = 0; oi < n_ord; ++oi) {
+                                const int ci = order[oi];
+                                if (probs[ci] > 0.0f) sp.emplace_back(local_ids[ci], probs[ci]);
+                            }
+                            out_q_sparse->push_back(std::move(sp));
+                        }
+                    } else if (out_q_sparse) {
+                        out_q_sparse->push_back({{local_ids[picked_ci], 1.0f}});
+                    }
+                } else if (out_q_sparse) {
+                    out_q_sparse->push_back({{local_ids[picked_ci], 1.0f}});
+                }
+                const std::int32_t picked = local_ids[picked_ci];
+                out_drafts.push_back(picked);
+                pending[1 + step] = picked;
+            }
+            return !out_drafts.empty();
+        }
         const int R = df_gpu.selector_rank;
         const int TK = df_gpu.selector_top_k;
         auto& pred_row = df_gpu.tmp_pred_row;
@@ -2832,6 +3555,7 @@ struct Qwen4GpuBackend::Impl {
             q.memset(df_gpu.decode_fc_acc_dev.data(), 0, df_gpu.decode_fc_acc_dev.size());
         }
         df_gpu.tap_capture_decode = false;
+        if (df_gpu.is_glimpse) df_gpu.xe_hash_hist.reset();
         q.wait();
     }
 
@@ -4072,6 +4796,7 @@ struct Qwen4GpuBackend::Impl {
         std::optional<SyclGraphExec> exec;
         int vocab = 0;
         bool use_w4a8 = false;
+        bool is_glimpse = false;
         void* scratch_ptr = nullptr;
         bool valid = false;
     };
@@ -6774,15 +7499,29 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
     if (const char* env = bm_getenv_cstr("BATTLEMAGE_DFLASH_PATH")) {
         if (env[0] != '\0') df_path = env;
     }
+    const bool want_glimpse = []() {
+        const char* g = bm_getenv_cstr("BATTLEMAGE_GLIMPSE");
+        return g && g[0] == '1';
+    }();
     if (df_path.empty() && !model->gguf_path().empty()) {
         const std::size_t sl = model->gguf_path().find_last_of("/\\");
         const std::string dir = (sl == std::string::npos) ? std::string() : model->gguf_path().substr(0, sl + 1);
-        const std::string cand = dir + "sagittarius-a.gguf";
-        std::error_code ec;
-        if (std::filesystem::exists(cand, ec)) df_path = cand;
+        if (want_glimpse) {
+            const std::string gcand = dir + "glimpse-v1";
+            if (Impl::glimpse_is_dir_checkpoint(gcand)) df_path = gcand;
+        }
+        if (df_path.empty()) {
+            const std::string cand = dir + "sagittarius-a.gguf";
+            std::error_code ec;
+            if (std::filesystem::exists(cand, ec)) df_path = cand;
+        }
     }
     if (im.spec_mode_ == 4 && !df_path.empty()) {
-        im.load_dflash_gpu(model, df_path);
+        if (Impl::glimpse_is_dir_checkpoint(df_path)) {
+            im.load_glimpse_gpu(model, df_path);
+        } else {
+            im.load_dflash_gpu(model, df_path);
+        }
     }
     im.pos_pinned.ensure(1);
     im.pos_pinned[0] = -1;
@@ -12807,8 +13546,17 @@ void Qwen4GpuBackend::mtp_reset_state() {
 void Qwen4GpuBackend::init_dflash(const Model* model, const std::string& gguf_path) {
     if (!impl_ || impl_->df_gpu.ready) return;
     if (impl_->spec_mode_ == 4 && !gguf_path.empty()) {
-        impl_->load_dflash_gpu(model, gguf_path);
+        if (Impl::glimpse_is_dir_checkpoint(gguf_path)) {
+            impl_->load_glimpse_gpu(model, gguf_path);
+        } else {
+            impl_->load_dflash_gpu(model, gguf_path);
+        }
     }
+}
+
+void Qwen4GpuBackend::dflash_observe_tokens(const std::int32_t* tokens, std::size_t count) {
+    if (!impl_ || !impl_->df_gpu.ready || !impl_->df_gpu.is_glimpse || !tokens || count == 0) return;
+    impl_->df_gpu.xe_hash_hist.append(tokens, static_cast<int>(count));
 }
 
 void Qwen4GpuBackend::dflash_reset_state() {

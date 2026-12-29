@@ -208,6 +208,7 @@ public:
     bool has_dflash() const override;
     bool exl3_active() const override;
     bool dflash_ingest_taps(int pos0, int N) override;
+    void dflash_observe_tokens(const std::int32_t* tokens, std::size_t count) override;
     bool dflash_draft_tokens(std::int64_t anchor_pos, std::int32_t anchor_tok,
                              int k, std::vector<std::int32_t>& out_drafts,
                              float temperature = 0.0f, float top_p = 1.0f,

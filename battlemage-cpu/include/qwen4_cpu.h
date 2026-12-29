@@ -354,6 +354,7 @@ public:
     // compute context K/V from the captured target taps and write into the ring.
     virtual bool dflash_ingest_taps(int /*pos0*/, int /*N*/) { return false; }
     // Stage 2: draft `k` tokens after `anchor_pos` using `anchor_tok`; returns token ids.
+    virtual void dflash_observe_tokens(const std::int32_t* /*tokens*/, std::size_t /*count*/) {}
     virtual bool dflash_draft_tokens(std::int64_t /*anchor_pos*/, std::int32_t /*anchor_tok*/,
                                      int /*k*/, std::vector<std::int32_t>& /*out_drafts*/,
                                      float /*temperature*/ = 0.0f, float /*top_p*/ = 1.0f,
@@ -441,6 +442,7 @@ public:
                               const std::vector<std::int32_t>& tokens,
                               int accepted_idx);
     bool has_dflash() const;
+    void dflash_observe_tokens(const std::int32_t* tokens, std::size_t count);
     bool dflash_draft_tokens(std::int64_t anchor_pos, std::int32_t anchor_tok,
                              int k, std::vector<std::int32_t>& out_drafts,
                              float temperature = 0.0f, float top_p = 1.0f,

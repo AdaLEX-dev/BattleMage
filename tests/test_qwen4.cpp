@@ -10,6 +10,7 @@
 #include "runtime.h"
 #include "gguf_reader.h"
 #include "quant.h"
+#include "../battlemage-runtime/src/xedraft_ar32.h"
 
 #include <algorithm>
 #include <chrono>
@@ -3685,6 +3686,171 @@ void test_exl3_wpack_esimd_parity() {
     }
 }
 
+void test_glimpse_kernels_and_ar32() {
+    std::cout << "[test 17] Glimpse v1 inj_gate gconv, exact top-64 & AR32/suffix ring...\n";
+    auto& q = get_sycl_queue();
+    std::mt19937 rng(20261230);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    // 1. kernel_dflash_gconv_f32 with side=1, inj_src & inj_gate
+    {
+        const int B = 4, H = 64, GSIZE = 16, G = H / GSIZE;
+        std::vector<float> x(B * H), dyn(B * 4 * G), base(4 * H), add_r(B * H), inj_s(B * H), inj_g(H);
+        for (auto& v : x) v = dist(rng);
+        for (auto& v : dyn) v = dist(rng);
+        for (auto& v : base) v = dist(rng);
+        for (auto& v : add_r) v = dist(rng);
+        for (auto& v : inj_s) v = dist(rng);
+        for (auto& v : inj_g) v = dist(rng);
+
+        Buffer dx(x.size() * 4), ddyn(dyn.size() * 4), dbase(base.size() * 4),
+               dadd(add_r.size() * 4), dis(inj_s.size() * 4), dig(inj_g.size() * 4), dy(B * H * 4);
+        dx.host_to_device(x.data(), dx.size());
+        ddyn.host_to_device(dyn.data(), ddyn.size());
+        dbase.host_to_device(base.data(), dbase.size());
+        dadd.host_to_device(add_r.data(), dadd.size());
+        dis.host_to_device(inj_s.data(), dis.size());
+        dig.host_to_device(inj_g.data(), dig.size());
+        kernel_dflash_gconv_f32(static_cast<const float*>(dx.data()),
+                                static_cast<const float*>(ddyn.data()),
+                                static_cast<const float*>(dbase.data()),
+                                static_cast<const float*>(dadd.data()),
+                                nullptr, nullptr,
+                                static_cast<float*>(dy.data()),
+                                B, H, GSIZE, 1, 1e-6f,
+                                static_cast<const float*>(dis.data()),
+                                static_cast<const float*>(dig.data()));
+        q.wait();
+        std::vector<float> got(B * H);
+        dy.device_to_host(got.data(), dy.size());
+        float max_err = 0.0f;
+        for (int p = 0; p < B; ++p) {
+            for (int c = 0; c < H; ++c) {
+                const int g = c / GSIZE;
+                const float* xp = x.data() + p * H;
+                const float* dp0 = dyn.data() + (p * 4 + 2) * G;
+                const float* dp1 = dp0 + G;
+                const float* b0 = base.data() + 2 * H;
+                const float* b1 = b0 + H;
+                float ref = (b0[c] + dp0[g]) * xp[c];
+                if (p >= 1) ref += (b1[c] + dp1[g]) * xp[c - H];
+                ref += add_r[p * H + c];
+                if (p >= 1) ref += inj_g[c] * inj_s[(p - 1) * H + c];
+                max_err = std::max(max_err, std::fabs(got[p * H + c] - ref));
+            }
+        }
+        std::cout << "  [gconv inj_gate B=4 H=64] max_abs_err=" << max_err << "\n";
+        BM_CHECK(max_err < 1e-5f);
+    }
+
+    // 2. kernel_dflash_top64_f32 exact bit-for-bit match vs std::partial_sort
+    {
+        const int rows = 7;
+        const std::size_t vocab = 65536;
+        std::vector<float> logits(static_cast<std::size_t>(rows) * vocab);
+        std::uniform_real_distribution<float> ld(-10.0f, 10.0f);
+        for (auto& v : logits) v = ld(rng);
+        // Inject explicit ties
+        logits[100] = 9.5f;
+        logits[4096] = 9.5f;
+        logits[65000] = 9.5f;
+        Buffer dl(logits.size() * 4), dv(rows * 64 * 4), di(rows * 64 * 4);
+        dl.host_to_device(logits.data(), dl.size());
+        kernel_dflash_top64_f32(static_cast<const float*>(dl.data()),
+                                static_cast<float*>(dv.data()),
+                                static_cast<std::int32_t*>(di.data()), rows, vocab);
+        q.wait();
+        const auto t0 = std::chrono::steady_clock::now();
+        kernel_dflash_top64_f32(static_cast<const float*>(dl.data()),
+                                static_cast<float*>(dv.data()),
+                                static_cast<std::int32_t*>(di.data()), rows, vocab);
+        q.wait();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::vector<float> gv(rows * 64);
+        std::vector<std::int32_t> gi(rows * 64);
+        dv.device_to_host(gv.data(), dv.size());
+        di.device_to_host(gi.data(), di.size());
+        for (int r = 0; r < rows; ++r) {
+            std::vector<std::int32_t> idx(vocab);
+            for (std::size_t i = 0; i < vocab; ++i) idx[i] = static_cast<std::int32_t>(i);
+            const float* lr = logits.data() + static_cast<std::size_t>(r) * vocab;
+            std::partial_sort(idx.begin(), idx.begin() + 64, idx.end(), [&](std::int32_t a, std::int32_t b) {
+                if (lr[a] != lr[b]) return lr[a] > lr[b];
+                return a < b;
+            });
+            for (int k = 0; k < 64; ++k) {
+                BM_CHECK(gi[r * 64 + k] == idx[k]);
+                BM_CHECK(gv[r * 64 + k] == lr[idx[k]]);
+            }
+        }
+        std::cout << "  [exact top-64 rows=7 vocab=65536] EXACT bit-for-bit match (" << ms << " ms)\n";
+    }
+
+    // 3. XeDraftHashSuffixRing + synthetic XeDraftAR32Weights prepare_i8/warm_start/step
+    {
+        XeDraftHashSuffixRing ring(128);
+        const std::int32_t hist[] = {10, 20, 30, 40, 50, 11, 20, 30, 40, 99};
+        ring.append(hist, 10);
+        const std::int32_t pending[] = {20, 30, 40};
+        int mlen = 0;
+        const int nxt = ring.match_next(pending, 3, 3, mlen);
+        BM_CHECK(nxt == 99 && mlen == 3); // most-recent match wins ties
+        const std::int32_t pending4[] = {10, 20, 30, 40};
+        int mlen4 = 0;
+        const int nxt4 = ring.match_next(pending4, 4, 3, mlen4);
+        BM_CHECK(nxt4 == 50 && mlen4 == 4); // longer match beats recency
+
+        XeDraftAR32Weights aw;
+        aw.ar_dim = 32;
+        aw.n_heads = 2;
+        aw.ffn_dim = 64;
+        aw.cal_hidden = 8;
+        aw.max_k = 7;
+        aw.vocab_size = 64;
+        aw.rms_eps = 1e-6f;
+        const int D = aw.ar_dim, F = aw.ffn_dim, H = aw.n_heads, C = aw.cal_hidden, V = aw.vocab_size;
+        aw.v_in_bf16.assign(V * D, dspine_f32_to_bf16(0.01f));
+        aw.v_out_bf16.assign(V * D, dspine_f32_to_bf16(0.01f));
+        aw.b_out_f32.assign(V, 0.0f);
+        aw.w_hist.assign(D * 2 * D, 0.01f);
+        aw.rms_hist.assign(D, 1.0f);
+        aw.e_depth.assign(aw.max_k * D, 0.01f);
+        aw.rms_in.assign(D, 1.0f);
+        aw.w_rg.assign(2 * D * 2 * D, 0.01f);
+        aw.b_rg.assign(2 * D, 0.0f);
+        aw.w_h.assign(D * 2 * D, 0.01f);
+        aw.b_h.assign(D, 0.0f);
+        aw.w_q.assign(D * D, 0.01f);
+        aw.w_k.assign(D * D, 0.01f);
+        aw.w_v.assign(D * D, 0.01f);
+        aw.w_o.assign(D * D, 0.01f);
+        aw.w_gate.assign(F * 2 * D, 0.01f);
+        aw.w_up.assign(F * 2 * D, 0.01f);
+        aw.w_down.assign(D * F, 0.01f);
+        aw.rms_out.assign(D, 1.0f);
+        aw.w_sel.assign(D * D, 0.01f);
+        aw.w_gamma.assign(H * D, 0.01f);
+        aw.b_gamma.assign(H, 0.0f);
+        aw.w_cal1.assign(C * (D + XeDraftAR32Weights::kPsiDim), 0.01f);
+        aw.b_cal1.assign(C, 0.0f);
+        aw.w_cal2.assign(4 * C, 0.0f);
+        aw.b_cal2 = {0.0f, 0.0f, 2.0f, 0.0f}; // positive copy logit weight
+        aw.prepare_i8(true);
+
+        XeDraftAR32Workspace ws;
+        xedraft_ar32_warm_start(aw, ws, 4, 30, 40);
+        std::vector<std::uint16_t> z(3 * D, dspine_f32_to_bf16(0.1f));
+        int cand_ids[64];
+        float raw_u[64];
+        float out_s[64];
+        for (int i = 0; i < 64; ++i) { cand_ids[i] = i; raw_u[i] = 0.0f; }
+        (void)xedraft_ar32_step(aw, ws, 0, 40, z.data(), cand_ids, raw_u, 64, 50, 4, 3, out_s);
+        for (int i = 0; i < 64; ++i) BM_CHECK(std::isfinite(out_s[i]));
+        BM_CHECK(out_s[50] > out_s[0]);
+        std::cout << "  [AR32 + suffix ring] copy_tok=50 boosted (" << out_s[50] << " > " << out_s[0] << ")\n";
+    }
+}
+
 #endif
 
 } // namespace
@@ -3709,6 +3875,7 @@ int main() {
         test_exl3_mul1_parity();
         test_exl3_stream_v2();
         test_exl3_wpack_esimd_parity();
+        test_glimpse_kernels_and_ar32();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;

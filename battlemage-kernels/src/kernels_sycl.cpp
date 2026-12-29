@@ -13190,7 +13190,8 @@ void kernel_dflash_gather_taps_f32(const float* tap_src, float* dst, int start_p
 
 void kernel_dflash_gconv_f32(const float* x, const float* dyn_coeff, const float* base,
                              const float* add_residual, const float* norm_w, float* norm_out,
-                             float* y_out, int B, int H, int group_size, int side, float eps) {
+                             float* y_out, int B, int H, int group_size, int side, float eps,
+                             const float* inj_src, const float* inj_gate) {
     if (!x || !dyn_coeff || !base || !y_out || B <= 0 || H <= 0 || group_size <= 0) return;
     auto& q = get_sycl_queue();
     const int G = H / group_size;
@@ -13212,6 +13213,9 @@ void kernel_dflash_gconv_f32(const float* x, const float* dyn_coeff, const float
         }
         if (add_residual) {
             acc += add_residual[idx[0]];
+        }
+        if (side == 1 && inj_src && inj_gate && p >= 1) {
+            acc += inj_gate[c] * inj_src[static_cast<std::size_t>(p - 1) * hz + static_cast<std::size_t>(c)];
         }
         y_out[idx[0]] = sycl::isfinite(acc) ? acc : 0.0f;
     });
@@ -13495,6 +13499,246 @@ void kernel_dflash_top16_f32(const float* logits, float* out_vals, std::int32_t*
     });
 }
 
+void kernel_dflash_top64_f32(const float* logits, float* out_vals, std::int32_t* out_ids,
+                             int rows, std::size_t vocab) {
+    if (!logits || !out_vals || !out_ids || rows <= 0) return;
+    auto& q = get_sycl_queue();
+    constexpr std::size_t CHUNKS = 32u;
+    constexpr std::size_t KTOP = 64u;
+    constexpr std::size_t WG = 128u;
+    if (vocab == 0) {
+        q.parallel_for(sycl::range<1>(static_cast<std::size_t>(rows) * KTOP), [=](sycl::id<1> idx) {
+            out_vals[idx[0]] = -std::numeric_limits<float>::infinity();
+            out_ids[idx[0]] = -1;
+        });
+        return;
+    }
+    const std::size_t chunk_sz = ceil_div(vocab, CHUNKS);
+    const std::size_t s1_elems = static_cast<std::size_t>(rows) * CHUNKS * KTOP;
+    const std::size_t v_bytes = ((s1_elems * sizeof(float)) + 255u) & ~std::size_t(255u);
+    const std::size_t i_bytes = ((s1_elems * sizeof(std::int32_t)) + 255u) & ~std::size_t(255u);
+    auto* scratch = static_cast<std::uint8_t*>(get_sycl_scratch(v_bytes + i_bytes));
+    auto* s1_vals = reinterpret_cast<float*>(scratch);
+    auto* s1_ids = reinterpret_cast<std::int32_t*>(scratch + v_bytes);
+
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<std::int32_t, 1> sm_picked(KTOP, h);
+        sycl::local_accessor<std::uint64_t, 1> sm_key(1, h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<std::size_t>(rows) * CHUNKS * WG, WG),
+                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            const std::size_t g = item.get_group(0);
+            const std::size_t row = g / CHUNKS;
+            const std::size_t c = g % CHUNKS;
+            const std::size_t tid = item.get_local_id(0);
+            const std::size_t lane = tid & 15u;
+            auto sg = item.get_sub_group();
+            const std::size_t c_begin = c * chunk_sz;
+            const std::size_t c_end = sycl::min(vocab, c_begin + chunk_sz);
+            const float* lr = logits + row * vocab;
+            float* dst_v = s1_vals + (row * CHUNKS + c) * KTOP;
+            std::int32_t* dst_i = s1_ids + (row * CHUNKS + c) * KTOP;
+
+            if (c_begin >= c_end) {
+                if (tid < KTOP) {
+                    dst_v[tid] = -std::numeric_limits<float>::infinity();
+                    dst_i[tid] = -1;
+                }
+                return;
+            }
+            if (chunk_sz <= 16u * WG) {
+                std::uint64_t rkey[16];
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const std::size_t t = c_begin + tid + static_cast<std::size_t>(j) * WG;
+                    if (t < c_end) {
+                        const float v = lr[t];
+                        if (sycl::isfinite(v)) {
+                            std::uint32_t bits = sycl::bit_cast<std::uint32_t>(v);
+                            if (bits == 0x80000000u) bits = 0u;
+                            const std::uint32_t ord = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+                            rkey[j] = (static_cast<std::uint64_t>(ord) << 32) |
+                                      (0xFFFFFFFFu - static_cast<std::uint32_t>(t));
+                        } else {
+                            rkey[j] = 0ull;
+                        }
+                    } else {
+                        rkey[j] = 0ull;
+                    }
+                }
+                for (std::size_t k = 0; k < KTOP; ++k) {
+                    if (tid == 0) sm_key[0] = 0ull;
+                    sycl::group_barrier(item.get_group());
+                    std::uint64_t local_key = 0ull;
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        if (rkey[j] > local_key) local_key = rkey[j];
+                    }
+                    for (std::uint32_t off = 8; off > 0; off >>= 1) {
+                        const std::uint64_t ov = sycl::shift_group_left(sg, local_key, off);
+                        if (ov > local_key) local_key = ov;
+                    }
+                    if (lane == 0 && local_key != 0ull) {
+                        sycl::atomic_ref<std::uint64_t, sycl::memory_order::relaxed,
+                                         sycl::memory_scope::work_group,
+                                         sycl::access::address_space::local_space>(sm_key[0])
+                            .fetch_max(local_key);
+                    }
+                    sycl::group_barrier(item.get_group());
+                    const std::uint64_t best = sm_key[0];
+                    if (best != 0ull) {
+                        #pragma unroll
+                        for (int j = 0; j < 16; ++j) {
+                            if (rkey[j] == best) rkey[j] = 0ull;
+                        }
+                    }
+                    if (tid == 0) {
+                        if (best != 0ull) {
+                            const std::int32_t best_id = static_cast<std::int32_t>(
+                                0xFFFFFFFFu - static_cast<std::uint32_t>(best & 0xFFFFFFFFull));
+                            const std::uint32_t ord = static_cast<std::uint32_t>(best >> 32);
+                            const std::uint32_t bits = (ord & 0x80000000u) ? (ord & 0x7FFFFFFFu) : ~ord;
+                            dst_i[k] = best_id;
+                            dst_v[k] = sycl::bit_cast<float>(bits);
+                        } else {
+                            dst_i[k] = -1;
+                            dst_v[k] = -std::numeric_limits<float>::infinity();
+                        }
+                    }
+                }
+                return;
+            }
+            if (tid < KTOP) sm_picked[tid] = -1;
+            sycl::group_barrier(item.get_group());
+
+            for (std::size_t k = 0; k < KTOP; ++k) {
+                if (tid == 0) sm_key[0] = 0ull;
+                sycl::group_barrier(item.get_group());
+                std::uint64_t local_key = 0ull;
+                for (std::size_t t = c_begin + tid; t < c_end; t += WG) {
+                    const std::int32_t ti = static_cast<std::int32_t>(t);
+                    bool excl = false;
+                    for (std::size_t p = 0; p < k; ++p) {
+                        if (sm_picked[p] == ti) { excl = true; break; }
+                    }
+                    if (excl) continue;
+                    const float v = lr[t];
+                    if (!sycl::isfinite(v)) continue;
+                    std::uint32_t bits = sycl::bit_cast<std::uint32_t>(v);
+                    if (bits == 0x80000000u) bits = 0u;
+                    const std::uint32_t ord = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+                    const std::uint64_t key = (static_cast<std::uint64_t>(ord) << 32) |
+                                              (0xFFFFFFFFu - static_cast<std::uint32_t>(ti));
+                    if (key > local_key) local_key = key;
+                }
+                for (std::uint32_t off = 8; off > 0; off >>= 1) {
+                    const std::uint64_t ov = sycl::shift_group_left(sg, local_key, off);
+                    if (ov > local_key) local_key = ov;
+                }
+                if (lane == 0 && local_key != 0ull) {
+                    sycl::atomic_ref<std::uint64_t, sycl::memory_order::relaxed,
+                                     sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>(sm_key[0])
+                        .fetch_max(local_key);
+                }
+                sycl::group_barrier(item.get_group());
+                if (tid == 0) {
+                    const std::uint64_t best = sm_key[0];
+                    if (best != 0ull) {
+                        const std::int32_t best_id = static_cast<std::int32_t>(
+                            0xFFFFFFFFu - static_cast<std::uint32_t>(best & 0xFFFFFFFFull));
+                        const std::uint32_t ord = static_cast<std::uint32_t>(best >> 32);
+                        const std::uint32_t bits = (ord & 0x80000000u) ? (ord & 0x7FFFFFFFu) : ~ord;
+                        sm_picked[k] = best_id;
+                        dst_i[k] = best_id;
+                        dst_v[k] = sycl::bit_cast<float>(bits);
+                    } else {
+                        sm_picked[k] = -1;
+                        dst_i[k] = -1;
+                        dst_v[k] = -std::numeric_limits<float>::infinity();
+                    }
+                }
+                sycl::group_barrier(item.get_group());
+            }
+        });
+    });
+
+    constexpr std::size_t CAND = CHUNKS * KTOP; // 2048
+    constexpr std::size_t PER_THR = CAND / WG;  // 16
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<std::uint64_t, 1> sm_key(1, h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<std::size_t>(rows) * WG, WG),
+                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            const std::size_t row = item.get_group(0);
+            const std::size_t tid = item.get_local_id(0);
+            const std::size_t lane = tid & 15u;
+            auto sg = item.get_sub_group();
+            const float* src_v = s1_vals + row * CAND;
+            const std::int32_t* src_i = s1_ids + row * CAND;
+            std::uint64_t rkey[PER_THR];
+            #pragma unroll
+            for (std::size_t c = 0; c < PER_THR; ++c) {
+                const std::size_t ci = tid * PER_THR + c;
+                const std::int32_t id = src_i[ci];
+                if (id >= 0) {
+                    const float v = src_v[ci];
+                    if (sycl::isfinite(v)) {
+                        std::uint32_t bits = sycl::bit_cast<std::uint32_t>(v);
+                        if (bits == 0x80000000u) bits = 0u;
+                        const std::uint32_t ord = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+                        rkey[c] = (static_cast<std::uint64_t>(ord) << 32) |
+                                  (0xFFFFFFFFu - static_cast<std::uint32_t>(id));
+                    } else {
+                        rkey[c] = 0ull;
+                    }
+                } else {
+                    rkey[c] = 0ull;
+                }
+            }
+
+            for (std::size_t k = 0; k < KTOP; ++k) {
+                if (tid == 0) sm_key[0] = 0ull;
+                sycl::group_barrier(item.get_group());
+                std::uint64_t local_key = 0ull;
+                #pragma unroll
+                for (std::size_t c = 0; c < PER_THR; ++c) {
+                    if (rkey[c] > local_key) local_key = rkey[c];
+                }
+                for (std::uint32_t off = 8; off > 0; off >>= 1) {
+                    const std::uint64_t ov = sycl::shift_group_left(sg, local_key, off);
+                    if (ov > local_key) local_key = ov;
+                }
+                if (lane == 0 && local_key != 0ull) {
+                    sycl::atomic_ref<std::uint64_t, sycl::memory_order::relaxed,
+                                     sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>(sm_key[0])
+                        .fetch_max(local_key);
+                }
+                sycl::group_barrier(item.get_group());
+                const std::uint64_t best = sm_key[0];
+                if (best != 0ull) {
+                    #pragma unroll
+                    for (std::size_t c = 0; c < PER_THR; ++c) {
+                        if (rkey[c] == best) rkey[c] = 0ull;
+                    }
+                }
+                if (tid == 0) {
+                    if (best != 0ull) {
+                        const std::int32_t best_id = static_cast<std::int32_t>(
+                            0xFFFFFFFFu - static_cast<std::uint32_t>(best & 0xFFFFFFFFull));
+                        const std::uint32_t ord = static_cast<std::uint32_t>(best >> 32);
+                        const std::uint32_t bits = (ord & 0x80000000u) ? (ord & 0x7FFFFFFFu) : ~ord;
+                        out_ids[row * KTOP + k] = best_id;
+                        out_vals[row * KTOP + k] = sycl::bit_cast<float>(bits);
+                    } else {
+                        out_ids[row * KTOP + k] = -1;
+                        out_vals[row * KTOP + k] = -std::numeric_limits<float>::infinity();
+                    }
+                }
+            }
+        });
+    });
+}
+
 void kernel_dflash_ctx_kv_store_f32(const float* k_in, const float* v_in,
                                     const float* k_norm_w, const float* inv_freq,
                                     float* k_ring, float* v_ring,
@@ -13551,7 +13795,8 @@ void kernel_dflash_attn_f32(const float* q_in, const float* k_ring, const float*
                             const float* k_blk, const float* v_blk, float* out,
                             int anchor_pos, int B, int Hq, int Hkv,
                             int window, int ring_cap, float scale,
-                            const std::int64_t* anchor_pos_dev) {
+                            const std::int64_t* anchor_pos_dev,
+                            bool glimpse_window) {
     if (!q_in || !k_ring || !v_ring || !k_blk || !v_blk || !out ||
         B <= 0 || Hq <= 0 || Hkv <= 0 || ring_cap <= 0) return;
     auto& q = get_sycl_queue();
@@ -13604,7 +13849,9 @@ void kernel_dflash_attn_f32(const float* q_in, const float* k_ring, const float*
         };
 
         const int p = apos + b;
-        const int c_lo = (window > 0) ? sycl::max(0, p - (window - 1)) : 0;
+        const int c_lo = (window > 0)
+            ? sycl::max(0, glimpse_window ? (apos - window) : (p - (window - 1)))
+            : 0;
         const int c_hi = apos;
         for (int pos_q = c_lo; pos_q < c_hi; ++pos_q) {
             const int slot = pos_q % ring_cap;

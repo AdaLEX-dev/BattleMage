@@ -2188,6 +2188,7 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
         int cur_df_k = std::min(spec_k_cfg, 4);
         int df_zero_streak = 0;
         std::size_t df_prev_misses = 0;
+        std::size_t df_observed = 0;
         if (spec_mode == 4) {
             Qwen4BackendStats bs{};
             qwen4_engine_->get_backend_stats(bs);
@@ -2255,6 +2256,11 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
 #endif
 
             if (spec_mode == 4 && qwen4_engine_->has_dflash()) {
+                if (history.size() > 1 && df_observed < history.size() - 1) {
+                    qwen4_engine_->dflash_observe_tokens(history.data() + df_observed,
+                                                         history.size() - 1 - df_observed);
+                    df_observed = history.size() - 1;
+                }
                 const float df_temp = want_logits ? cur_params.temperature : 0.0f;
                 const std::uint64_t df_seed = static_cast<std::uint64_t>(params.seed) * 1315423911ull +
                                               static_cast<std::uint64_t>(draft_pos);

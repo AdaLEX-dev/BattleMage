@@ -819,7 +819,8 @@ void kernel_hc_stream_mean_ring_f32(const float* res_hc, float* dst_ring, int po
 // Grouped dynamic 2-tap causal conv over a block [B, H] (rows p=0..B-1 within block).
 void kernel_dflash_gconv_f32(const float* x, const float* dyn_coeff, const float* base,
                              const float* add_residual, const float* norm_w, float* norm_out,
-                             float* y_out, int B, int H, int group_size, int side, float eps);
+                             float* y_out, int B, int H, int group_size, int side, float eps,
+                             const float* inj_src = nullptr, const float* inj_gate = nullptr);
 
 // Per-head Q/K RMSNorm + full 128-dim NeoX RoPE + V copy (separate q/k/v projections).
 // q_in: [B, Hq, 128]; k_in/v_in: [B, Hkv, 128].
@@ -848,15 +849,21 @@ void kernel_dflash_gather_taps_f32(const float* tap_src, float* dst, int start_p
 void kernel_dflash_top16_f32(const float* logits, float* out_vals, std::int32_t* out_ids,
                              int rows, std::size_t vocab);
 
+// Exact top-64 values + indices per row over [rows, vocab] FP32 logits (values descending, ties lower id).
+void kernel_dflash_top64_f32(const float* logits, float* out_vals, std::int32_t* out_ids,
+                             int rows, std::size_t vocab);
+
 // Block causal GQA attention over context ring [ring_cap, Hkv, 128] + block K/V [B, Hkv, 128].
 // Query row b at position anchor_pos+b attends to context positions
-// q in [max(0, anchor_pos+b-(window-1)), anchor_pos-1] and block keys j=0..b.
+// q in [max(0, anchor_pos+b-(window-1)), anchor_pos-1] (or [max(0, anchor_pos-window), anchor_pos-1]
+// when glimpse_window=true) and block keys j=0..b.
 // q_in: [B, Hq, 128] -> out: [B, Hq, 128].
 void kernel_dflash_attn_f32(const float* q_in, const float* k_ring, const float* v_ring,
                             const float* k_blk, const float* v_blk, float* out,
                             int anchor_pos, int B, int Hq, int Hkv,
                             int window, int ring_cap, float scale,
-                            const std::int64_t* anchor_pos_dev = nullptr);
+                            const std::int64_t* anchor_pos_dev = nullptr,
+                            bool glimpse_window = false);
 
 // ===== Phase E Milestone 2: Native EXL3 (mul1, bits=2) 100%-VRAM-resident MoE kernels =====
 // 128-point normalized Walsh-Hadamard transform (r_scale = 1/sqrt(128)) with optional pre/post FP16 scales.

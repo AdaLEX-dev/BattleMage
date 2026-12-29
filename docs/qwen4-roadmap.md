@@ -589,3 +589,70 @@ Progress:
 
 - **Prefill breakdown (`b4k.txt` Tune 2, 3,797 tok, 8 chunks):** `wall=2990.06 emb=13.31 ple=94.25 gdn=833.88 qsa=328.40 moe=1668.26 (vram=1369.22 nonvram=0.00) sum=2938.10 ms`; `dup=0`, `disk_wb=0`.
 - **128-tok `ndiff` cross-check (`q_fib_off.txt`):** `W0 AR vs W0 DF`, `W0 AR vs W1 AR`, `W0 DF vs W1 DF`, and `W1 AR vs W1 DF` all flip at char 100 between the two equivalent `fib` base cases (`'if n <= 1:'` vs `'if n == 0:'`). Both `WPACK=0` and `WPACK=1` exhibit the exact same pre-existing razor-thin logit tie (Test 16 confirms `max_abs_err <= 2.64e-6` vs `stream`).
+
+
+---
+
+## 13. Phase E Step B Checkpoint — `Glimpse v1` Integration & A/B vs `sagittarius-a` (Dec 29, 2026)
+
+*Appended checkpoint on top of `937bb48` (`experimental`). All baseline rows above are preserved unmodified. `BATTLEMAGE_GLIMPSE=1` (or passing a directory with `config.json` containing `"xedraft_config"` + `model.safetensors` to `BATTLEMAGE_DFLASH_PATH`) selects `Glimpse v1`; default remains `sagittarius-a.gguf`.*
+
+### 13.1 What Landed
+
+- **Kernels (`battlemage-kernels/include/kernels.h`, `src/kernels_sycl.cpp`):**
+  - `kernel_dflash_gconv_f32`: optional `inj_src` / `inj_gate` parameters implementing `side == 1 && p >= 1` elementwise-gate injection `inj_gate[c] * inj_src[(p-1)*H + c]`.
+  - `kernel_dflash_top64_f32`: exact 2-stage per-row top-64 over compact vocab (`CHUNKS=32, KTOP=64, WG=128, CAND=2048, PER_THR=16`), **register-cached** fast path for both Stage 1 (`chunk_sz <= 16*WG`, covers `vocab <= 65,536`) and Stage 2 (zero global re-reads, zero `sm_v`/`sm_i` SLM arrays). Cut `rows=7, vocab=65536` latency from **`3.57 ms` → `0.2349 ms` (15.2× faster, bit-for-bit exact vs `std::partial_sort`)**.
+  - `kernel_dflash_attn_f32`: optional `glimpse_window=true` matching `qwen4_dflash2.cl` (`c_lo = max(0, anchor_pos - window)`).
+- **Token-observation plumbing (`qwen4_cpu.{h,cpp}`, `qwen4_gpu.{h,cpp}`, `runtime.cpp`):**
+  - Added `dflash_observe_tokens` across `Qwen4LinearBackend` / `Qwen4CpuEngine` / `Qwen4GpuBackend` and wired `df_observed` in `runtime.cpp` to feed strictly committed tokens `[0 .. anchor_pos)` before `dflash_draft_tokens`.
+- **`Glimpse v1` loader & graphed executor (`battlemage-runtime/src/xedraft_ar32.h`, `battlemage-runtime/src/qwen4_gpu.cpp`):**
+  - Pure-CPU Apache-2.0 `xedraft_ar32.h` (`XeDraftHashSuffixRing` 16K O(1) trigram suffix-copy ring + `XeDraftAR32Weights` INT8 micro-decoder, fixed default ctor for C++20 aggregate reset).
+  - On-demand `model.safetensors` header parser + loader `load_glimpse_gpu` (`target_layer_ids=[19,23,27,31,35]` → entering layers `[20,24,28,32,36]`, validates `dflash_vocab_map.i32`, gathers `65,536×2,048` `compact_lm_w` BMG-Q4 from `output.weight`, quantizes `fc.weight` + 5 layers to BMG-Q4, keeps sensitive `w_aconv_f16`/`w_fconv_f16`/`w_sel_h_f16` in FP16 via `kernel_linear_xmx_f16_f32`, defaults `use_w4a8=false` for W4A16-QAT, precomputes `slot_embed` rows `1..7`, loads 27 `ar_decoder.*` tensors + `prepare_i8(true)`).
+  - Command-graph-safe ping-pong execution (`h_dev` / `h_alt_dev`, `DfDraftGraphSlot::is_glimpse`), compact `65,536`-row LM head + `top-64` + host `AR32` + normalized `out_q_sparse` for `T > 0`.
+  - Reuses dynamic `query_dxgi_vram_mb` helper (no `dxgi.lib` link dependency).
+- **`tests/test_qwen4.cpp`:** added **Test 17 (`test_glimpse_kernels_and_ar32`)**.
+
+### 13.2 Verification & Audit
+
+- **CPU build** (`build/`, `-Wall -Wextra -Werror`, incl. `xedraft_ar32.h`): **8/8 PASS**, `0` warnings (`1.97 s`).
+- **SYCL AOT build** (`build-sycl-aot/`, `bmg-g21`): **all 17 tests PASS** (Tests 1–17), **`0`** spill warnings on new kernels.
+- **Zero-FP64 audit** (`clang-offload-extract` on `build-sycl-aot/bin/battlemage.exe`): **`EXTRACTED_MODULES=15 FP64_MODULES=0`**.
+- **Test 17 results:**
+  - `[gconv inj_gate B=4 H=64] max_abs_err=0.0000`
+  - `[exact top-64 rows=7 vocab=65536] EXACT bit-for-bit match (0.2349 ms)` (was `3.57 ms`)
+  - `[AR32 + suffix ring] copy_tok=50 boosted (2.1157 > 0.1157)` (tie-recency + longer-match verified)
+- **VRAM / RAM headroom:** `EXL3 2.0 W_pack` + `Glimpse v1` leaves **`1,032–1,368 MiB` free VRAM**, **`907–983 MiB` peak RAM**, **`0` spill / `0` disk / `0` cpu** across all 48 A/B runs.
+
+### 13.3 Direct A/B Matrix — `sagittarius-a` (`W4A8=1`) vs `Glimpse v1` (`W4A16` + FP16 conv/sel) on `EXL3 2.0 W_pack`
+
+*Config: `EXPERT_USAGE=0`, `DXGI=1`, `SPEC_MODE=4`, `SPEC_DRAFT_K=7`, `DFLASH_ADAPTIVE=1`, `LAYER_SHIFT=0`. `0.6m` = median of 3 seeds (`42, 43, 44`) with `--top-p 0.95 --top-k 20`. Source: `stepB_ab_results.json`.*
+
+| Workload | Drafter | T | dtok | TTFT (ms) | Mean (tok/s) | Med (tok/s) | p10 (tok/s) | Peak (tok/s) | AL | r/a | free VRAM | Peak RAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
+| prose | `sag` | 0.0 | 319 | 353.2 | **62.19** | **79.95** | 30.76 | **166.70** | **2.127** | 150/169 | 1,162 | 828 |
+| prose | `glimpse` | 0.0 | 319 | 325.2 | 52.24 | 66.10 | 27.85 | 128.66 | 1.969 | 162/157 | 1,368 | 960 |
+| prose | `sag` | 0.6m | 319 | 313.6 | **53.88** | **70.59** | 27.87 | **139.76** | **1.981** | 161/158 | 1,452 | 848 |
+| prose | `glimpse` | 0.6m | 319 | 311.0 | 46.05 | 53.77 | 23.99 | 115.89 | 1.838 | 173/145 | 1,238 | 983 |
+| code | `sag` | 0.0 | 319 | 340.9 | **80.22** | 111.15 | 48.22 | 201.57 | 3.038 | 105/214 | 1,305 | 812 |
+| code | `glimpse` | 0.0 | 319 | 343.2 | 74.65 | **112.97** | 38.01 | **204.78** | **3.097** | 103/216 | 1,201 | 958 |
+| code | `sag` | 0.6m | 319 | 338.7 | **74.79** | **105.19** | 42.93 | **169.79** | **3.312** | 96/222 | 1,160 | 823 |
+| code | `glimpse` | 0.6m | 319 | 360.5 | 65.18 | 92.77 | 37.66 | 163.88 | 3.067 | 104/215 | 1,140 | 977 |
+| json | `sag` | 0.0 | 319 | 384.2 | **85.77** | **118.38** | 51.25 | **201.18** | **3.278** | 97/221 | 1,117 | 809 |
+| json | `glimpse` | 0.0 | 319 | 369.2 | 74.54 | 107.52 | 42.06 | 197.73 | 3.158 | 101/218 | 1,118 | 946 |
+| json | `sag` | 0.6m | 319 | 366.8 | **87.89** | **123.14** | 60.24 | 166.14 | 4.130 | 77/241 | 1,159 | 813 |
+| json | `glimpse` | 0.6m | 319 | 375.2 | 85.48 | 118.48 | 43.14 | **166.42** | **4.370** | 73/246 | 1,123 | 956 |
+| math | `sag` | 0.0 | 319 | 349.0 | **100.17** | **145.68** | 51.82 | 199.01 | 3.987 | 80/239 | 1,189 | 801 |
+| math | `glimpse` | 0.0 | 319 | 349.4 | 92.27 | 142.84 | 47.32 | **200.38** | **4.077** | 78/240 | 1,127 | 949 |
+| math | `sag` | 0.6m | 319 | 347.0 | **85.03** | **128.51** | 45.54 | 163.52 | 3.938 | 81/238 | 1,164 | 818 |
+| math | `glimpse` | 0.6m | 319 | 346.8 | 83.49 | 121.78 | 43.45 | **167.66** | **4.143** | 77/242 | 1,116 | 958 |
+| file_edit | `sag` | 0.0 | 319 | 787.1 | **97.44** | **131.26** | 61.76 | 183.21 | **4.253** | 75/244 | 1,129 | 821 |
+| file_edit | `glimpse` | 0.0 | 319 | 791.5 | 90.85 | 122.02 | 46.39 | **204.74** | **4.253** | 75/244 | 1,113 | 961 |
+| file_edit | `sag` | 0.6m | 319 | 792.9 | **86.90** | **117.89** | 46.18 | **157.41** | 4.197 | 76/243 | 1,155 | 839 |
+| file_edit | `glimpse` | 0.6m | 319 | 795.6 | 80.77 | 108.08 | 50.75 | 156.59 | **4.253** | 75/244 | 1,032 | 975 |
+| fib | `sag` | 0.0 | 103 | 299.6 | **129.31** | 168.45 | 87.05 | **199.28** | 5.778 | 18/86 | 1,239 | 772 |
+| fib | `glimpse` | 0.0 | 103 | 299.3 | 128.09 | **181.33** | 72.86 | 195.35 | **6.118** | 17/87 | 1,125 | 907 |
+| fib | `sag` | 0.6m | 103 | 295.7 | 103.91 | 142.12 | 74.70 | 160.81 | 5.200 | 20/84 | 1,226 | 785 |
+| fib | `glimpse` | 0.6m | 106 | 305.7 | **113.40** | **149.98** | 78.96 | **166.16** | **5.900** | 18/89 | 1,121 | 928 |
+
+- **Takeaway:** `Glimpse v1` beats `sagittarius-a` on **`AL` in 7/12 pairs** (notably `fib 0.6m` **`5.900 vs 5.200`**, `fib 0.0` **`6.118 vs 5.778`**, `json 0.6m` **`4.370 vs 4.130`**, `math 0.6m` **`4.143 vs 3.938`**) and peaks over **`200 tok/s`** on `code` (`204.78`), `file_edit` (`204.74`), and `math` (`200.38`). `sagittarius-a` (`W4A8=1`) still leads `prose` (`AL 2.127 vs 1.969`) and raw `mean` tok/s on most non-`fib` workloads because `Glimpse v1` runs `W4A16` + synchronous CPU `AR32` after `q.wait()` (both remain cleanly selectable via `BATTLEMAGE_GLIMPSE=0|1`).
+- **Greedy parity note (`cold_code.txt` 160 tok, `cold_prose.txt` 160 tok):** `SAG vs GL` is **`EXACT MATCH` over 638 chars** on `cold_code.txt` (both flip identically vs `AR` at char 305 — same `M=1` vs `M=2..8` near-tie pattern as `q_fib_off.txt`). On `cold_prose.txt`, `AR vs GL` diverges at char 246 (`'historically 1–4'` vs `'typically 1 to 10'`), `AR vs SAG` at char 338.
