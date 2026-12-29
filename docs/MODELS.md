@@ -77,7 +77,7 @@ verified support matrix yet.
 
 ## Planned custom model — Mistral Neo (NemoChonk)
 
-The next target is the **Mistral Neo / NemoChonk** custom model: `NemoChonk-Nano-95B-A7B`
+The next target is the **Mistral Neo (NemoChonk version)** custom model: `NemoChonk-Nano-95B-A7B`
 (`BattleTendency`, also called Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview in the planning docs).
 It is **planned, not implemented**:
 

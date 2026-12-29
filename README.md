@@ -29,7 +29,7 @@ See **[`docs/MODELS.md`](docs/MODELS.md)** for the full support matrix, package 
 | **Mistral Neo — NemoChonk** (`NemoChonk-Nano-95B-A7B`, BattleTendency) | **Planned custom model — not implemented** | Future custom `.bmg` build; see [`docs/battletendency-bake.md`](docs/battletendency-bake.md) |
 
 > **BowandArrow is a Qwen4-35B-A3B equipper, not a generic converter.** `pack-exl3` and `bake --tier exl3-wpack`
-> target Qwen4 (`qwen4exp`) routed experts; dense models need no baking. Mistral Neo / NemoChonk is planned,
+> target Qwen4 (`qwen4exp`) routed experts; dense models need no baking. Mistral Neo (NemoChonk version) is planned,
 > not supported yet.
 
 ---
@@ -125,12 +125,12 @@ Battlemage panel, and hosted base prompt. Details: [`OpenCodeBattlemage/README.m
 ## Documentation
 
 - [`docs/README.md`](docs/README.md) — Full documentation hub
-- [`docs/MODELS.md`](docs/MODELS.md) — Supported models, Qwen4 package layout, BowandArrow scope, planned Mistral Neo / NemoChonk
+- [`docs/MODELS.md`](docs/MODELS.md) — Supported models, Qwen4 package layout, BowandArrow scope, planned Mistral Neo (NemoChonk version)
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Architecture, kernel catalog, CLI/env flags, C-ABI wrapper
 - [`docs/MEMORY_MAP.md`](docs/MEMORY_MAP.md) — VRAM & host RAM budget, `BMGR0001`/`BMGEWP01` cache specs
 - [`docs/qwen4-roadmap.md`](docs/qwen4-roadmap.md) — Verified Qwen4 baseline history, benchmarks, Heretic-v3 A/B, graph safety fix
 - [`docs/architecture-seams.md`](docs/architecture-seams.md) — Parameterization seams for `NemoChonk` / `BattleTendency`
-- [`docs/battletendency-bake.md`](docs/battletendency-bake.md) — Planned Mistral Neo / NemoChonk baking recipe
+- [`docs/battletendency-bake.md`](docs/battletendency-bake.md) — Planned Mistral Neo (NemoChonk version) baking recipe
 - [`docs/breakthrough-audit-200tps.md`](docs/breakthrough-audit-200tps.md) — B580 roofline math & competitive scoreboard
 - [`docs/excavation-audit.md`](docs/excavation-audit.md) — 5-repo architecture excavation & measured integrations
 - [`docs/roadmap.md`](docs/roadmap.md) — Master roadmap (Phases 1–9)
