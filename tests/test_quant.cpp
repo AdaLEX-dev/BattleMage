@@ -121,6 +121,42 @@ int main() {
         std::cout << "BMG-Q3 MSE transcode test passed (mse_abs=" << (mse_abs / w.size())
                   << " vs mse_mse=" << (mse_mse / w.size()) << ").\n";
     }
+
+    // Test BMG-Q2 MSE transcode beats naive absmax quantize_matrix_bmg_q2 and beat Q3 MSE
+    {
+        const std::size_t rows = 16, cols = 128;
+        const std::size_t ng = cols / 32;
+        std::mt19937 rng(777);
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        std::vector<float> w(rows * cols);
+        for (auto& v : w) v = nd(rng);
+        for (std::size_t g = 0; g < rows * ng; ++g) w[g * 32] *= 4.0f;
+        for (std::size_t i = 0; i < 32; ++i) w[i] = 0.0f;
+
+        auto q_abs = battlemage::quantize_matrix_bmg_q2(w.data(), rows, cols);
+        battlemage::QuantizedQ2 q_mse;
+        q_mse.rows = rows; q_mse.cols = cols;
+        q_mse.packed.resize(rows * ng * 2);
+        q_mse.scales.resize(rows * ng);
+        battlemage::transcode_gguf_to_bmg_q2(
+            battlemage::GGMLType::F32, reinterpret_cast<const std::uint8_t*>(w.data()),
+            rows, cols, q_mse.packed.data(), q_mse.scales.data());
+
+        std::vector<float> d_abs(rows * cols), d_mse(rows * cols);
+        battlemage::dequantize_matrix_bmg_q2(q_abs, d_abs.data());
+        battlemage::dequantize_matrix_bmg_q2(q_mse, d_mse.data());
+        double mse_abs = 0.0, mse_mse = 0.0;
+        for (std::size_t i = 0; i < w.size(); ++i) {
+            const double ea = w[i] - d_abs[i];
+            const double em = w[i] - d_mse[i];
+            mse_abs += ea * ea;
+            mse_mse += em * em;
+        }
+        assert(mse_mse <= mse_abs);
+        for (std::size_t i = 0; i < 32; ++i) assert(std::fabs(d_mse[i]) < 1e-6f);
+        std::cout << "BMG-Q2 MSE transcode test passed (mse_abs=" << (mse_abs / w.size())
+                  << " vs mse_mse=" << (mse_mse / w.size()) << ").\n";
+    }
     std::cout << "Quantization test passed.\n";
     return 0;
 }

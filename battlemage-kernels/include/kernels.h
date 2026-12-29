@@ -467,7 +467,11 @@ void kernel_moe_router_topk_desc(const float* logits,
                                  std::uint64_t q3_slot_size = 0,
                                  std::uint64_t q3_g_off = 0, std::uint64_t q3_g_pb = 0,
                                  std::uint64_t q3_u_off = 0, std::uint64_t q3_u_pb = 0,
-                                 std::uint64_t q3_d_off = 0, std::uint64_t q3_d_pb = 0);
+                                 std::uint64_t q3_d_off = 0, std::uint64_t q3_d_pb = 0,
+                                 std::uint64_t q2_layer_base_off = 0, std::uint64_t q2_slot_size = 0,
+                                 std::uint64_t q2_g_off = 0, std::uint64_t q2_g_pb = 0,
+                                 std::uint64_t q2_u_off = 0, std::uint64_t q2_u_pb = 0,
+                                 std::uint64_t q2_d_off = 0, std::uint64_t q2_d_pb = 0);
 
 // Bit-exact GPU unpack of N BMG-Q3 expert slots into BMG-Q4 staging slots (q4 = q3 + 4, scales copied).
 void kernel_unpack_bmg_q3_slots_to_q4(const std::uint8_t* arena_base,
@@ -477,6 +481,19 @@ void kernel_unpack_bmg_q3_slots_to_q4(const std::uint8_t* arena_base,
                                       std::size_t q3_g_off, std::size_t q3_g_pb, std::size_t q3_g_sb,
                                       std::size_t q3_u_off, std::size_t q3_u_pb, std::size_t q3_u_sb,
                                       std::size_t q3_d_off, std::size_t q3_d_pb, std::size_t q3_d_sb,
+                                      std::size_t q4_slot_size,
+                                      std::size_t q4_g_off, std::size_t q4_g_pb,
+                                      std::size_t q4_u_off, std::size_t q4_u_pb,
+                                      std::size_t q4_d_off, std::size_t q4_d_pb);
+
+// Bit-exact GPU unpack of N BMG-Q2 expert slots into BMG-Q4 staging slots (q4 = q2 + 0.5).
+void kernel_unpack_bmg_q2_slots_to_q4(const std::uint8_t* arena_base,
+                                      const std::uint64_t* src_q2_offs_dev,
+                                      std::uint8_t* dst_q4_stage,
+                                      std::size_t n_slots,
+                                      std::size_t q2_g_off, std::size_t q2_g_pb, std::size_t q2_g_sb,
+                                      std::size_t q2_u_off, std::size_t q2_u_pb, std::size_t q2_u_sb,
+                                      std::size_t q2_d_off, std::size_t q2_d_pb, std::size_t q2_d_sb,
                                       std::size_t q4_slot_size,
                                       std::size_t q4_g_off, std::size_t q4_g_pb,
                                       std::size_t q4_u_off, std::size_t q4_u_pb,
@@ -732,7 +749,11 @@ void kernel_moe_router_topk_verify_desc(const float* logits,
                                         std::uint64_t q3_slot_size = 0,
                                         std::uint64_t q3_g_off = 0, std::uint64_t q3_g_pb = 0,
                                         std::uint64_t q3_u_off = 0, std::uint64_t q3_u_pb = 0,
-                                        std::uint64_t q3_d_off = 0, std::uint64_t q3_d_pb = 0);
+                                        std::uint64_t q3_d_off = 0, std::uint64_t q3_d_pb = 0,
+                                        std::uint64_t q2_layer_base_off = 0, std::uint64_t q2_slot_size = 0,
+                                        std::uint64_t q2_g_off = 0, std::uint64_t q2_g_pb = 0,
+                                        std::uint64_t q2_u_off = 0, std::uint64_t q2_u_pb = 0,
+                                        std::uint64_t q2_d_off = 0, std::uint64_t q2_d_pb = 0);
 
 // Low-M (M <= 8) deduplicated MoE verify kernel (Q4 + Q3 + shared expert, fused HC combine).
 // Loads each unique expert's weights once across all active tokens in exp_tok_mask[ei].
@@ -745,5 +766,12 @@ void kernel_moe_verify_batch_hc_f16(const std::uint16_t* x_f16,
                                     const float* inject,
                                     int M, std::size_t max_exp,
                                     std::size_t embd, std::size_t ffn, int hc);
+
+// Zero-D2H top-64 GPU sampler + grammar bitmask.
+void kernel_logit_bitmask_f32(float* logits, const std::uint32_t* bitmask_words,
+                              std::size_t bitmask_words_n, std::size_t vocab, std::int32_t veto_id);
+void kernel_sample_top64_f32(const float* logits, const std::uint32_t* bitmask_words,
+                             std::size_t bitmask_words_n, float* out_val64,
+                             std::int32_t* out_idx64, std::size_t vocab);
 
 } // namespace battlemage

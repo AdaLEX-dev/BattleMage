@@ -21,6 +21,24 @@
 #include <thread>
 
 namespace battlemage {
+inline const char* bm_getenv_cstr(const char* name) {
+#ifdef _WIN32
+    thread_local std::string bufs[8];
+    thread_local unsigned next_slot = 0;
+    char* p = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&p, &len, name) == 0 && p != nullptr) {
+        std::string& s = bufs[next_slot++ & 7u];
+        s.assign(p);
+        std::free(p);
+        return s.c_str();
+    }
+    return nullptr;
+#else
+    return std::getenv(name);
+#endif
+}
+
 
 namespace {
 
@@ -304,11 +322,11 @@ bool Qwen4CpuEngine::init(const Model* model) {
     seqs_.clear();
     moe_lam_ = 0.2f;
     moe_prot_ = 5;
-    if (const char* e = std::getenv("BATTLEMAGE_MOE_CBIAS")) moe_lam_ = std::max(0.0f, std::strtof(e, nullptr));
-    if (const char* e = std::getenv("BATTLEMAGE_MOE_CPROT")) moe_prot_ = std::max(0, std::atoi(e));
-    const char* tr_env = std::getenv("BATTLEMAGE_QWEN4_TIMING");
+    if (const char* e = bm_getenv_cstr("BATTLEMAGE_MOE_CBIAS")) moe_lam_ = std::max(0.0f, std::strtof(e, nullptr));
+    if (const char* e = bm_getenv_cstr("BATTLEMAGE_MOE_CPROT")) moe_prot_ = std::max(0, std::atoi(e));
+    const char* tr_env = bm_getenv_cstr("BATTLEMAGE_QWEN4_TIMING");
     timing_enabled_ = (tr_env && tr_env[0] == '1');
-    const char* ag_env = std::getenv("BATTLEMAGE_V095_ARGMAX");
+    const char* ag_env = bm_getenv_cstr("BATTLEMAGE_V095_ARGMAX");
     use_gpu_argmax_ = !(ag_env && ag_env[0] == '0');
     graph_cooldown_ = 0;
     return true;
@@ -676,7 +694,7 @@ bool Qwen4CpuEngine::forward(const std::vector<std::int32_t>& tokens,
     // loads layers once up front so W4A8 chunk path can run per layer across the whole chunk).
     if (all_logits == nullptr && backend_ && backend_->has_experts() &&
         tokens.size() >= 4 && !verbose) {
-        const char* penv = std::getenv("BATTLEMAGE_V095_PREFILL");
+        const char* penv = bm_getenv_cstr("BATTLEMAGE_V095_PREFILL");
         const bool prefill_on = (!penv || penv[0] != '0');
         if (prefill_on) {
             bool layers_ok = true;
@@ -710,7 +728,7 @@ bool Qwen4CpuEngine::forward(const std::vector<std::int32_t>& tokens,
 bool Qwen4CpuEngine::forward_prefill_only(int seq_id, const std::vector<std::int32_t>& tokens) {
     if (!model_ || tokens.empty()) return false;
     if (backend_ && backend_->has_experts() && tokens.size() >= 4) {
-        const char* penv = std::getenv("BATTLEMAGE_V095_PREFILL");
+        const char* penv = bm_getenv_cstr("BATTLEMAGE_V095_PREFILL");
         const bool prefill_on = (!penv || penv[0] != '0');
         if (prefill_on) {
             bool layers_ok = true;
@@ -767,7 +785,7 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
     }
     if (chunk_size <= 0) {
         chunk_size = 512;
-        if (const char* ce = std::getenv("BATTLEMAGE_PREFILL_CHUNK")) {
+        if (const char* ce = bm_getenv_cstr("BATTLEMAGE_PREFILL_CHUNK")) {
             const int v = std::atoi(ce);
             if (v > 0) chunk_size = v;
         }
@@ -777,10 +795,10 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
 
     // v0.9.8 Layer-Major full-prompt prefill path (each non-VRAM expert loaded once per layer).
     bool use_layer_major = (tokens.size() >= 512);
-    if (const char* lm = std::getenv("BATTLEMAGE_PREFILL_LAYER_MAJOR")) {
+    if (const char* lm = bm_getenv_cstr("BATTLEMAGE_PREFILL_LAYER_MAJOR")) {
         if (lm[0] == '0') use_layer_major = false;
         else if (lm[0] == '1') use_layer_major = true;
-        else if (const char* c = std::getenv("BATTLEMAGE_PREFILL_CHUNK")) {
+        else if (const char* c = bm_getenv_cstr("BATTLEMAGE_PREFILL_CHUNK")) {
             const int v = std::atoi(c);
             if (v > 0) use_layer_major = (tokens.size() >= static_cast<std::size_t>(v));
         }
@@ -788,7 +806,7 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
     if (use_layer_major && backend_) {
         // Macro-window cap prevents [N, hc, embd] residual allocation exploding at 96K+ ctx.
         std::size_t lm_max_tokens = 4096;
-        if (const char* mw = std::getenv("BATTLEMAGE_PREFILL_LM_MAX_TOKENS")) {
+        if (const char* mw = bm_getenv_cstr("BATTLEMAGE_PREFILL_LM_MAX_TOKENS")) {
             const int v = std::atoi(mw);
             if (v > 0) lm_max_tokens = static_cast<std::size_t>(std::clamp(v, 512, 8192));
         }
@@ -1685,8 +1703,8 @@ void Qwen4CpuEngine::moe_ffn_layer(const LayerWeights& lw, int il, const float* 
     {
         float lam = 0.2f;
         int prot = 5;
-        if (const char* e = std::getenv("BATTLEMAGE_MOE_CBIAS")) lam = std::max(0.0f, std::strtof(e, nullptr));
-        if (const char* e = std::getenv("BATTLEMAGE_MOE_CPROT")) prot = std::max(0, std::atoi(e));
+        if (const char* e = bm_getenv_cstr("BATTLEMAGE_MOE_CBIAS")) lam = std::max(0.0f, std::strtof(e, nullptr));
+        if (const char* e = bm_getenv_cstr("BATTLEMAGE_MOE_CPROT")) prot = std::max(0, std::atoi(e));
         if (backend_ && backend_->has_experts()) {
             out.assign(static_cast<std::size_t>(embd), 0.0f);
             auto* mbe = const_cast<Qwen4LinearBackend*>(backend_);
@@ -1718,8 +1736,8 @@ void Qwen4CpuEngine::moe_ffn_layer(const LayerWeights& lw, int il, const float* 
     // Defaults: lam=0.2, prot=5.
     float lam = 0.2f;
     int prot = 5;
-    if (const char* e = std::getenv("BATTLEMAGE_MOE_CBIAS")) lam = std::max(0.0f, std::strtof(e, nullptr));
-    if (const char* e = std::getenv("BATTLEMAGE_MOE_CPROT")) prot = std::max(0, std::atoi(e));
+    if (const char* e = bm_getenv_cstr("BATTLEMAGE_MOE_CBIAS")) lam = std::max(0.0f, std::strtof(e, nullptr));
+    if (const char* e = bm_getenv_cstr("BATTLEMAGE_MOE_CPROT")) prot = std::max(0, std::atoi(e));
     const bool use_bias = (lam > 0.0f && backend_ && backend_->has_experts() && n_used > 1);
 
     std::vector<int> order(static_cast<std::size_t>(n_exp));

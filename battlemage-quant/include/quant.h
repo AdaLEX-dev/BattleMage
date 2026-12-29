@@ -125,4 +125,22 @@ void transcode_gguf_to_bmg_q3(GGMLType type, const std::uint8_t* raw, std::size_
                               std::uint32_t* packed_out, std::uint16_t* scales_out);
 void dequantize_matrix_bmg_q3(const QuantizedQ3& q, float* out);
 
+// BMG-Q2: Group-32 symmetric INT2 in SOA layout (2 uint32_t words = 8 bytes per group)
+// Values q in [0..3], half-integer centered: w ~= (q - 1.5f) * scale.
+// Packing:
+//   w0: bits [0..31] = elems 0..15 (2b each, elem i at bit 2*i)
+//   w1: bits [0..31] = elems 16..31 (2b each, elem 16+i at bit 2*i)
+struct QuantizedQ2 {
+    std::size_t rows = 0;
+    std::size_t cols = 0;
+    std::vector<std::uint32_t> packed; // [rows * (cols/32) * 2]
+    std::vector<std::uint16_t> scales; // [rows * (cols/32)] FP16 scales
+};
+
+QuantizedQ2 quantize_matrix_bmg_q2(const float* w, std::size_t rows, std::size_t cols);
+// Fused single-pass GGUF -> BMG-Q2 transcoder with 5-point MSE scale grid search per group-32.
+void transcode_gguf_to_bmg_q2(GGMLType type, const std::uint8_t* raw, std::size_t rows, std::size_t cols,
+                              std::uint32_t* packed_out, std::uint16_t* scales_out);
+void dequantize_matrix_bmg_q2(const QuantizedQ2& q, float* out);
+
 } // namespace battlemage

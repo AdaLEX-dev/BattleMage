@@ -1915,6 +1915,108 @@ void test_qwen4_bmg_q3_moe_and_unpack() {
     check_unpack("gate", q4_g_off, q4_g_pb, ffn, embd, g1_dq);
     check_unpack("up",   q4_u_off, q4_u_pb, ffn, embd, u1_dq);
     check_unpack("down", q4_d_off, q4_d_pb, embd, ffn, d1_dq);
+
+    // 3) BMG-Q2 decode+verify kernel & GPU unpack parity (q4 = q2 + 6, scales x0.5).
+    {
+        const std::size_t q2_g_pb = align256(ffn * ng_e * 8), q2_g_sb = ffn * ng_e * 2;
+        const std::size_t q2_u_pb = align256(ffn * ng_e * 8), q2_u_sb = ffn * ng_e * 2;
+        const std::size_t q2_d_pb = align256(embd * ng_f * 8), q2_d_sb = embd * ng_f * 2;
+        const std::size_t q2_u_off = align256(q2_g_pb + q2_g_sb);
+        const std::size_t q2_d_off = q2_u_off + align256(q2_u_pb + q2_u_sb);
+        const std::size_t q2_slot_sz = align256(q2_d_off + q2_d_pb + q2_d_sb);
+        auto g2_f = make_mat(ffn, embd), u2_f = make_mat(ffn, embd), d2_f = make_mat(embd, ffn);
+        auto g2_q = quantize_matrix_bmg_q2(g2_f.data(), ffn, embd);
+        auto u2_q = quantize_matrix_bmg_q2(u2_f.data(), ffn, embd);
+        auto d2_q = quantize_matrix_bmg_q2(d2_f.data(), embd, ffn);
+        std::vector<std::uint8_t> q2_slot_h(q2_slot_sz, 0);
+        std::memcpy(q2_slot_h.data() + 0, g2_q.packed.data(), g2_q.packed.size() * 4);
+        std::memcpy(q2_slot_h.data() + q2_g_pb, g2_q.scales.data(), g2_q.scales.size() * 2);
+        std::memcpy(q2_slot_h.data() + q2_u_off, u2_q.packed.data(), u2_q.packed.size() * 4);
+        std::memcpy(q2_slot_h.data() + q2_u_off + q2_u_pb, u2_q.scales.data(), u2_q.scales.size() * 2);
+        std::memcpy(q2_slot_h.data() + q2_d_off, d2_q.packed.data(), d2_q.packed.size() * 4);
+        std::memcpy(q2_slot_h.data() + q2_d_off + q2_d_pb, d2_q.scales.data(), d2_q.scales.size() * 2);
+        Buffer q2_arena_d(q2_slot_sz), q2_off_d(8), q2_dst_d(q4_slot_sz);
+        q2_arena_d.host_to_device(q2_slot_h.data(), q2_slot_sz);
+        std::uint64_t q2_off0 = 0;
+        q2_off_d.host_to_device(&q2_off0, 8);
+        get_sycl_queue().memset(q2_dst_d.data(), 0, q4_slot_sz).wait();
+        kernel_unpack_bmg_q2_slots_to_q4(
+            static_cast<const std::uint8_t*>(q2_arena_d.data()),
+            static_cast<const std::uint64_t*>(q2_off_d.data()),
+            static_cast<std::uint8_t*>(q2_dst_d.data()), 1,
+            0, q2_g_pb, q2_g_sb,
+            q2_u_off, q2_u_pb, q2_u_sb,
+            q2_d_off, q2_d_pb, q2_d_sb,
+            q4_slot_sz,
+            q4_g_off, q4_g_pb, q4_u_off, q4_u_pb, q4_d_off, q4_d_pb);
+        get_sycl_queue().wait();
+        std::vector<std::uint8_t> unpacked_h(q4_slot_sz);
+        q2_dst_d.device_to_host(unpacked_h.data(), q4_slot_sz);
+        auto check_q2_unpack = [&](const char* name, std::size_t off, std::size_t pb,
+                                   std::size_t rows, std::size_t cols, const QuantizedQ2& q2) {
+            QuantizedQ4 q4;
+            q4.rows = rows; q4.cols = cols;
+            const std::size_t ng = rows * (cols / 32);
+            q4.packed.resize(ng * 4); q4.scales.resize(ng);
+            std::memcpy(q4.packed.data(), unpacked_h.data() + off, ng * 16);
+            std::memcpy(q4.scales.data(), unpacked_h.data() + off + pb, ng * 2);
+            std::vector<float> dq_ref(rows * cols), dq_got(rows * cols);
+            dequantize_matrix_bmg_q2(q2, dq_ref.data());
+            dequantize_matrix_bmg_q4(q4, dq_got.data());
+            float md = 0.0f;
+            for (std::size_t i = 0; i < dq_ref.size(); ++i) md = std::max(md, std::fabs(dq_ref[i] - dq_got[i]));
+            std::cout << "  [unpack Q2->Q4 " << name << "] max_abs_diff=" << md << "\n";
+            BM_CHECK(md < 1e-5f);
+        };
+        check_q2_unpack("gate", q4_g_off, q4_g_pb, ffn, embd, g2_q);
+        check_q2_unpack("up", q4_u_off, q4_u_pb, ffn, embd, u2_q);
+        check_q2_unpack("down", q4_d_off, q4_d_pb, embd, ffn, d2_q);
+
+        // 4) kernel_moe_bmg_q4_f16_dyn_hc with Q2 descriptor (d[14]=2u)
+        std::vector<std::uint8_t> arena_q2(q2_slot_sz + q4_slot_sz, 0);
+        std::memcpy(arena_q2.data(), q2_slot_h.data(), q2_slot_sz);
+        Buffer aq2_d(arena_q2.size());
+        aq2_d.host_to_device(arena_q2.data(), arena_q2.size());
+        std::uint64_t ab2 = reinterpret_cast<std::uint64_t>(aq2_d.data());
+        std::vector<std::uint32_t> dq2_h(2 * 16, 0);
+        {
+            std::uint32_t* d = dq2_h.data();
+            put64(d, 0, ab2 + 0); put64(d, 2, ab2 + 0 + q2_g_pb);
+            put64(d, 4, ab2 + q2_u_off); put64(d, 6, ab2 + q2_u_off + q2_u_pb);
+            put64(d, 8, ab2 + q2_d_off); put64(d, 10, ab2 + q2_d_off + q2_d_pb);
+            d[12] = 0u; std::memcpy(&d[13], &w0, 4); d[14] = 2u;
+        }
+        Buffer dq2_d(dq2_h.size() * 4), n2d(4), r2d(res_init.size() * 4), i2d(hc * 4);
+        const std::uint32_t n1 = 1u;
+        dq2_d.host_to_device(dq2_h.data(), dq2_h.size() * 4);
+        n2d.host_to_device(&n1, 4);
+        r2d.host_to_device(res_init.data(), res_init.size() * 4);
+        i2d.host_to_device(inject.data(), hc * 4);
+        kernel_moe_bmg_q4_f16_dyn_hc(
+            static_cast<const std::uint16_t*>(x_d.data()), nullptr,
+            static_cast<const std::uint32_t*>(dq2_d.data()),
+            static_cast<const std::uint32_t*>(n2d.data()),
+            static_cast<float*>(r2d.data()),
+            static_cast<const float*>(i2d.data()), 1, embd, ffn, hc);
+        get_sycl_queue().wait();
+        std::vector<float> r2got(res_init.size());
+        r2d.device_to_host(r2got.data(), r2got.size() * 4);
+        std::vector<float> g2_dq(ffn * embd), u2_dq(ffn * embd), d2_dq(embd * ffn);
+        dequantize_matrix_bmg_q2(g2_q, g2_dq.data());
+        dequantize_matrix_bmg_q2(u2_q, u2_dq.data());
+        dequantize_matrix_bmg_q2(d2_q, d2_dq.data());
+        std::vector<float> acc2(embd, 0.0f);
+        run_exp_ref(g2_dq, u2_dq, d2_dq, w0, acc2);
+        float m2 = 0.0f;
+        for (int s = 0; s < hc; ++s) {
+            for (std::size_t i = 0; i < embd; ++i) {
+                const float ref = res_init[s * embd + i] + acc2[i] * inject[s];
+                m2 = std::max(m2, std::fabs(r2got[s * embd + i] - ref));
+            }
+        }
+        std::cout << "  [Q2 dyn_hc] max_abs_err=" << m2 << "\n";
+        BM_CHECK(m2 < 2e-3f);
+    }
 }
 
 // Test 11: Phase D low-M W4A8 XMX (<1,1>), MTP eh_input, batched argmax, and dedup verify MoE.

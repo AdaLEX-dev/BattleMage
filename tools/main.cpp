@@ -17,6 +17,25 @@
 
 namespace {
 
+bool bm_getenv(const char* name, std::string& out) {
+#ifdef _WIN32
+    char* buf = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
+        out.assign(buf);
+        std::free(buf);
+        return true;
+    }
+    return false;
+#else
+    if (const char* v = std::getenv(name)) {
+        out.assign(v);
+        return true;
+    }
+    return false;
+#endif
+}
+
 std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -93,14 +112,22 @@ void write_env_flags_json(std::ostream& os) {
         "BATTLEMAGE_SPEC_MODE",
         "BATTLEMAGE_SPEC_DRAFT_K",
         "BATTLEMAGE_MTP_EXPERT_SLOTS",
+        "BATTLEMAGE_MTP_LOAD",
         "BATTLEMAGE_VERIFY_W4A8",
         "BATTLEMAGE_VERIFY_GRAPH",
         "BATTLEMAGE_MTP_PERTURB_TEST",
+        "BATTLEMAGE_ZERO_D2H",
+        "BATTLEMAGE_QSA_FD_NSPLIT",
+        "BATTLEMAGE_EXPERT_Q2",
+        "BATTLEMAGE_EXPERT_MODEL",
+        "BATTLEMAGE_PLE_LM4_PATH",
+        "BATTLEMAGE_G2_G3",
     };
     os << "{";
     bool first = true;
     for (const char* k : keys) {
-        if (const char* v = std::getenv(k)) {
+        std::string v;
+        if (bm_getenv(k, v)) {
             if (!first) os << ", ";
             first = false;
             os << "\"" << k << "\": \"" << json_escape(v) << "\"";
@@ -152,17 +179,22 @@ int main(int argc, char** argv) {
     std::string system_prompt = "You are a helpful assistant.";
     std::string chat_message;
     std::string bench_json_path;
-    if (const char* ej = std::getenv("BATTLEMAGE_BENCH_JSON")) {
-        if (ej[0] != '\0') bench_json_path = ej;
+    {
+        std::string ej;
+        if (bm_getenv("BATTLEMAGE_BENCH_JSON", ej) && !ej.empty()) bench_json_path = ej;
     }
     int max_new_tokens = 64;
     bool info_only = false;
+    bool plan_only = false;
     bool force_cpu = false;
     bool chat_mode = false;
     bool show_tokens = false;
     bool kv_q8 = false;
     float temperature = 0.0f; // default greedy for deterministic quality
     float top_p = 0.9f;
+    int top_k = 0;
+    float repeat_penalty = 1.0f;
+    int seed = 42;
     std::size_t ctx_tokens = 0;
     battlemage::QuantMode qmode = battlemage::QuantMode::Q4;
 
@@ -186,8 +218,12 @@ int main(int argc, char** argv) {
         else if (arg == "--tokens" && i + 1 < argc) max_new_tokens = std::stoi(argv[++i]);
         else if (arg == "--temp" && i + 1 < argc) temperature = std::stof(argv[++i]);
         else if (arg == "--top-p" && i + 1 < argc) top_p = std::stof(argv[++i]);
+        else if (arg == "--top-k" && i + 1 < argc) top_k = std::stoi(argv[++i]);
+        else if (arg == "--repeat-penalty" && i + 1 < argc) repeat_penalty = std::stof(argv[++i]);
+        else if (arg == "--seed" && i + 1 < argc) seed = std::stoi(argv[++i]);
         else if (arg == "--ctx" && i + 1 < argc) ctx_tokens = static_cast<std::size_t>(std::stoul(argv[++i]));
         else if (arg == "--info") info_only = true;
+        else if (arg == "--plan" || arg == "--dry-run") plan_only = true;
         else if (arg == "--cpu") force_cpu = true;
         else if (arg == "--show-tokens") show_tokens = true;
         else if (arg == "--kv-q8") kv_q8 = true;
@@ -227,6 +263,42 @@ int main(int argc, char** argv) {
 
     const std::size_t effective_ctx = (ctx_tokens > 0) ? ctx_tokens : 4096;
     rt.set_target_context(effective_ctx);
+    if (plan_only) {
+        const bool lm_on = [&]() {
+            std::string v;
+            return !(bm_getenv("BATTLEMAGE_PREFILL_LAYER_MAJOR", v) && !v.empty() && v[0] == '0');
+        }();
+        std::string q3s, q3hot, q2s, model_q;
+        bm_getenv("BATTLEMAGE_EXPERT_Q3", q3s);
+        bm_getenv("BATTLEMAGE_EXPERT_Q4_HOT_FRAC", q3hot);
+        bm_getenv("BATTLEMAGE_EXPERT_Q2", q2s);
+        bm_getenv("BATTLEMAGE_EXPERT_MODEL", model_q);
+        std::cout << "[PLAN] model=" << model_path
+                  << " | ctx=" << effective_ctx
+                  << " | quant=" << battlemage::quant_mode_name(qmode)
+                  << " | kv=" << (kv_q8 ? "KV-Q8" : "FP16")
+                  << " | layer_major=" << (lm_on ? 1 : 0)
+                  << " | expert_q3=" << (q3s.empty() ? "0" : q3s)
+                  << " | q4_hot_frac=" << (q3hot.empty() ? "0.50" : q3hot)
+                  << " | expert_q2=" << (q2s.empty() ? "0" : q2s)
+                  << " | expert_model=" << (model_q.empty() ? "q4" : model_q)
+                  << " | prefill_chunk=" << (bm_getenv("BATTLEMAGE_PREFILL_CHUNK", q3s) && !q3s.empty() ? q3s : "512")
+                  << " | async_h2d=" << (bm_getenv("BATTLEMAGE_PREFILL_ASYNC_H2D", q3s) && !q3s.empty() ? q3s : "0")
+                  << " | stage_slots=" << (bm_getenv("BATTLEMAGE_PREFILL_STAGE_SLOTS", q3s) && !q3s.empty() ? q3s : "64")
+                  << " | spec_mode=" << (bm_getenv("BATTLEMAGE_SPEC_MODE", q3s) && !q3s.empty() ? q3s : "0")
+                  << " | spec_k=" << (bm_getenv("BATTLEMAGE_SPEC_DRAFT_K", q3s) && !q3s.empty() ? q3s : "2")
+                  << " | zero_d2h=" << (bm_getenv("BATTLEMAGE_ZERO_D2H", q3s) && !q3s.empty() ? q3s : "0")
+                  << "\n";
+        // Print device and DXGI VRAM budget without loading weights.
+        auto dev = battlemage::select_best_device();
+        if (dev) {
+            std::cout << "[PLAN] device=" << dev->name()
+                      << " | global_mem_mib=" << (dev->global_memory_size() / (1024ull * 1024ull))
+                      << " | cu=" << dev->max_compute_units() << "\n";
+        }
+        std::cout << "[PLAN] blk40_mtp_hash=1207 (blk.40.*, 30 tensors; MTP_LOAD/expert_slots=256)\n";
+        return 0;
+    }
     if (!rt.load_model(model_path)) {
         std::cerr << "Failed to load model: " << model_path << "\n";
         return 1;
@@ -247,6 +319,9 @@ int main(int argc, char** argv) {
     battlemage::SamplingParams params;
     params.temperature = temperature;
     params.top_p = top_p;
+    params.top_k = top_k;
+    params.repeat_penalty = repeat_penalty;
+    params.seed = seed;
 
     if (show_tokens) {
         std::string test_str = chat_mode
@@ -315,8 +390,9 @@ int main(int argc, char** argv) {
             const double med_tps = p50_ms > 0.0 ? (1000.0 / p50_ms) : 0.0;
             const double p10_tps = p90_ms > 0.0 ? (1000.0 / p90_ms) : 0.0;
             const double peak_tps = min_ms > 0.0 ? (1000.0 / min_ms) : 0.0;
-            const char* sha_env = std::getenv("BATTLEMAGE_GIT_SHA");
-            const std::string git_sha = (sha_env && sha_env[0] != '\0') ? sha_env : "unknown";
+            std::string sha_env;
+            const std::string git_sha = (bm_getenv("BATTLEMAGE_GIT_SHA", sha_env) && !sha_env.empty())
+                ? sha_env : "unknown";
             battlemage::Qwen4BackendStats qstats;
             const bool has_qstats = rt.get_qwen4_stats(qstats);
             battlemage::Qwen4Subprofile sp;
