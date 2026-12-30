@@ -1,6 +1,6 @@
 # Battlemage Master Roadmap (Phases 1–9)
 
-> **Status:** **Phase 1 (`v1.0.5`, Qwen4 Final + Heretic-v3 default + graph UAF fix)** is frozen at **`bf16590`**; **agent-harness integration (Hermes bridge + BowandArrow)** and **`BowandArrow` converter/verifier/archiver** are complete and verified on Arc B580 (`experimental`). **Next flagship target: Muse-Glimmer 1.5 30B (Uncensored EXL3 SC-2.5bpw + official DFlash-2 drafter)**, planning only through MG-0..MG-4 in [`docs/muse-glimmer-plan.md`](muse-glimmer-plan.md). NemoChonk / `BattleTendency` is parked under [`labs/nemochonk/`](../labs/nemochonk/README.md). Detailed receipts: [`docs/qwen4-roadmap.md`](qwen4-roadmap.md), [`docs/ARCHITECTURE.md`](ARCHITECTURE.md), [`docs/breakthrough-audit-200tps.md`](breakthrough-audit-200tps.md), [`README.md`](../README.md).
+> **Status:** **Phase 1 (`v1.0.5`, Qwen4 Final + Heretic-v3 default + graph UAF fix)** is frozen at **`bf16590`**; **agent-harness integration (Hermes bridge + BowandArrow)** and **`BowandArrow` converter/verifier/archiver** are complete and verified on Arc B580 (`experimental`). NemoChonk / `BattleTendency` is parked under [`labs/nemochonk/`](../labs/nemochonk/README.md) and is not built by root CMake. Detailed receipts: [`docs/qwen4-roadmap.md`](qwen4-roadmap.md), [`docs/ARCHITECTURE.md`](ARCHITECTURE.md), [`docs/breakthrough-audit-200tps.md`](breakthrough-audit-200tps.md), [`README.md`](../README.md).
 
 ---
 
@@ -27,38 +27,35 @@
 - Live 27-step autonomous coding verification on the Dio Tkinter GUI prompt (`F:\Programming\DioEasterEgg`, commit `5d390c9`, `95`-frame `dio.wav` player + `smoke_test.py` PASS).
 - **Parked:** Longer multi-turn coding/RE transcripts for NemoChonk expert-routing calibration are parked with the NemoChonk work (archived under `labs/nemochonk/`).
 
-## Phase 4 — Muse-Glimmer 1.5 30B (`muse_glimmer_text`) — NEXT
+## Phase 4 — Parked: NemoChonk / `BattleTendency` (`NemoChonk-Nano-95B-A7B`)
 
-- **Goal:** First flagship port on Arc B580 (12 GB, 456 GB/s) with **zero spill, 100% VRAM-resident text-only**: `Honkware/Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-2.5bpw` (`8.273 GiB` text layers + `lm_head`, mixed EXL3 SC 1.5–4 bpw, 5-bit head) + official `DFlash-2` drafter (`3.0bpw`, `1.293 GiB` including selector codebooks), split KV_Q8 (39 SWA-2048 rings + 13 full-attention pools), channel-scoped parser/OpenAI SSE at `127.0.0.1:18080`.
-- **Milestones:** MG-0 lock spec/inventory → MG-1 generalized multi-bpw EXL3 dense `W_pack` v2 + kernels (`M=1`, `M=2..16`, prefill, 0 spill/FP64) → MG-2 text engine `M=1` AR + parity/quality gate → MG-3 `DFlash-2` + `CopySuffixDrafter` + graphs `M≤16` + cold-shot benchmark matrix → MG-4 SSE API, docs, HQ push.
-- **Plan & frozen facts:** [`docs/muse-glimmer-plan.md`](muse-glimmer-plan.md).
-- **Parked:** NemoChonk / `BattleTendency` under [`labs/nemochonk/`](../labs/nemochonk/README.md).
+- **Status:** parked under [`labs/nemochonk/`](../labs/nemochonk/README.md); not built by root CMake and not part of the Qwen4 baseline. Resume only if re-prioritized.
 
 ---
 
 ## Phase 5 — Extend Battlemage to Multi-Model Serving
 
-- **Goal:** Wrap Qwen4, Muse-Glimmer, and future sibling architectures behind one minimal **loopback OpenAI-compatible API** (`127.0.0.1` only; Muse-Glimmer target port `18080`).
-- **Seams required:** Model-kind dispatch (`qwen4exp` vs `muse_glimmer_text`), tokenizer/chat-template adapters, EXL3 dense `W_pack` v2, split KV_Q8 pools, MTP/DFlash drafter hooks, sampler/sampling options. Qwen4 v1.0.5 (`bf16590`) paths stay frozen and regression-tested.
+- **Goal:** Wrap Qwen4 and future sibling architectures behind one minimal **loopback OpenAI-compatible API** (`127.0.0.1` only).
+- **Seams required:** Model-kind dispatch, tokenizer/chat-template adapters, quantization pack formats, attention/KV pools, drafter hooks, sampler options. Qwen4 v1.0.5 (`bf16590`) paths stay frozen and regression-tested.
 
 ---
 
 ## Phase 6 — Confirm Multi-Model Execution
 
-- **Goal:** Verify Battlemage runs cleanly across Qwen4 and Muse-Glimmer, then additional target models.
-- **Validation tier:** Muse-Glimmer MG-2/MG-3 parity and cold-shot gates; parked NemoChonk only if/when re-prioritized.
+- **Goal:** Verify Battlemage runs cleanly across Qwen4 and future target models.
+- **Validation tier:** future ports once prioritized; parked NemoChonk only if/when re-prioritized.
 
 ---
 
-## Phase 7 — Add Muse-Glimmer to the Agent Harness
+## Phase 7 — Add Future Models to the Agent Harness
 
-- **Goal:** Register `Muse-Glimmer` as a first-class harness model with per-model sampling, channel-scoped reasoning/tool parsing, and effort configs.
+- **Goal:** Register future models as first-class harness models with per-model sampling, chat-template/tool parsing, and effort configs.
 
 ---
 
 ## Phase 8 — End-to-End Testing
 
-- **Goal:** Test Qwen4 and Muse-Glimmer, both harness paths (the Hermes bridge + the Battlemage loopback API), adding/swapping models dynamically, tool calling, long-context recall, and regression suites.
+- **Goal:** Test Qwen4 and future models, both harness paths (the Hermes bridge + the Battlemage loopback API), adding/swapping models dynamically, tool calling, long-context recall, and regression suites.
 
 ---
 

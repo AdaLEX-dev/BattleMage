@@ -13,7 +13,6 @@ Battlemage packages (`qwen4exp`, `blk.40` MTP, routed experts, EXL3 `W_pack`).
   A/B comparison, safe archiving.
 - **Dense GGUF models (Llama-3.x etc.)**: BowandArrow is **not** a converter for them — Battlemage loads dense
   GGUF directly. `inspect` works on any GGUF v3 header, but `pack-exl3` / `bake --tier exl3-wpack` are Qwen4-only.
-- **Next target (planning)**: Muse-Glimmer 1.5 30B EXL3 SC-2.5 + DFlash-2 — see `docs/muse-glimmer-plan.md`.
 - **Parked**: Mistral Neo (NemoChonk) / BattleTendency — archived under `labs/nemochonk/`, not built.
 
 ## Subcommands

@@ -6,10 +6,9 @@ This document is a complete, standalone handoff for any model picking up this pr
 
 ## 0. Documentation Index (Start Here)
 - [`docs/README.md`](docs/README.md) — Full documentation index and current active stage.
-- [`docs/roadmap.md`](docs/roadmap.md) — Master roadmap (Qwen4 frozen baseline, agent-harness integration, Muse-Glimmer next target).
+- [`docs/roadmap.md`](docs/roadmap.md) — Master roadmap (Qwen4 frozen baseline, agent-harness integration, parked model work).
 - [`docs/qwen4-roadmap.md`](docs/qwen4-roadmap.md) — Qwen4 verified state and sequential remaining checklist (Item 1 quick wins/safety, Phase C v1.0.0, Phase D v1.0.5, seams, verification).
 - [`docs/architecture-seams.md`](docs/architecture-seams.md) — Shared core vs. model-specific seams.
-- [`docs/muse-glimmer-plan.md`](docs/muse-glimmer-plan.md) — Next flagship plan (Muse-Glimmer 1.5 30B EXL3 SC-2.5 + DFlash-2, MG-0..MG-4).
 - [`labs/nemochonk/README.md`](labs/nemochonk/README.md) — Parked NemoChonk / BattleTendency work.
 
 ---

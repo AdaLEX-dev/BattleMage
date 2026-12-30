@@ -1,8 +1,7 @@
 # Parked — NemoChonk / BattleTendency (Mistral Neo)
 
 > **Status:** set aside 2026-12-30. Not built by the root CMake tree and not part of
-> the Qwen4 v1.0.5 baseline. Muse-Glimmer (`docs/muse-glimmer-plan.md`) is the active
-> next-model target.
+> the Qwen4 v1.0.5 baseline.
 
 This directory holds all in-progress **BattleTendency** work for
 `NemoChonk-Nano-95B-A7B` (Mistral Neo / Mistral 5 Nano Preview). It was moved out of

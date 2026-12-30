@@ -849,4 +849,4 @@ Progress:
 
 - Long multi-turn `battlemage_capi.dll` sessions at `ctx=16384` with `SPEC_MODE=3` + `GRAPH=1` intermittently crashed inside `ze_intel_gpu64.dll+0x39b62d` (`0xc0000005`) when buffer or scratch growth reallocated USM buffers (`Buffer` frees immediately in `sycl::free`) and called `clear_graphs()` without first waiting on the SYCL queue.
 - **Fix:** `clear_graphs()` now waits on `get_sycl_queue()` whenever any graph/recording is active; all `grow_hc` / `grow_buf` / `prefill_chunk_begin` / `verify` / `ensure_sycl_scratch_capacity` reallocation sites now call `clear_graphs()` **before** allocating the replacement `Buffer`.
-- **Docs & onboarding:** see [`README.md`](../README.md), [`docs/ARCHITECTURE.md`](ARCHITECTURE.md), [`docs/muse-glimmer-plan.md`](muse-glimmer-plan.md) (next flagship), and parked NemoChonk work under [`labs/nemochonk/`](../labs/nemochonk/README.md).
+- **Docs & onboarding:** see [`README.md`](../README.md), [`docs/ARCHITECTURE.md`](ARCHITECTURE.md), and parked NemoChonk work under [`labs/nemochonk/`](../labs/nemochonk/README.md).

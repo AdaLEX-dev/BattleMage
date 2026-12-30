@@ -26,12 +26,10 @@ See **[`docs/MODELS.md`](docs/MODELS.md)** for the full support matrix, package 
 | **Qwen4-35B-A3B** (`qwen4exp`, incl. `Qwen4-35B-A3B-Uncensored-Heretic-v3`) | **Verified flagship** | **Use BowandArrow** (`bake` with `exl3-wpack` / `q2` / `q3` / `q4`) to build a Battlemage package |
 | **Llama 3.x dense GGUF** (1B / 3B / 8B Instruct) | Dense pipeline present and exercised | **No equipping** — pass the GGUF directly to `battlemage.exe` |
 | Other dense GGUF architectures (Qwen dense, Gemma, …) | Generic dense path only; **not validated** yet | No BowandArrow step; verify per model |
-| **Muse-Glimmer 1.5 30B** (Uncensored EXL3 SC-2.5 + official DFlash-2 drafter) | **Next flagship target — planning (MG-0..MG-4; no engine code yet)** | See [`docs/muse-glimmer-plan.md`](docs/muse-glimmer-plan.md) |
 | **Mistral Neo — NemoChonk** (`BattleTendency`) | **Parked** under [`labs/nemochonk/`](labs/nemochonk/README.md) | Not built, not supported; archived plan/code in `labs/nemochonk/` |
 
 > **BowandArrow is a Qwen4-35B-A3B equipper, not a generic converter.** `pack-exl3` and `bake --tier exl3-wpack`
-> target Qwen4 (`qwen4exp`) routed experts; dense models need no baking. Muse-Glimmer is the next planned target
-> (see [`docs/muse-glimmer-plan.md`](docs/muse-glimmer-plan.md)); NemoChonk/BattleTendency is parked under `labs/nemochonk/`.
+> target Qwen4 (`qwen4exp`) routed experts; dense models need no baking. NemoChonk/BattleTendency is parked under `labs/nemochonk/`.
 
 ---
 
@@ -126,8 +124,7 @@ Battlemage panel, and hosted base prompt. Details: [`OpenCodeBattlemage/README.m
 ## Documentation
 
 - [`docs/README.md`](docs/README.md) — Full documentation hub
-- [`docs/MODELS.md`](docs/MODELS.md) — Supported models, Qwen4 package layout, BowandArrow scope, planned Muse-Glimmer target
-- [`docs/muse-glimmer-plan.md`](docs/muse-glimmer-plan.md) — Next flagship plan: Muse-Glimmer 1.5 30B EXL3 SC-2.5 + DFlash-2 on Arc B580 (MG-0..MG-4)
+- [`docs/MODELS.md`](docs/MODELS.md) — Supported models, Qwen4 package layout, BowandArrow scope, parked model work
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Architecture, kernel catalog, CLI/env flags, C-ABI wrapper
 - [`docs/MEMORY_MAP.md`](docs/MEMORY_MAP.md) — VRAM & host RAM budget, `BMGR0001`/`BMGEWP01` cache specs
 - [`docs/qwen4-roadmap.md`](docs/qwen4-roadmap.md) — Verified Qwen4 baseline history, benchmarks, Heretic-v3 A/B, graph safety fix
