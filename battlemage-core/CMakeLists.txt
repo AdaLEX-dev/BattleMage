@@ -3,9 +3,7 @@
 
 add_library(battlemage-core STATIC
     src/device.cpp
-    src/json.cpp
     src/memory.cpp
-    src/nemochonk_config.cpp
     src/scheduler.cpp
     src/tensor.cpp
     src/tokenizer.cpp

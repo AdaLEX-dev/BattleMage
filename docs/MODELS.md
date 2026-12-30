@@ -10,7 +10,8 @@ This page is the honest support matrix for the `v1.0.5` / `experimental` era.
 | **Qwen4-35B-A3B** (`qwen4exp`, incl. Heretic-v3) | **Primary, verified flagship** | `battlemage.exe`, `battlemage_capi.dll`, OpenCode bridge | **Yes** — GGUF package + Qwen4 caches / EXL3 experts via `BowandArrow/bowandarrow.py bake` |
 | **Llama 3.x dense** (e.g. Llama-3.2-1B/3B Q4_0, Llama-3.1-8B Instruct Q4_K_M) | Dense pipeline present and exercised locally | `battlemage.exe --model <gguf>` / `--chat` | **No** — point Battlemage straight at the GGUF |
 | Other dense GGUF architectures (Qwen dense, Gemma, …) | Dense GGUF pipeline is generic Llama/Qwen/Gemma-style, but **only Llama 3.x is exercised today** | Try `battlemage.exe --model <gguf>` | No BowandArrow step; expect to verify tokenizer/chat-template/ops per model |
-| **Mistral Neo — NemoChonk (`NemoChonk-Nano-95B-A7B`)** | **Planned custom model (not implemented yet)** | Not supported yet — Phase 4 BattleTendency target | Planned custom `.bmg` build; see `docs/battletendency-bake.md` |
+| **Muse-Glimmer 1.5 30B** (`Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-2.5bpw` + assistant `3.0bpw`) | **Next flagship target — planning only (MG-0..MG-4)** | Not implemented yet; see [`docs/muse-glimmer-plan.md`](muse-glimmer-plan.md) | Planned EXL3 SC + DFlash-2 pack pipeline |
+| **Mistral Neo — NemoChonk (`NemoChonk-Nano-95B-A7B`, BattleTendency)** | **Parked** | Not supported; archived under [`labs/nemochonk/`](../labs/nemochonk/README.md) | Parked — do not expect it to run |
 
 ## Qwen4-35B-A3B (`qwen4exp`) — the flagship
 
@@ -75,18 +76,21 @@ Caveats: chat-template selection covers Qwen4 (`ChatML + reasoning effort`) and 
 architectures (Gemma, Qwen dense, etc.) may load through the generic dense path but are **not** part of the
 verified support matrix yet.
 
-## Planned custom model — Mistral Neo (NemoChonk)
+## Next flagship target — Muse-Glimmer 1.5 30B (planning)
 
-The next target is the **Mistral Neo (NemoChonk version)** custom model: `NemoChonk-Nano-95B-A7B`
-(`BattleTendency`, also called Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview in the planning docs).
-It is **planned, not implemented**:
+The next target is **Muse-Glimmer 1.5 30B** `(muse_glimmer_text)`, a 52-layer dense hybrid-attention
+model (39 sliding-window-2048 + 13 full NoPE layers, GQA 32Q/2KV) with an official `DFlash-2`
+(`block_size=16`) drafter:
 
-- Path B baking recipe: dense patched trunk (`CreeJee Arm H4`) + calibrated mixed-precision/low-bit experts,
-  target ~35 GB package, compressed MTP drafter.
-- Architecture seams and model config plan: `docs/architecture-seams.md`.
-- Baking recipe + verification gates: `docs/battletendency-bake.md`.
-- Full implementation plan + verified upstream architecture: `docs/battletendency-plan.md`.
-- No model conversion or Battlemage kernels for NemoChonk exist yet; do not expect it to run on this branch.
+- Primary checkpoint: `Honkware/Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-2.5bpw` (mixed EXL3 SC
+  1.5–4 bpw text + 5-bit head; 8.273 GiB text layers + `lm_head` excluding BF16 embedding) and
+  `Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-3.0bpw` (1.293 GiB).
+- Target hardware: Arc B580 12 GB (456 GB/s) — 100% VRAM-resident text-only, split KV_Q8
+  (39 fixed 2048 rings + 13 growing full-attention layers), `~1.6 GiB` headroom target.
+- **Status:** planning only; no engine code yet. Full frozen spec, verified checkpoint facts,
+  EXL3 multi-bpw kernel design and MG-0..MG-4 milestones: [`docs/muse-glimmer-plan.md`](muse-glimmer-plan.md).
+- **Parked:** Mistral Neo / NemoChonk (`BattleTendency`) lives under
+  [`labs/nemochonk/`](../labs/nemochonk/README.md) and is not built by the root CMake tree.
 
 ## Other integration
 

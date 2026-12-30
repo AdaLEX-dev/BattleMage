@@ -1,0 +1,60 @@
+diff --git a/battlemage-core/CMakeLists.txt b/battlemage-core/CMakeLists.txt
+index 03334b7..48c4a16 100644
+--- a/battlemage-core/CMakeLists.txt
++++ b/battlemage-core/CMakeLists.txt
+@@ -3,7 +3,9 @@
+ 
+ add_library(battlemage-core STATIC
+     src/device.cpp
++    src/json.cpp
+     src/memory.cpp
++    src/nemochonk_config.cpp
+     src/scheduler.cpp
+     src/tensor.cpp
+     src/tokenizer.cpp
+diff --git a/battlemage-cpu/CMakeLists.txt b/battlemage-cpu/CMakeLists.txt
+index deee060..8a080e0 100644
+--- a/battlemage-cpu/CMakeLists.txt
++++ b/battlemage-cpu/CMakeLists.txt
+@@ -3,6 +3,7 @@
+ 
+ add_library(battlemage-cpu STATIC
+     src/cpu_kernels.cpp
++    src/nemochonk_cpu.cpp
+     src/qwen4_cpu.cpp
+ )
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 18ded2b..9d9680a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -23,6 +23,29 @@ add_executable(battlemage-test-sampling
+ target_link_libraries(battlemage-test-sampling PRIVATE battlemage-core)
+ add_test(NAME battlemage-test-sampling COMMAND battlemage-test-sampling)
+ 
++add_executable(battlemage-test-json
++    test_json.cpp
++)
++target_link_libraries(battlemage-test-json PRIVATE battlemage-core)
++add_test(NAME battlemage-test-json COMMAND battlemage-test-json)
++
++add_executable(battlemage-test-nemochonk-config
++    test_nemochonk_config.cpp
++)
++target_link_libraries(battlemage-test-nemochonk-config PRIVATE battlemage-core)
++add_test(NAME battlemage-test-nemochonk-config
++    COMMAND battlemage-test-nemochonk-config
++            "${CMAKE_SOURCE_DIR}/labs/nemochonk/docs/fixtures/nemochonk-params.json")
++
++add_executable(battlemage-test-nemochonk-cpu
++    test_nemochonk_cpu.cpp
++)
++target_link_libraries(battlemage-test-nemochonk-cpu PRIVATE battlemage-cpu)
++target_include_directories(battlemage-test-nemochonk-cpu PRIVATE
++    ${CMAKE_SOURCE_DIR}/battlemage-cpu/include
++)
++add_test(NAME battlemage-test-nemochonk-cpu COMMAND battlemage-test-nemochonk-cpu)
++
+ add_executable(battlemage-test-quant
+     test_quant.cpp
+ )

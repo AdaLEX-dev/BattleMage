@@ -1,6 +1,6 @@
 # Breakthrough Audit: Pushing Qwen4 (Intel Arc B580, 12 GB VRAM / 16 GB Host) Toward 200+ tok/s
 
-*Stage 1 research and roofline deliverable for Battlemage v1.0.5 `f1152a9` → v1.1+. Cross-linked from [`docs/README.md`](README.md), [`docs/qwen4-roadmap.md`](qwen4-roadmap.md), [`docs/roadmap.md`](roadmap.md), and [`docs/battletendency-bake.md`](battletendency-bake.md).*
+*Stage 1 research and roofline deliverable for Battlemage v1.0.5 `f1152a9` → v1.1+. Cross-linked from [`docs/README.md`](README.md), [`docs/qwen4-roadmap.md`](qwen4-roadmap.md), [`docs/roadmap.md`](roadmap.md), and the parked [`labs/nemochonk/README.md`](../labs/nemochonk/README.md).*
 
 ---
 

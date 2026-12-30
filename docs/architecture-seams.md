@@ -8,14 +8,14 @@
 
 | Feature | `Qwen4-35B-A3B` (`qwen4exp`) | `NemoChonk-Nano-95B-A7B` |
 |---|---|---|
-| Layers / Blocks | 40 trunk (30 GDN + 10 QSA) + 1 MTP (`blk.40`) | **40 blocks / 72 sublayers**: 32 GDP + 8 sparse MQA mixers; 28 shortcut-latent MoE + 4 dense MLP sublayers; 8 mixer-only |
+| Layers / Blocks | 40 trunk (30 GDN + 10 QSA) + 1 MTP (`blk.40`) | 44 blocks (32 GDP + 8 sparse MQA + 4 dense MLP) |
 | Hidden size (`d_model`) | 2,048 | 3,072 |
 | Residual streams (`hc_streams`) | 4 (Hyper-Connections, `hc_lr=256`) | 3 |
 | Recurrent mixer | Gated DeltaNet (`GDN`, 1-step recurrence) | 3-step GDP mixer (32 mixers) |
 | Attention / Indexer | QSA: 16 Q heads, 2 KV heads, `head_dim=256`, Lightning Indexer (`idx_h=4, kpool=4, top_k=2048`), IMROPE | Sparse MQA: 1 KV head, NoPE, 2,048 keys, ~5 KiB/token KV (8 layers) |
 | MoE / FFN layout | 256 routed experts (top-8) + 1 shared expert per layer, `embd=2048 ↔ ffn=512` | 28 shortcut latent MoEs squeezed `3,072 ↔ 768` (512 routed top-10 + 1 shared) + 4 dense MLPs |
 | Embeddings / PLE | Token embed + 1 PLE layer (`layers=[1]`, 3-gram, 160M rows) | 262,144 vocab; no PLE |
-| MTP / Drafter | Native `blk.40` MTP (31 tensors) | 1-layer sequential MoE MTP (depth 3) + compressed draft head |
+| MTP / Drafter | Native `blk.40` MTP (31 tensors) | Compressed MTP drafter |
 | KV cache budget | 10 layers FP32 ~80 MiB @ 4K / ~2.5 GiB @ 128K → quantized `KV-Q8`/`KV-K8V4` ~640 MiB @ 128K | ~5 KiB/tok sparse MQA |
 
 ---
