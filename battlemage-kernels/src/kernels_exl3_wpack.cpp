@@ -4,6 +4,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
@@ -152,6 +159,90 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void exl3_wpack_gemm_rows_esimd(
             }
             esimd_ns::block_store<float, 16>(
                 out_base + static_cast<std::size_t>(tok_rows[m]) * N + c0, out);
+        }
+    }
+}
+
+inline int wpack_32col_mode() {
+    static const int mode = []() {
+#ifdef _WIN32
+        char buf[16];
+        const DWORD n = GetEnvironmentVariableA("BATTLEMAGE_EXL3_WPACK_32COL", buf, sizeof(buf));
+        if (n > 0 && n < sizeof(buf)) {
+            if (buf[0] == '0') return 0; // force 16-col
+            if (buf[0] == '2') return 2; // force 32-col
+        }
+        return 1; // auto: 16-col for M<=2 (higher WG occupancy), 32-col for M>=3 (shared ai)
+#else
+        const char* e = std::getenv("BATTLEMAGE_EXL3_WPACK_32COL");
+        if (e && e[0] == '0') return 0;
+        if (e && e[0] == '2') return 2;
+        return 1;
+#endif
+    }();
+    return mode;
+}
+
+inline bool wpack_32col_enabled(std::size_t M_z) {
+    const int mode = wpack_32col_mode();
+    return mode == 2 || (mode == 1 && M_z >= 3u);
+}
+
+template <int RC>
+SYCL_ESIMD_FUNCTION ESIMD_INLINE void exl3_wpack_gemm_rows32_esimd(
+    const std::uint32_t* w_nt0,
+    const std::uint32_t* w_nt1,
+    const sycl::half* a_base,
+    const float* asum_base,
+    bool apply_bias,
+    const int* tok_rows, int ntoks,
+    std::size_t K, std::size_t N,
+    std::size_t kt0, std::size_t kt1,
+    std::size_t c0,
+    float* out_base) {
+    esimd_ns::simd<float, RC * 16> acc0(0.0f);
+    esimd_ns::simd<float, RC * 16> acc1(0.0f);
+
+    const auto pfp = syclexp::properties{
+        esimd_ns::cache_hint_L1<esimd_ns::cache_hint::cached>,
+        esimd_ns::cache_hint_L2<esimd_ns::cache_hint::cached>};
+
+    const std::uint32_t* tp0 = w_nt0 + kt0 * 16u;
+    const std::uint32_t* tp1 = w_nt1 + kt0 * 16u;
+    for (std::size_t kt = kt0; kt < kt1; ++kt, tp0 += 16u, tp1 += 16u) {
+        if (kt + 4u < kt1) {
+            esimd_ns::prefetch<std::uint32_t, 16>(tp0 + 64u, pfp);
+            esimd_ns::prefetch<std::uint32_t, 16>(tp1 + 64u, pfp);
+        }
+        esimd_ns::simd<int, RC * 8> ai(0);
+        const std::size_t k0 = kt * 16u;
+        #pragma unroll
+        for (int m = 0; m < RC; ++m) {
+            if (m < ntoks) {
+                const int* xp = reinterpret_cast<const int*>(
+                    a_base + static_cast<std::size_t>(tok_rows[m]) * K + k0);
+                ai.template select<8, 1>(m * 8) = esimd_ns::block_load<int, 8>(xp);
+            }
+        }
+        esimd_ns::simd<int, 128> b0 = exl3_wpack_tile_to_dpas_b(tp0);
+        acc0 = esimd_xmx::dpas<8, RC, float, float, int, int,
+                               esimd_xmx::dpas_argument_type::fp16,
+                               esimd_xmx::dpas_argument_type::fp16>(acc0, b0, ai);
+        esimd_ns::simd<int, 128> b1 = exl3_wpack_tile_to_dpas_b(tp1);
+        acc1 = esimd_xmx::dpas<8, RC, float, float, int, int,
+                               esimd_xmx::dpas_argument_type::fp16,
+                               esimd_xmx::dpas_argument_type::fp16>(acc1, b1, ai);
+    }
+
+    #pragma unroll
+    for (int m = 0; m < RC; ++m) {
+        if (m < ntoks) {
+            const float bias = apply_bias ? (kExl3Mul1DF32 * asum_base[tok_rows[m]]) : 0.0f;
+            float* dst = out_base + static_cast<std::size_t>(tok_rows[m]) * N + c0;
+            esimd_ns::block_store<float, 16>(
+                dst, acc0.template select<16, 1>(m * 16) * kExl3Mul1CF32 + bias);
+            esimd_ns::block_store<float, 16>(
+                dst + 16u, acc1.template select<16, 1>(m * 16) * kExl3Mul1CF32 + bias);
         }
     }
 }
@@ -363,6 +454,81 @@ void launch_exl3_wpack_gu_esimd(const std::uint16_t* x_rot_g_u16,
     if (total_th == 0) return;
     const auto* x_rot_g = reinterpret_cast<const sycl::half*>(x_rot_g_u16);
     const auto* x_rot_u = reinterpret_cast<const sycl::half*>(x_rot_u_u16);
+    if (wpack_32col_enabled(M_z) && (ffn % 32u) == 0u) {
+        const std::size_t NT2 = ffn / 32u;
+        const std::size_t total_th2 = 2u * ne_cap * NT2 * static_cast<std::size_t>(ksplit_gu);
+        constexpr std::size_t WG2 = 16u;
+        q.submit([&](sycl::handler& h) {
+            struct Exl3WpackGu32Kernel {
+                const sycl::half* x_rot_g;
+                const sycl::half* x_rot_u;
+                const std::uint32_t* desc;
+                const std::uint32_t* exp_tok_mask;
+                const std::uint32_t* n_exp_dev;
+                const float* asum_g;
+                const float* asum_u;
+                float* yg_f32;
+                float* yu_f32;
+                std::size_t total_th, ne_cap, M_z, embd, ffn, NT2, KT, y_part;
+                int ksplit_gu;
+                std::uint32_t m_bits;
+
+                auto get(syclexp::properties_tag) const {
+                    return syclexp::properties{sycl::ext::intel::experimental::grf_size<128>};
+                }
+
+                void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+                    const std::size_t gid = it.get_global_id(0);
+                    if (gid >= total_th) return;
+                    const std::size_t ks = gid % static_cast<std::size_t>(ksplit_gu);
+                    const std::size_t tmp = gid / static_cast<std::size_t>(ksplit_gu);
+                    const std::size_t nt2 = tmp % NT2;
+                    const std::size_t tmp2 = tmp / NT2;
+                    const std::size_t proj = tmp2 & 1u;
+                    const std::size_t ei = tmp2 >> 1u;
+                    const std::size_t ne = *n_exp_dev <= ne_cap ? *n_exp_dev : ne_cap;
+                    if (ei >= ne) return;
+                    const std::uint32_t mask = exp_tok_mask[ei] & m_bits;
+                    if (mask == 0u) return;
+                    const std::uint32_t* d = desc + ei * 16u;
+                    const std::uint32_t qfmt = (d[14] & 3u) != 0u ? (d[14] & 3u) : ((d[14] >> 2) & 3u);
+                    if (qfmt != 3u) return;
+                    const std::uint64_t pt = proj == 0u
+                        ? (static_cast<std::uint64_t>(d[0]) | (static_cast<std::uint64_t>(d[1]) << 32))
+                        : (static_cast<std::uint64_t>(d[4]) | (static_cast<std::uint64_t>(d[5]) << 32));
+                    const auto* w_nt0 = reinterpret_cast<const std::uint32_t*>(pt) + (nt2 * 2u) * KT * 16u;
+                    const auto* w_nt1 = w_nt0 + KT * 16u;
+                    const sycl::half* a_base = (proj == 0u ? x_rot_g : x_rot_u) + ei * M_z * embd;
+                    const float* asum_base = (proj == 0u ? asum_g : asum_u) + ei * M_z;
+                    float* out_base = (proj == 0u ? yg_f32 : yu_f32) + ks * y_part + ei * M_z * ffn;
+                    int tok[8];
+                    int ntoks = 0;
+                    for (int t = 0; t < 8; ++t) {
+                        if ((mask >> static_cast<std::uint32_t>(t)) & 1u) tok[ntoks++] = t;
+                    }
+                    const std::size_t kt0 = (KT * ks) / static_cast<std::size_t>(ksplit_gu);
+                    const std::size_t kt1 = (KT * (ks + 1u)) / static_cast<std::size_t>(ksplit_gu);
+                    const std::size_t c0 = nt2 * 32u;
+                    const bool apply_bias = (ks == 0u);
+                    if (ntoks == 1) {
+                        exl3_wpack_gemm_rows32_esimd<1>(w_nt0, w_nt1, a_base, asum_base, apply_bias, tok, ntoks, embd, ffn, kt0, kt1, c0, out_base);
+                    } else if (ntoks == 2) {
+                        exl3_wpack_gemm_rows32_esimd<2>(w_nt0, w_nt1, a_base, asum_base, apply_bias, tok, ntoks, embd, ffn, kt0, kt1, c0, out_base);
+                    } else if (ntoks <= 4) {
+                        exl3_wpack_gemm_rows32_esimd<4>(w_nt0, w_nt1, a_base, asum_base, apply_bias, tok, ntoks, embd, ffn, kt0, kt1, c0, out_base);
+                    } else {
+                        exl3_wpack_gemm_rows32_esimd<8>(w_nt0, w_nt1, a_base, asum_base, apply_bias, tok, ntoks, embd, ffn, kt0, kt1, c0, out_base);
+                    }
+                }
+            };
+            h.parallel_for(sycl::nd_range<1>(ceil_div_wpack(total_th2, WG2) * WG2, WG2),
+                           Exl3WpackGu32Kernel{x_rot_g, x_rot_u, desc, exp_tok_mask, n_exp_dev,
+                                               asum_g, asum_u, yg_f32, yu_f32,
+                                               total_th2, ne_cap, M_z, embd, ffn, NT2, KT, y_part,
+                                               ksplit_gu, m_bits});
+        });
+        return;
+    }
     q.submit([&](sycl::handler& h) {
         struct Exl3WpackGuKernel {
             const sycl::half* x_rot_g;
@@ -450,6 +616,74 @@ void launch_exl3_wpack_down_esimd(const std::uint16_t* a_rot_d_u16,
     const std::size_t d_part = ne_cap * M_z * embd;
     if (total_th == 0) return;
     const auto* a_rot_d = reinterpret_cast<const sycl::half*>(a_rot_d_u16);
+    if (wpack_32col_enabled(M_z) && (embd % 32u) == 0u) {
+        const std::size_t NT2 = embd / 32u;
+        const std::size_t total_th2 = ne_cap * NT2 * static_cast<std::size_t>(ksplit_d);
+        constexpr std::size_t WG2 = 16u;
+        q.submit([&](sycl::handler& h) {
+            struct Exl3WpackDown32Kernel {
+                const sycl::half* a_rot_d;
+                const std::uint32_t* desc;
+                const std::uint32_t* exp_tok_mask;
+                const std::uint32_t* n_exp_dev;
+                const float* asum_d;
+                float* d_f32;
+                std::size_t total_th, ne_cap, M_z, embd, ffn, NT2, KT, d_part;
+                int ksplit_d;
+                std::uint32_t m_bits;
+
+                auto get(syclexp::properties_tag) const {
+                    return syclexp::properties{sycl::ext::intel::experimental::grf_size<128>};
+                }
+
+                void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+                    const std::size_t gid = it.get_global_id(0);
+                    if (gid >= total_th) return;
+                    const std::size_t ks = gid % static_cast<std::size_t>(ksplit_d);
+                    const std::size_t tmp = gid / static_cast<std::size_t>(ksplit_d);
+                    const std::size_t nt2 = tmp % NT2;
+                    const std::size_t ei = tmp / NT2;
+                    const std::size_t ne = *n_exp_dev <= ne_cap ? *n_exp_dev : ne_cap;
+                    if (ei >= ne) return;
+                    const std::uint32_t mask = exp_tok_mask[ei] & m_bits;
+                    if (mask == 0u) return;
+                    const std::uint32_t* d = desc + ei * 16u;
+                    const std::uint32_t qfmt = (d[14] & 3u) != 0u ? (d[14] & 3u) : ((d[14] >> 2) & 3u);
+                    if (qfmt != 3u) return;
+                    const std::uint64_t pd = static_cast<std::uint64_t>(d[8]) |
+                                             (static_cast<std::uint64_t>(d[9]) << 32);
+                    const auto* w_nt0 = reinterpret_cast<const std::uint32_t*>(pd) + (nt2 * 2u) * KT * 16u;
+                    const auto* w_nt1 = w_nt0 + KT * 16u;
+                    const sycl::half* a_base = a_rot_d + ei * M_z * ffn;
+                    const float* asum_base = asum_d + ei * M_z;
+                    float* out_base = d_f32 + ks * d_part + ei * M_z * embd;
+                    int tok[8];
+                    int ntoks = 0;
+                    for (int t = 0; t < 8; ++t) {
+                        if ((mask >> static_cast<std::uint32_t>(t)) & 1u) tok[ntoks++] = t;
+                    }
+                    const std::size_t kt0 = (KT * ks) / static_cast<std::size_t>(ksplit_d);
+                    const std::size_t kt1 = (KT * (ks + 1u)) / static_cast<std::size_t>(ksplit_d);
+                    const std::size_t c0 = nt2 * 32u;
+                    const bool apply_bias = (ks == 0u);
+                    if (ntoks == 1) {
+                        exl3_wpack_gemm_rows32_esimd<1>(w_nt0, w_nt1, a_base, asum_base, apply_bias, tok, ntoks, ffn, embd, kt0, kt1, c0, out_base);
+                    } else if (ntoks == 2) {
+                        exl3_wpack_gemm_rows32_esimd<2>(w_nt0, w_nt1, a_base, asum_base, apply_bias, tok, ntoks, ffn, embd, kt0, kt1, c0, out_base);
+                    } else if (ntoks <= 4) {
+                        exl3_wpack_gemm_rows32_esimd<4>(w_nt0, w_nt1, a_base, asum_base, apply_bias, tok, ntoks, ffn, embd, kt0, kt1, c0, out_base);
+                    } else {
+                        exl3_wpack_gemm_rows32_esimd<8>(w_nt0, w_nt1, a_base, asum_base, apply_bias, tok, ntoks, ffn, embd, kt0, kt1, c0, out_base);
+                    }
+                }
+            };
+            h.parallel_for(sycl::nd_range<1>(ceil_div_wpack(total_th2, WG2) * WG2, WG2),
+                           Exl3WpackDown32Kernel{a_rot_d, desc, exp_tok_mask, n_exp_dev,
+                                                 asum_d, d_f32, total_th2, ne_cap, M_z, embd, ffn, NT2, KT, d_part,
+                                                 ksplit_d, m_bits});
+        });
+        return;
+    }
     q.submit([&](sycl::handler& h) {
         struct Exl3WpackDownKernel {
             const sycl::half* a_rot_d;

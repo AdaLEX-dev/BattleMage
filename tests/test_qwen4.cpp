@@ -4613,6 +4613,118 @@ void test_qsa_phase2_sparse_decode_fp16_tile8() {
         BM_CHECK(max_e < 2e-3);
     }
 }
+
+void test_exl3_wpack_32col_slm_asum() {
+    std::cout << "=== Test 22: EXL3 W_pack 32-col ESIMD + zero-atomic SLM asum (Qwen4 2048x512) ===\n";
+    auto& q = get_sycl_queue();
+    std::mt19937 rng(20261232);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    const std::size_t embd = 2048, ffn = 512, hc = 4;
+    const std::size_t ne = 8;
+    const std::size_t tr_gu_w = (embd / 16) * (ffn / 16) * 16;
+    const std::size_t tr_d_w = (ffn / 16) * (embd / 16) * 16;
+    const std::size_t gu_pb = tr_gu_w * 4 + (embd + ffn) * 2;
+    const std::size_t slot_b = 3 * gu_pb;
+    const int perm[16] = {0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15};
+    auto repack = [&](const std::vector<std::uint32_t>& raw, std::size_t K, std::size_t N) {
+        const std::size_t KT = K / 16, NT = N / 16;
+        std::vector<std::uint32_t> out(KT * NT * 16);
+        for (std::size_t kt = 0; kt < KT; ++kt)
+            for (std::size_t nt = 0; nt < NT; ++nt)
+                for (std::size_t i = 0; i < 16; ++i)
+                    out[(nt * KT + kt) * 16 + i] = raw[(kt * NT + nt) * 16 + static_cast<std::size_t>(perm[i])];
+        return out;
+    };
+    std::vector<std::uint8_t> arena_s(ne * slot_b, 0), arena_w(ne * slot_b, 0);
+    for (std::size_t e = 0; e < ne; ++e) {
+        auto fill_p = [&](std::size_t off, std::size_t K, std::size_t N) {
+            const std::size_t tw = (K / 16) * (N / 16) * 16;
+            std::vector<std::uint32_t> tr(tw);
+            for (auto& x : tr) x = rng();
+            auto trw = repack(tr, K, N);
+            std::vector<std::uint16_t> suh(K), svh(N);
+            for (std::size_t i = 0; i < K; ++i) suh[i] = f32_to_fp16_bits(0.125f * ((i & 1) ? 1.0f : -1.0f));
+            for (std::size_t i = 0; i < N; ++i) svh[i] = f32_to_fp16_bits(0.125f * ((i & 2) ? 1.0f : -1.0f));
+            std::memcpy(arena_s.data() + off, tr.data(), tw * 4);
+            std::memcpy(arena_s.data() + off + tw * 4, suh.data(), K * 2);
+            std::memcpy(arena_s.data() + off + tw * 4 + K * 2, svh.data(), N * 2);
+            std::memcpy(arena_w.data() + off, trw.data(), tw * 4);
+            std::memcpy(arena_w.data() + off + tw * 4, suh.data(), K * 2);
+            std::memcpy(arena_w.data() + off + tw * 4 + K * 2, svh.data(), N * 2);
+        };
+        fill_p(e * slot_b + 0 * gu_pb, embd, ffn);
+        fill_p(e * slot_b + 1 * gu_pb, embd, ffn);
+        fill_p(e * slot_b + 2 * gu_pb, ffn, embd);
+    }
+    Buffer ars(arena_s.size()), arw(arena_w.size());
+    ars.host_to_device(arena_s.data(), ars.size());
+    arw.host_to_device(arena_w.data(), arw.size());
+    auto put64 = [](std::uint32_t* d, int at, std::uint64_t v) {
+        d[at] = static_cast<std::uint32_t>(v & 0xFFFFFFFFu);
+        d[at + 1] = static_cast<std::uint32_t>(v >> 32);
+    };
+    const std::uint64_t bs = reinterpret_cast<std::uint64_t>(ars.data());
+    const std::uint64_t bw = reinterpret_cast<std::uint64_t>(arw.data());
+    std::vector<std::uint32_t> ds(ne * 16, 0), dw(ne * 16, 0);
+    for (std::size_t e = 0; e < ne; ++e) {
+        auto set_d = [&](std::uint32_t* d, std::uint64_t base) {
+            const std::uint64_t s = base + e * slot_b;
+            put64(d, 0, s + 0 * gu_pb); put64(d, 2, s + 0 * gu_pb + tr_gu_w * 4);
+            put64(d, 4, s + 1 * gu_pb); put64(d, 6, s + 1 * gu_pb + tr_gu_w * 4);
+            put64(d, 8, s + 2 * gu_pb); put64(d, 10, s + 2 * gu_pb + tr_d_w * 4);
+            d[14] = 3u | (3u << 2) | (3u << 4);
+        };
+        set_d(ds.data() + e * 16, bs);
+        set_d(dw.data() + e * 16, bw);
+    }
+    Buffer dsd(ds.size() * 4), dwd(dw.size() * 4), ned(4);
+    dsd.host_to_device(ds.data(), dsd.size());
+    dwd.host_to_device(dw.data(), dwd.size());
+    const std::uint32_t neu = static_cast<std::uint32_t>(ne);
+    ned.host_to_device(&neu, 4);
+
+    for (int M : {1, 4, 8}) {
+        std::vector<std::uint16_t> x(static_cast<std::size_t>(M) * embd);
+        for (auto& v : x) v = f32_to_fp16_bits(nd(rng));
+        std::vector<std::uint32_t> mask(ne, (1u << M) - 1u);
+        std::vector<float> ew(ne * 8, 0.125f);
+        std::vector<float> inj(static_cast<std::size_t>(M) * hc, 0.5f);
+        std::vector<float> res0(static_cast<std::size_t>(M) * hc * embd, 0.0f);
+        Buffer xd(x.size() * 2), md(mask.size() * 4), ewd(ew.size() * 4), injd(inj.size() * 4);
+        Buffer rs_d(res0.size() * 4), rw_d(res0.size() * 4);
+        xd.host_to_device(x.data(), xd.size());
+        md.host_to_device(mask.data(), md.size());
+        ewd.host_to_device(ew.data(), ewd.size());
+        injd.host_to_device(inj.data(), injd.size());
+        rs_d.host_to_device(res0.data(), rs_d.size());
+        rw_d.host_to_device(res0.data(), rw_d.size());
+        kernel_moe_exl3_stream_hc_f16(
+            static_cast<const std::uint16_t*>(xd.data()), static_cast<const std::uint32_t*>(dsd.data()),
+            static_cast<const std::uint32_t*>(md.data()), static_cast<const float*>(ewd.data()),
+            static_cast<const std::uint32_t*>(ned.data()), static_cast<float*>(rs_d.data()),
+            static_cast<const float*>(injd.data()), M, ne, embd, ffn, static_cast<int>(hc));
+        kernel_moe_exl3_wpack_hc_f16(
+            static_cast<const std::uint16_t*>(xd.data()), static_cast<const std::uint32_t*>(dwd.data()),
+            static_cast<const std::uint32_t*>(md.data()), static_cast<const float*>(ewd.data()),
+            static_cast<const std::uint32_t*>(ned.data()), static_cast<float*>(rw_d.data()),
+            static_cast<const float*>(injd.data()), M, ne, embd, ffn, static_cast<int>(hc));
+        q.wait();
+        std::vector<float> hrs(res0.size()), hrw(res0.size());
+        rs_d.device_to_host(hrs.data(), hrs.size() * 4);
+        rw_d.device_to_host(hrw.data(), hrw.size() * 4);
+        double max_e = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        for (std::size_t i = 0; i < hrs.size(); ++i) {
+            max_e = std::max(max_e, static_cast<double>(std::fabs(hrs[i] - hrw[i])));
+            dot += static_cast<double>(hrs[i]) * hrw[i];
+            na += static_cast<double>(hrs[i]) * hrs[i];
+            nb += static_cast<double>(hrw[i]) * hrw[i];
+        }
+        const double cos_s = dot / (std::sqrt(na * nb) + 1e-12);
+        std::cout << "  [wpack32+SLM_asum M=" << M << "] cos=" << cos_s << " max_abs_err=" << max_e << "\n";
+        BM_CHECK(cos_s > 0.99999);
+        BM_CHECK(max_e < 1e-4);
+    }
+}
 #endif
 
 } // namespace
@@ -4643,6 +4755,7 @@ int main() {
         test_qsa_sparse_list_prefill();
         test_exl3_l2strip_prefill_parity();
         test_qsa_phase2_sparse_decode_fp16_tile8();
+        test_exl3_wpack_32col_slm_asum();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;
