@@ -1502,6 +1502,94 @@ void kernel_moe_verify_batch_hc_f16(const std::uint16_t* x_f16,
     (void)res_hc; (void)inject; (void)M; (void)max_exp; (void)embd; (void)ffn; (void)hc;
 }
 
+void kernel_exl3_wpack_dequant_batch_f16(const std::uint32_t* ex_ids,
+                                         std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                         std::uint64_t proj_off,
+                                         std::uint16_t* w_fp16,
+                                         std::size_t n_ex, std::size_t K, std::size_t N) {
+    (void)ex_ids; (void)layer_base; (void)slot_bytes; (void)proj_off;
+    (void)w_fp16; (void)n_ex; (void)K; (void)N;
+}
+
+void kernel_grouped_xmx_f16_f32(const std::uint16_t* x_rot,
+                                const std::uint16_t* w_fp16,
+                                const std::uint32_t* strip_desc,
+                                const std::uint32_t* tile_map,
+                                float* y_out,
+                                std::size_t total_m_tiles, std::size_t K, std::size_t N) {
+    (void)x_rot; (void)w_fp16; (void)strip_desc; (void)tile_map;
+    (void)y_out; (void)total_m_tiles; (void)K; (void)N;
+}
+
+void kernel_exl3_strip_post_f16(const float* d_rows,
+                                 const std::int32_t* row_ex,
+                                 std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                 std::uint64_t gu_proj_bytes, std::uint64_t d_tr_bytes,
+                                 std::uint16_t* out_rows_f16,
+                                 std::size_t n_rows, std::size_t embd, std::size_t ffn) {
+    (void)d_rows; (void)row_ex; (void)layer_base; (void)slot_bytes;
+    (void)gu_proj_bytes; (void)d_tr_bytes; (void)out_rows_f16;
+    (void)n_rows; (void)embd; (void)ffn;
+}
+
+void kernel_exl3_full_reduce_hc_f32(const std::uint16_t* d_all_f16,
+                                    const std::int32_t* tok_slot_rows,
+                                    const float* sel_w,
+                                    const float* out_init,
+                                    const float* inject,
+                                    float* res_hc,
+                                    int N, int n_used, std::size_t embd, int hc) {
+    (void)d_all_f16; (void)tok_slot_rows; (void)sel_w; (void)out_init;
+    (void)inject; (void)res_hc; (void)N; (void)n_used; (void)embd; (void)hc;
+}
+
+void kernel_exl3_pref_xrot_asum_f16(const std::uint16_t* x_f16,
+                                    const std::int32_t* row_tok, const std::int32_t* row_ex,
+                                    std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                    std::uint64_t gu_proj_bytes, std::uint64_t gu_tr_bytes,
+                                    std::uint16_t* x_rot_g, std::uint16_t* x_rot_u,
+                                    float* asum_g, float* asum_u,
+                                    std::size_t n_rows, std::size_t embd) {
+    (void)x_f16; (void)row_tok; (void)row_ex; (void)layer_base; (void)slot_bytes;
+    (void)gu_proj_bytes; (void)gu_tr_bytes; (void)x_rot_g; (void)x_rot_u;
+    (void)asum_g; (void)asum_u; (void)n_rows; (void)embd;
+}
+
+void kernel_exl3_pref_swiglu_dprep_asum_f16(const float* yg, const float* yu,
+                                            const std::int32_t* row_ex,
+                                            std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                            std::uint64_t gu_proj_bytes, std::uint64_t gu_tr_bytes,
+                                            std::uint64_t d_tr_bytes,
+                                            std::uint16_t* a_rot_d, float* asum_d,
+                                            std::size_t n_rows, std::size_t embd, std::size_t ffn) {
+    (void)yg; (void)yu; (void)row_ex; (void)layer_base; (void)slot_bytes;
+    (void)gu_proj_bytes; (void)gu_tr_bytes; (void)d_tr_bytes; (void)a_rot_d;
+    (void)asum_d; (void)n_rows; (void)embd; (void)ffn;
+}
+
+void kernel_exl3_pref_gu_fused32_wpack_f32(const std::uint32_t* blocks,
+                                           const std::uint16_t* x_rot_g, const std::uint16_t* x_rot_u,
+                                           const float* asum_g, const float* asum_u,
+                                           std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                           std::uint64_t gu_proj_bytes,
+                                           float* yg, float* yu,
+                                           std::size_t n_blocks, std::size_t embd, std::size_t ffn) {
+    (void)blocks; (void)x_rot_g; (void)x_rot_u; (void)asum_g; (void)asum_u;
+    (void)layer_base; (void)slot_bytes; (void)gu_proj_bytes; (void)yg; (void)yu;
+    (void)n_blocks; (void)embd; (void)ffn;
+}
+
+void kernel_exl3_pref_down_fused32_wpack_f32(const std::uint32_t* blocks,
+                                             const std::uint16_t* a_rot_d,
+                                             const float* asum_d,
+                                             std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                             std::uint64_t gu_proj_bytes,
+                                             float* d_rows,
+                                             std::size_t n_blocks, std::size_t ffn, std::size_t embd) {
+    (void)blocks; (void)a_rot_d; (void)asum_d; (void)layer_base; (void)slot_bytes;
+    (void)gu_proj_bytes; (void)d_rows; (void)n_blocks; (void)ffn; (void)embd;
+}
+
 } // namespace battlemage
 
 #endif // BATTLEMAGE_USE_SYCL

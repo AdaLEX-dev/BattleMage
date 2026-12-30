@@ -803,9 +803,12 @@ bool Qwen4CpuEngine::forward_prefill_chunked(int seq_id, const std::vector<std::
             if (v > 0) use_layer_major = (tokens.size() >= static_cast<std::size_t>(v));
         }
     }
-    if (use_layer_major && backend_ && !backend_->exl3_active()) {
+    const char* l2strip_env = bm_getenv_cstr("BATTLEMAGE_EXL3_PREF_L2STRIP");
+    const bool exl3_l2strip_on = (!l2strip_env || l2strip_env[0] != '0');
+    if (use_layer_major && backend_ && (!backend_->exl3_active() || exl3_l2strip_on)) {
         // Macro-window cap prevents [N, hc, embd] residual allocation exploding at 96K+ ctx.
-        std::size_t lm_max_tokens = 4096;
+        std::size_t lm_max_tokens = (backend_->exl3_active() && (st.num_tokens + tokens.size() > 32768u))
+                                        ? 2048u : 4096u;
         if (const char* mw = bm_getenv_cstr("BATTLEMAGE_PREFILL_LM_MAX_TOKENS")) {
             const int v = std::atoi(mw);
             if (v > 0) lm_max_tokens = static_cast<std::size_t>(std::clamp(v, 512, 8192));

@@ -1011,6 +1011,68 @@ void kernel_exl3_pref_down_wpack_f32(const std::uint32_t* blocks,
                                      float* d_rows,
                                      std::size_t n_blocks, std::size_t ffn, std::size_t embd);
 
+// ===== v1.1 Phase 1: L2-strip EXL3 W_pack dequant -> grouped FP16 XMX prefill =====
+void kernel_exl3_wpack_dequant_batch_f16(const std::uint32_t* ex_ids,
+                                         std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                         std::uint64_t proj_off,
+                                         std::uint16_t* w_fp16,
+                                         std::size_t n_ex, std::size_t K, std::size_t N);
+
+void kernel_grouped_xmx_f16_f32(const std::uint16_t* x_rot,
+                                const std::uint16_t* w_fp16,
+                                const std::uint32_t* strip_desc,
+                                const std::uint32_t* tile_map,
+                                float* y_out,
+                                std::size_t total_m_tiles, std::size_t K, std::size_t N);
+
+void kernel_exl3_strip_post_f16(const float* d_rows,
+                                 const std::int32_t* row_ex,
+                                 std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                 std::uint64_t gu_proj_bytes, std::uint64_t d_tr_bytes,
+                                 std::uint16_t* out_rows_f16,
+                                 std::size_t n_rows, std::size_t embd, std::size_t ffn);
+
+void kernel_exl3_full_reduce_hc_f32(const std::uint16_t* d_all_f16,
+                                    const std::int32_t* tok_slot_rows,
+                                    const float* sel_w,
+                                    const float* out_init,
+                                    const float* inject,
+                                    float* res_hc,
+                                    int N, int n_used, std::size_t embd, int hc);
+
+// ===== v1.1 Phase 1 v3: Fused BM=32 x BN=32 on-the-fly EXL3->XMX prefill + SLM asum =====
+void kernel_exl3_pref_xrot_asum_f16(const std::uint16_t* x_f16,
+                                    const std::int32_t* row_tok, const std::int32_t* row_ex,
+                                    std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                    std::uint64_t gu_proj_bytes, std::uint64_t gu_tr_bytes,
+                                    std::uint16_t* x_rot_g, std::uint16_t* x_rot_u,
+                                    float* asum_g, float* asum_u,
+                                    std::size_t n_rows, std::size_t embd);
+
+void kernel_exl3_pref_swiglu_dprep_asum_f16(const float* yg, const float* yu,
+                                            const std::int32_t* row_ex,
+                                            std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                            std::uint64_t gu_proj_bytes, std::uint64_t gu_tr_bytes,
+                                            std::uint64_t d_tr_bytes,
+                                            std::uint16_t* a_rot_d, float* asum_d,
+                                            std::size_t n_rows, std::size_t embd, std::size_t ffn);
+
+void kernel_exl3_pref_gu_fused32_wpack_f32(const std::uint32_t* blocks,
+                                           const std::uint16_t* x_rot_g, const std::uint16_t* x_rot_u,
+                                           const float* asum_g, const float* asum_u,
+                                           std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                           std::uint64_t gu_proj_bytes,
+                                           float* yg, float* yu,
+                                           std::size_t n_blocks, std::size_t embd, std::size_t ffn);
+
+void kernel_exl3_pref_down_fused32_wpack_f32(const std::uint32_t* blocks,
+                                             const std::uint16_t* a_rot_d,
+                                             const float* asum_d,
+                                             std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                             std::uint64_t gu_proj_bytes,
+                                             float* d_rows,
+                                             std::size_t n_blocks, std::size_t ffn, std::size_t embd);
+
 // ===== Stage 4.2: Batched fused Hyper-Connections (M = 1..8, 0 intermediate global round-trips) =====
 void kernel_hc_wd_post_batch_q4_f16(const std::uint16_t* xn_f16,
                                     const std::uint32_t* wd_packed,

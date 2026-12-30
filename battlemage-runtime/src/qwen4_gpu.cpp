@@ -802,6 +802,21 @@ struct Qwen4GpuBackend::Impl {
     Buffer exl3_pref_yu_;
     Buffer exl3_pref_ard_;
     Buffer exl3_pref_drows_;
+    // v1.1 Phase 1 v2: L2-strip EXL3 prefill buffers (zero per-strip sync/atomics)
+    Buffer exl3_strip_w_f16_;
+    Buffer exl3_strip_ex_ids_;
+    Buffer exl3_strip_desc_;
+    Buffer exl3_strip_tile_map_;
+    Buffer exl3_strip_d_all_f16_;
+    Buffer exl3_strip_tok_slot_rows_;
+    // v1.1 Phase 1 v3: SLM-reduced row sums for fused BM=32 x BN=32 EXL3->XMX prefill
+    Buffer exl3_pref_asum_g_;
+    Buffer exl3_pref_asum_u_;
+    Buffer exl3_pref_asum_d_;
+    double exl3_sp_xrot_ms_ = 0.0, exl3_sp_deq_ms_ = 0.0, exl3_sp_xmx_ms_ = 0.0;
+    double exl3_sp_swi_ms_ = 0.0, exl3_sp_post_ms_ = 0.0, exl3_sp_red_ms_ = 0.0;
+    double exl3_sp_tail_ms_ = 0.0, exl3_sp_h2d_ms_ = 0.0;
+    std::size_t exl3_sp_layers_ = 0, exl3_sp_strips_ = 0;
     double expert_q4_hot_frac = 0.50;
     std::vector<LayerSlots> layer_slots;
     std::unique_ptr<Buffer> raw_arena;   // now BMG-Q4 expert arena
@@ -4728,6 +4743,7 @@ struct Qwen4GpuBackend::Impl {
     PinnedBuf<std::int32_t> pre_full_tok_map_h[2];
     PinnedBuf<std::int32_t> pre_full_touched_h[2];
     PinnedBuf<std::uint32_t> pre_full_sel_ids_h;
+    PinnedBuf<float> pre_full_sel_w_h;
     sycl::event pre_full_meta_ev[2];
     bool pre_full_meta_busy[2] = {false, false};
     int pre_full_meta_slot = 0;
@@ -12455,6 +12471,7 @@ bool Qwen4GpuBackend::prefill_full_layer_moe(int il, int N, const float* hc_ffn_
         im.pre_full_sel_w = Buffer(sel_all * sizeof(float));
     }
     im.pre_full_sel_ids_h.ensure(sel_all);
+    im.pre_full_sel_w_h.ensure(sel_all);
 
     auto& q = get_sycl_queue();
     // ---- Pass 1: per-slice HC mix, router, shared expert -> full buffers ----
@@ -12502,6 +12519,9 @@ bool Qwen4GpuBackend::prefill_full_layer_moe(int il, int N, const float* hc_ffn_
         q.memcpy(im.pre_full_sel_ids_h.data() +
                      static_cast<std::size_t>(t0) * static_cast<std::size_t>(n_used),
                  im.pre_moe_sel_ids.data(), m_sel * sizeof(std::uint32_t));
+        q.memcpy(im.pre_full_sel_w_h.data() +
+                     static_cast<std::size_t>(t0) * static_cast<std::size_t>(n_used),
+                 im.pre_moe_sel_w.data(), m_sel * sizeof(float));
         q.memcpy(static_cast<float*>(im.pre_full_sel_w.data()) +
                      static_cast<std::size_t>(t0) * static_cast<std::size_t>(n_used),
                  im.pre_moe_sel_w.data(), m_sel * sizeof(float));
@@ -12552,6 +12572,491 @@ bool Qwen4GpuBackend::prefill_full_layer_moe(int il, int N, const float* hc_ffn_
     im.flush_slot_table_if_dirty();
     ++im.spill_seq_counter;
     im.spill_evict_before_layer = il;
+
+    // ---- v1.1 Phase 1 v3: Fused BM=32 x BN=32 on-the-fly EXL3->XMX prefill (zero w_f16 buffer) ----
+    static const bool exl3_fused32_on = []() {
+        const char* e = bm_getenv_cstr("BATTLEMAGE_EXL3_PREF_FUSED32");
+        return !e || e[0] != '0';
+    }();
+    if (im.exl3_active && im.exl3_wpack_active && exl3_fused32_on) {
+        const double t_b0 = im.pre_prof ? subprof_now_ms() : 0.0;
+        static const std::size_t max_batch_rows = []() -> std::size_t {
+            const char* e = bm_getenv_cstr("BATTLEMAGE_EXL3_PREF_BATCH_ROWS");
+            if (e && *e) {
+                const int v = std::atoi(e);
+                if (v >= 256) return static_cast<std::size_t>(v);
+            }
+            return 8192u;
+        }();
+        static const bool strip_prof = []() {
+            const char* e = bm_getenv_cstr("BATTLEMAGE_EXL3_STRIP_PROF");
+            return e && e[0] == '1';
+        }();
+        const double t_h2d0 = strip_prof ? subprof_now_ms() : 0.0;
+        std::vector<std::vector<std::pair<int, int>>> refs(static_cast<std::size_t>(n_exp));
+        const std::uint32_t* sel_ids_e = im.pre_full_sel_ids_h.data();
+        for (int t = 0; t < N; ++t) {
+            for (int k = 0; k < n_used; ++k) {
+                const int e = static_cast<int>(
+                    sel_ids_e[static_cast<std::size_t>(t) * static_cast<std::size_t>(n_used) + static_cast<std::size_t>(k)]);
+                if (e >= 0 && e < n_exp) refs[static_cast<std::size_t>(e)].emplace_back(t, k);
+            }
+        }
+        struct PBlock { std::uint32_t ex, row0, cnt, pad; };
+        struct MacroBatch { std::size_t row_off, row_n, blk_off, blk_n; };
+        std::vector<MacroBatch> batches;
+        std::vector<PBlock> all_blocks;
+        std::vector<std::int32_t> all_rtok, all_rex, tok_slot_rows_h(sel_all, -1);
+        all_blocks.reserve(sel_all / 16u + static_cast<std::size_t>(n_exp));
+        all_rtok.reserve(sel_all);
+        all_rex.reserve(sel_all);
+
+        std::size_t global_row_cur = 0;
+        std::size_t max_work_rows = 0;
+        MacroBatch cur{0u, 0u, 0u, 0u};
+        auto flush_batch = [&]() {
+            if (cur.row_n > 0u) {
+                if (cur.row_n > max_work_rows) max_work_rows = cur.row_n;
+                batches.push_back(cur);
+            }
+            cur = MacroBatch{global_row_cur, 0u, all_blocks.size(), 0u};
+        };
+
+        for (int e = 0; e < n_exp; ++e) {
+            const auto& r = refs[static_cast<std::size_t>(e)];
+            if (r.empty()) continue;
+            // Keep all tiles of an expert together in the same batch unless the expert alone exceeds max_batch_rows.
+            if (cur.row_n > 0u && cur.row_n + r.size() > max_batch_rows) {
+                flush_batch();
+            }
+            std::size_t pos = 0;
+            while (pos < r.size()) {
+                const std::size_t avail = (cur.row_n < max_batch_rows) ? (max_batch_rows - cur.row_n) : max_batch_rows;
+                const std::size_t take = std::min(r.size() - pos, avail);
+                const std::size_t local_start = cur.row_n;
+                for (std::size_t i = 0; i < take; ++i) {
+                    const auto& tk = r[pos + i];
+                    tok_slot_rows_h[static_cast<std::size_t>(tk.first) * static_cast<std::size_t>(n_used) +
+                                    static_cast<std::size_t>(tk.second)] = static_cast<std::int32_t>(global_row_cur);
+                    all_rtok.push_back(tk.first);
+                    all_rex.push_back(e);
+                    ++global_row_cur;
+                }
+                for (std::size_t off = 0; off < take; off += 32u) {
+                    all_blocks.push_back(PBlock{static_cast<std::uint32_t>(e),
+                                                static_cast<std::uint32_t>(local_start + off),
+                                                static_cast<std::uint32_t>(std::min<std::size_t>(32u, take - off)),
+                                                0u});
+                    ++cur.blk_n;
+                }
+                cur.row_n += take;
+                pos += take;
+                if (pos < r.size()) flush_batch();
+            }
+        }
+        flush_batch();
+
+        const std::size_t total_rows = global_row_cur;
+        auto grow_buf = [](Buffer& b, std::size_t need) {
+            if (b.size() < need) b = Buffer(need);
+        };
+        if (total_rows > 0) {
+            grow_buf(im.exl3_strip_d_all_f16_, total_rows * embd_z * sizeof(std::uint16_t));
+            grow_buf(im.exl3_strip_tok_slot_rows_, sel_all * sizeof(std::int32_t));
+            grow_buf(im.exl3_pref_row_tok_, total_rows * sizeof(std::int32_t));
+            grow_buf(im.exl3_pref_row_ex_, total_rows * sizeof(std::int32_t));
+            grow_buf(im.exl3_pref_blocks_, all_blocks.size() * sizeof(PBlock));
+            grow_buf(im.exl3_pref_xrot_g_, max_work_rows * embd_z * sizeof(std::uint16_t));
+            grow_buf(im.exl3_pref_xrot_u_, max_work_rows * embd_z * sizeof(std::uint16_t));
+            grow_buf(im.exl3_pref_yg_, max_work_rows * ffn_z * sizeof(float));
+            grow_buf(im.exl3_pref_yu_, max_work_rows * ffn_z * sizeof(float));
+            grow_buf(im.exl3_pref_ard_, max_work_rows * ffn_z * sizeof(std::uint16_t));
+            grow_buf(im.exl3_pref_drows_, max_work_rows * embd_z * sizeof(float));
+            grow_buf(im.exl3_pref_asum_g_, max_work_rows * sizeof(float));
+            grow_buf(im.exl3_pref_asum_u_, max_work_rows * sizeof(float));
+            grow_buf(im.exl3_pref_asum_d_, max_work_rows * sizeof(float));
+
+            q.memcpy(im.exl3_pref_row_tok_.data(), all_rtok.data(), total_rows * sizeof(std::int32_t));
+            q.memcpy(im.exl3_pref_row_ex_.data(), all_rex.data(), total_rows * sizeof(std::int32_t));
+            q.memcpy(im.exl3_pref_blocks_.data(), all_blocks.data(), all_blocks.size() * sizeof(PBlock));
+            q.memcpy(im.exl3_strip_tok_slot_rows_.data(), tok_slot_rows_h.data(), sel_all * sizeof(std::int32_t));
+            if (strip_prof) {
+                q.wait();
+                im.exl3_sp_h2d_ms_ += subprof_now_ms() - t_h2d0;
+            }
+        }
+
+        const std::uint64_t layer_base = reinterpret_cast<std::uint64_t>(im.exl3_arena->data()) +
+                                         static_cast<std::uint64_t>(il) * static_cast<std::uint64_t>(n_exp) * im.exl3_slot_bytes;
+        const auto* full_x16 = static_cast<const std::uint16_t*>(im.pre_full_mixed_f16.data());
+        auto* xrot_g = static_cast<std::uint16_t*>(im.exl3_pref_xrot_g_.data());
+        auto* xrot_u = static_cast<std::uint16_t*>(im.exl3_pref_xrot_u_.data());
+        auto* asum_g = static_cast<float*>(im.exl3_pref_asum_g_.data());
+        auto* asum_u = static_cast<float*>(im.exl3_pref_asum_u_.data());
+        auto* asum_d = static_cast<float*>(im.exl3_pref_asum_d_.data());
+        auto* yg_f32 = static_cast<float*>(im.exl3_pref_yg_.data());
+        auto* yu_f32 = static_cast<float*>(im.exl3_pref_yu_.data());
+        auto* ard_f16 = static_cast<std::uint16_t*>(im.exl3_pref_ard_.data());
+        auto* d_rows_f32 = static_cast<float*>(im.exl3_pref_drows_.data());
+        auto* d_all_f16 = static_cast<std::uint16_t*>(im.exl3_strip_d_all_f16_.data());
+        const auto* rtok_base = static_cast<const std::int32_t*>(im.exl3_pref_row_tok_.data());
+        const auto* rex_base = static_cast<const std::int32_t*>(im.exl3_pref_row_ex_.data());
+        const auto* blk_base = static_cast<const std::uint32_t*>(im.exl3_pref_blocks_.data());
+
+        for (const MacroBatch& b : batches) {
+            const auto* rtok_d = rtok_base + b.row_off;
+            const auto* rex_d = rex_base + b.row_off;
+            const auto* blk_d = blk_base + b.blk_off * 4u;
+            auto* out_f16_slice = d_all_f16 + b.row_off * embd_z;
+
+            double pt0 = strip_prof ? subprof_now_ms() : 0.0;
+            kernel_exl3_pref_xrot_asum_f16(full_x16, rtok_d, rex_d, layer_base, im.exl3_slot_bytes,
+                                           im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes,
+                                           xrot_g, xrot_u, asum_g, asum_u, b.row_n, embd_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_xrot_ms_ += subprof_now_ms() - pt0; pt0 = subprof_now_ms(); }
+            kernel_exl3_pref_gu_fused32_wpack_f32(blk_d, xrot_g, xrot_u, asum_g, asum_u,
+                                                  layer_base, im.exl3_slot_bytes, im.exl3_gu_proj_bytes,
+                                                  yg_f32, yu_f32, b.blk_n, embd_z, ffn_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_deq_ms_ += subprof_now_ms() - pt0; pt0 = subprof_now_ms(); }
+            kernel_exl3_pref_swiglu_dprep_asum_f16(yg_f32, yu_f32, rex_d, layer_base, im.exl3_slot_bytes,
+                                                   im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, im.exl3_d_tr_bytes,
+                                                   ard_f16, asum_d, b.row_n, embd_z, ffn_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_swi_ms_ += subprof_now_ms() - pt0; pt0 = subprof_now_ms(); }
+            kernel_exl3_pref_down_fused32_wpack_f32(blk_d, ard_f16, asum_d,
+                                                    layer_base, im.exl3_slot_bytes, im.exl3_gu_proj_bytes,
+                                                    d_rows_f32, b.blk_n, ffn_z, embd_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_xmx_ms_ += subprof_now_ms() - pt0; pt0 = subprof_now_ms(); }
+            kernel_exl3_strip_post_f16(d_rows_f32, rex_d, layer_base, im.exl3_slot_bytes,
+                                       im.exl3_gu_proj_bytes, im.exl3_d_tr_bytes,
+                                       out_f16_slice, b.row_n, embd_z, ffn_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_post_ms_ += subprof_now_ms() - pt0; }
+            ++im.exl3_sp_strips_;
+        }
+
+        const double t_epi0 = (im.pre_prof || strip_prof) ? (q.wait(), subprof_now_ms()) : 0.0;
+        if (im.pre_prof) {
+            im.pre_prof_moe_vram_ms += t_epi0 - t_b0;
+        }
+        kernel_exl3_full_reduce_hc_f32(d_all_f16,
+                                       static_cast<const std::int32_t*>(im.exl3_strip_tok_slot_rows_.data()),
+                                       static_cast<const float*>(im.pre_full_sel_w.data()),
+                                       static_cast<const float*>(im.pre_full_out.data()),
+                                       static_cast<const float*>(im.pre_full_inject.data()),
+                                       res_full, N, n_used, embd_z, hc);
+        q.wait();
+        im.vram_ex_hits += sel_all;
+        im.hits += sel_all;
+        if (strip_prof) {
+            im.exl3_sp_red_ms_ += subprof_now_ms() - t_epi0;
+            ++im.exl3_sp_layers_;
+            if (il == im.n_layers - 1) {
+                std::fprintf(stderr,
+                    "[Fused32Prof L=%zu batches=%zu brows=%zu] h2d=%.2f xrot=%.2f gu=%.2f swi=%.2f dn=%.2f post=%.2f red=%.2f ms\n",
+                    im.exl3_sp_layers_, im.exl3_sp_strips_, max_batch_rows,
+                    im.exl3_sp_h2d_ms_, im.exl3_sp_xrot_ms_, im.exl3_sp_deq_ms_,
+                    im.exl3_sp_swi_ms_, im.exl3_sp_xmx_ms_, im.exl3_sp_post_ms_,
+                    im.exl3_sp_red_ms_);
+                im.exl3_sp_h2d_ms_ = im.exl3_sp_xrot_ms_ = im.exl3_sp_deq_ms_ = 0.0;
+                im.exl3_sp_xmx_ms_ = im.exl3_sp_swi_ms_ = im.exl3_sp_post_ms_ = 0.0;
+                im.exl3_sp_tail_ms_ = im.exl3_sp_red_ms_ = 0.0;
+                im.exl3_sp_layers_ = im.exl3_sp_strips_ = 0;
+            }
+        }
+        if (im.pre_prof) {
+            const double t_end = subprof_now_ms();
+            im.pre_prof_moe_epilogue_ms += t_end - t_epi0;
+            im.pre_prof_moe_ms += t_end - t_prof0;
+        }
+        return true;
+    }
+
+    // ---- v1.1 Phase 1 v2: Zero-sync, zero-atomic, 64B-store L2-strip EXL3 prefill ----
+    if (im.exl3_active && im.exl3_wpack_active) {
+        const double t_b0 = im.pre_prof ? subprof_now_ms() : 0.0;
+        static const int strip_bex = []() {
+            const char* e = bm_getenv_cstr("BATTLEMAGE_EXL3_STRIP_BEX");
+            if (e && *e) return std::clamp(std::atoi(e), 1, 8);
+            return 4;
+        }();
+        static const std::size_t strip_min_rows = []() -> std::size_t {
+            const char* e = bm_getenv_cstr("BATTLEMAGE_EXL3_STRIP_MIN_ROWS");
+            if (e && *e) {
+                const int v = std::atoi(e);
+                if (v >= 1) return static_cast<std::size_t>(v);
+            }
+            return 16u;
+        }();
+        static const bool strip_prof = []() {
+            const char* e = bm_getenv_cstr("BATTLEMAGE_EXL3_STRIP_PROF");
+            return e && e[0] == '1';
+        }();
+        const double t_h2d0 = strip_prof ? subprof_now_ms() : 0.0;
+        std::vector<std::vector<std::pair<int, int>>> refs(static_cast<std::size_t>(n_exp));
+        const std::uint32_t* sel_ids_e = im.pre_full_sel_ids_h.data();
+        for (int t = 0; t < N; ++t) {
+            for (int k = 0; k < n_used; ++k) {
+                const int e = static_cast<int>(
+                    sel_ids_e[static_cast<std::size_t>(t) * static_cast<std::size_t>(n_used) + static_cast<std::size_t>(k)]);
+                if (e >= 0 && e < n_exp) refs[static_cast<std::size_t>(e)].emplace_back(t, k);
+            }
+        }
+        std::vector<int> hot_ex, tail_ex;
+        hot_ex.reserve(static_cast<std::size_t>(n_exp));
+        tail_ex.reserve(static_cast<std::size_t>(n_exp));
+        std::size_t tail_rows_tot = 0, tail_blocks_tot = 0;
+        for (int e = 0; e < n_exp; ++e) {
+            const std::size_t cnt = refs[static_cast<std::size_t>(e)].size();
+            if (cnt == 0) continue;
+            if (cnt >= strip_min_rows) hot_ex.push_back(e);
+            else {
+                tail_ex.push_back(e);
+                tail_rows_tot += cnt;
+                tail_blocks_tot += (cnt + 7u) / 8u;
+            }
+        }
+
+        // Pack all hot strips + tail metadata into flat host arrays for ONE H2D upload per layer.
+        struct StripSpan {
+            std::size_t ex_off, ex_n, desc_off, tmap_off, mt_n, row_off, row_n;
+        };
+        std::vector<StripSpan> spans;
+        spans.reserve((hot_ex.size() + static_cast<std::size_t>(strip_bex) - 1u) / static_cast<std::size_t>(strip_bex));
+        std::vector<std::uint32_t> all_ex_ids, all_desc, all_tmap;
+        std::vector<std::int32_t> all_rtok, all_rex, tok_slot_rows_h(sel_all, -1);
+        all_ex_ids.reserve(hot_ex.size());
+        all_desc.reserve(hot_ex.size() * 4u);
+        all_tmap.reserve((sel_all / 32u + hot_ex.size()) * 2u);
+        all_rtok.reserve(sel_all);
+        all_rex.reserve(sel_all);
+
+        std::size_t max_strip_rows = 0;
+        std::size_t global_row_cur = 0;
+        for (std::size_t s0 = 0; s0 < hot_ex.size(); s0 += static_cast<std::size_t>(strip_bex)) {
+            const std::size_t sn = std::min<std::size_t>(static_cast<std::size_t>(strip_bex), hot_ex.size() - s0);
+            StripSpan sp{};
+            sp.ex_off = all_ex_ids.size();
+            sp.ex_n = sn;
+            sp.desc_off = all_desc.size();
+            sp.tmap_off = all_tmap.size();
+            sp.row_off = global_row_cur;
+            std::uint32_t local_row = 0;
+            std::uint32_t mt_cur = 0;
+            for (std::size_t bi = 0; bi < sn; ++bi) {
+                const int e = hot_ex[s0 + bi];
+                const auto& r = refs[static_cast<std::size_t>(e)];
+                const std::uint32_t cnt = static_cast<std::uint32_t>(r.size());
+                const std::uint32_t mt = (cnt + 31u) / 32u;
+                all_ex_ids.push_back(static_cast<std::uint32_t>(e));
+                all_desc.push_back(local_row); // strip-local row0 -> small L2-hot working buffers
+                all_desc.push_back(cnt);
+                all_desc.push_back(mt_cur);
+                all_desc.push_back(mt);
+                for (std::uint32_t m = 0; m < mt; ++m) {
+                    all_tmap.push_back(static_cast<std::uint32_t>(bi));
+                    all_tmap.push_back(m * 32u);
+                }
+                for (const auto& tk : r) {
+                    tok_slot_rows_h[static_cast<std::size_t>(tk.first) * static_cast<std::size_t>(n_used) +
+                                    static_cast<std::size_t>(tk.second)] = static_cast<std::int32_t>(global_row_cur);
+                    all_rtok.push_back(tk.first);
+                    all_rex.push_back(e);
+                    ++global_row_cur;
+                    ++local_row;
+                }
+                mt_cur += mt;
+            }
+            sp.mt_n = static_cast<std::size_t>(mt_cur);
+            sp.row_n = static_cast<std::size_t>(local_row);
+            if (sp.row_n > max_strip_rows) max_strip_rows = sp.row_n;
+            spans.push_back(sp);
+        }
+
+        struct PBlock { std::uint32_t ex, row0, cnt, pad; };
+        std::vector<PBlock> tail_blocks_h;
+        const std::size_t tail_row_off = global_row_cur;
+        if (!tail_ex.empty()) {
+            tail_blocks_h.reserve(tail_blocks_tot);
+            std::size_t tcur = 0;
+            for (int e : tail_ex) {
+                const auto& r = refs[static_cast<std::size_t>(e)];
+                const std::size_t off0 = tcur;
+                for (const auto& tk : r) {
+                    tok_slot_rows_h[static_cast<std::size_t>(tk.first) * static_cast<std::size_t>(n_used) +
+                                    static_cast<std::size_t>(tk.second)] = static_cast<std::int32_t>(global_row_cur);
+                    all_rtok.push_back(tk.first);
+                    all_rex.push_back(e);
+                    ++global_row_cur;
+                    ++tcur;
+                }
+                for (std::size_t off = 0; off < r.size(); off += 8u) {
+                    tail_blocks_h.push_back(PBlock{static_cast<std::uint32_t>(e),
+                                                   static_cast<std::uint32_t>(off0 + off),
+                                                   static_cast<std::uint32_t>(std::min<std::size_t>(8u, r.size() - off)),
+                                                   0u});
+                }
+            }
+        }
+        const std::size_t total_rows = global_row_cur;
+        const std::size_t work_rows = std::max(max_strip_rows, tail_rows_tot);
+        const std::size_t proj_max_f16 = embd_z * ffn_z;
+        const std::size_t need_w_bytes = static_cast<std::size_t>(strip_bex) * proj_max_f16 * sizeof(std::uint16_t);
+        auto grow_buf = [](Buffer& b, std::size_t need) {
+            if (b.size() < need) b = Buffer(need);
+        };
+        if (total_rows > 0) {
+            grow_buf(im.exl3_strip_w_f16_, need_w_bytes);
+            if (!all_ex_ids.empty()) grow_buf(im.exl3_strip_ex_ids_, all_ex_ids.size() * sizeof(std::uint32_t));
+            if (!all_desc.empty()) grow_buf(im.exl3_strip_desc_, all_desc.size() * sizeof(std::uint32_t));
+            if (!all_tmap.empty()) grow_buf(im.exl3_strip_tile_map_, all_tmap.size() * sizeof(std::uint32_t));
+            grow_buf(im.exl3_strip_d_all_f16_, total_rows * embd_z * sizeof(std::uint16_t));
+            grow_buf(im.exl3_strip_tok_slot_rows_, sel_all * sizeof(std::int32_t));
+            grow_buf(im.exl3_pref_row_tok_, total_rows * sizeof(std::int32_t));
+            grow_buf(im.exl3_pref_row_ex_, total_rows * sizeof(std::int32_t));
+            grow_buf(im.exl3_pref_xrot_g_, work_rows * embd_z * sizeof(std::uint16_t));
+            grow_buf(im.exl3_pref_xrot_u_, work_rows * embd_z * sizeof(std::uint16_t));
+            grow_buf(im.exl3_pref_yg_, work_rows * ffn_z * sizeof(float));
+            grow_buf(im.exl3_pref_yu_, work_rows * ffn_z * sizeof(float));
+            grow_buf(im.exl3_pref_ard_, work_rows * ffn_z * sizeof(std::uint16_t));
+            grow_buf(im.exl3_pref_drows_, work_rows * embd_z * sizeof(float));
+        }
+        if (!tail_blocks_h.empty()) {
+            grow_buf(im.exl3_pref_blocks_, tail_blocks_h.size() * sizeof(PBlock));
+        }
+
+        // Single batched H2D upload per layer.
+        if (total_rows > 0) {
+            if (!all_ex_ids.empty()) q.memcpy(im.exl3_strip_ex_ids_.data(), all_ex_ids.data(), all_ex_ids.size() * sizeof(std::uint32_t));
+            if (!all_desc.empty()) q.memcpy(im.exl3_strip_desc_.data(), all_desc.data(), all_desc.size() * sizeof(std::uint32_t));
+            if (!all_tmap.empty()) q.memcpy(im.exl3_strip_tile_map_.data(), all_tmap.data(), all_tmap.size() * sizeof(std::uint32_t));
+            q.memcpy(im.exl3_pref_row_tok_.data(), all_rtok.data(), total_rows * sizeof(std::int32_t));
+            q.memcpy(im.exl3_pref_row_ex_.data(), all_rex.data(), total_rows * sizeof(std::int32_t));
+            q.memcpy(im.exl3_strip_tok_slot_rows_.data(), tok_slot_rows_h.data(), sel_all * sizeof(std::int32_t));
+            if (!tail_blocks_h.empty()) {
+                q.memcpy(im.exl3_pref_blocks_.data(), tail_blocks_h.data(), tail_blocks_h.size() * sizeof(PBlock));
+            }
+            if (strip_prof) {
+                q.wait();
+                im.exl3_sp_h2d_ms_ += subprof_now_ms() - t_h2d0;
+            }
+        }
+
+        const std::uint64_t layer_base = reinterpret_cast<std::uint64_t>(im.exl3_arena->data()) +
+                                         static_cast<std::uint64_t>(il) * static_cast<std::uint64_t>(n_exp) * im.exl3_slot_bytes;
+        const auto* full_x16 = static_cast<const std::uint16_t*>(im.pre_full_mixed_f16.data());
+        auto* w_f16 = static_cast<std::uint16_t*>(im.exl3_strip_w_f16_.data());
+        auto* xrot_g = static_cast<std::uint16_t*>(im.exl3_pref_xrot_g_.data());
+        auto* xrot_u = static_cast<std::uint16_t*>(im.exl3_pref_xrot_u_.data());
+        auto* yg_f32 = static_cast<float*>(im.exl3_pref_yg_.data());
+        auto* yu_f32 = static_cast<float*>(im.exl3_pref_yu_.data());
+        auto* ard_f16 = static_cast<std::uint16_t*>(im.exl3_pref_ard_.data());
+        auto* d_rows_f32 = static_cast<float*>(im.exl3_pref_drows_.data());
+        auto* d_all_f16 = static_cast<std::uint16_t*>(im.exl3_strip_d_all_f16_.data());
+        const auto* ex_ids_base = static_cast<const std::uint32_t*>(im.exl3_strip_ex_ids_.data());
+        const auto* desc_base = static_cast<const std::uint32_t*>(im.exl3_strip_desc_.data());
+        const auto* tmap_base = static_cast<const std::uint32_t*>(im.exl3_strip_tile_map_.data());
+        const auto* rtok_base = static_cast<const std::int32_t*>(im.exl3_pref_row_tok_.data());
+        const auto* rex_base = static_cast<const std::int32_t*>(im.exl3_pref_row_ex_.data());
+
+        // Fully async strip submission (ZERO q.wait() inside loop when !strip_prof!).
+        for (const StripSpan& sp : spans) {
+            const auto* ex_ids_d = ex_ids_base + sp.ex_off;
+            const auto* desc_d = desc_base + sp.desc_off;
+            const auto* tmap_d = tmap_base + sp.tmap_off;
+            const auto* rtok_d = rtok_base + sp.row_off;
+            const auto* rex_d = rex_base + sp.row_off;
+            auto* out_f16_slice = d_all_f16 + sp.row_off * embd_z;
+
+            double pt0 = strip_prof ? subprof_now_ms() : 0.0;
+            kernel_exl3_pref_xrot_f16(full_x16, rtok_d, rex_d, layer_base, im.exl3_slot_bytes,
+                                      im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes,
+                                      xrot_g, xrot_u, sp.row_n, embd_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_xrot_ms_ += subprof_now_ms() - pt0; pt0 = subprof_now_ms(); }
+            kernel_exl3_wpack_dequant_batch_f16(ex_ids_d, layer_base, im.exl3_slot_bytes,
+                                                0ull, w_f16, sp.ex_n, embd_z, ffn_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_deq_ms_ += subprof_now_ms() - pt0; pt0 = subprof_now_ms(); }
+            kernel_grouped_xmx_f16_f32(xrot_g, w_f16, desc_d, tmap_d, yg_f32, sp.mt_n, embd_z, ffn_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_xmx_ms_ += subprof_now_ms() - pt0; pt0 = subprof_now_ms(); }
+            kernel_exl3_wpack_dequant_batch_f16(ex_ids_d, layer_base, im.exl3_slot_bytes,
+                                                im.exl3_gu_proj_bytes, w_f16, sp.ex_n, embd_z, ffn_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_deq_ms_ += subprof_now_ms() - pt0; pt0 = subprof_now_ms(); }
+            kernel_grouped_xmx_f16_f32(xrot_u, w_f16, desc_d, tmap_d, yu_f32, sp.mt_n, embd_z, ffn_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_xmx_ms_ += subprof_now_ms() - pt0; pt0 = subprof_now_ms(); }
+            kernel_exl3_pref_swiglu_dprep_f16(yg_f32, yu_f32, rex_d, layer_base, im.exl3_slot_bytes,
+                                              im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, im.exl3_d_tr_bytes,
+                                              ard_f16, sp.row_n, embd_z, ffn_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_swi_ms_ += subprof_now_ms() - pt0; pt0 = subprof_now_ms(); }
+            kernel_exl3_wpack_dequant_batch_f16(ex_ids_d, layer_base, im.exl3_slot_bytes,
+                                                2ull * im.exl3_gu_proj_bytes, w_f16, sp.ex_n, ffn_z, embd_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_deq_ms_ += subprof_now_ms() - pt0; pt0 = subprof_now_ms(); }
+            kernel_grouped_xmx_f16_f32(ard_f16, w_f16, desc_d, tmap_d, d_rows_f32, sp.mt_n, ffn_z, embd_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_xmx_ms_ += subprof_now_ms() - pt0; pt0 = subprof_now_ms(); }
+            kernel_exl3_strip_post_f16(d_rows_f32, rex_d, layer_base, im.exl3_slot_bytes,
+                                       im.exl3_gu_proj_bytes, im.exl3_d_tr_bytes,
+                                       out_f16_slice, sp.row_n, embd_z, ffn_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_post_ms_ += subprof_now_ms() - pt0; }
+            ++im.exl3_sp_strips_;
+        }
+
+        // Tail experts (< strip_min_rows): async into their non-overlapping slice of d_all_f16.
+        if (!tail_blocks_h.empty()) {
+            const double pt0 = strip_prof ? subprof_now_ms() : 0.0;
+            const auto* rtok_d = rtok_base + tail_row_off;
+            const auto* rex_d = rex_base + tail_row_off;
+            const auto* blocks_d = static_cast<const std::uint32_t*>(im.exl3_pref_blocks_.data());
+            kernel_exl3_pref_xrot_f16(full_x16, rtok_d, rex_d, layer_base, im.exl3_slot_bytes,
+                                      im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes,
+                                      xrot_g, xrot_u, tail_rows_tot, embd_z);
+            kernel_exl3_pref_gateup_wpack_f32(blocks_d, xrot_g, xrot_u, layer_base, im.exl3_slot_bytes,
+                                              im.exl3_gu_proj_bytes, yg_f32, yu_f32, tail_blocks_h.size(), embd_z, ffn_z);
+            kernel_exl3_pref_swiglu_dprep_f16(yg_f32, yu_f32, rex_d, layer_base, im.exl3_slot_bytes,
+                                              im.exl3_gu_proj_bytes, im.exl3_gu_tr_bytes, im.exl3_d_tr_bytes,
+                                              ard_f16, tail_rows_tot, embd_z, ffn_z);
+            kernel_exl3_pref_down_wpack_f32(blocks_d, ard_f16, layer_base, im.exl3_slot_bytes,
+                                            im.exl3_gu_proj_bytes, d_rows_f32, tail_blocks_h.size(), ffn_z, embd_z);
+            kernel_exl3_strip_post_f16(d_rows_f32, rex_d, layer_base, im.exl3_slot_bytes,
+                                       im.exl3_gu_proj_bytes, im.exl3_d_tr_bytes,
+                                       d_all_f16 + tail_row_off * embd_z, tail_rows_tot, embd_z, ffn_z);
+            if (strip_prof) { q.wait(); im.exl3_sp_tail_ms_ += subprof_now_ms() - pt0; }
+        }
+
+        // Wait once after all host-pinned/stack uploads are consumed (in-order queue already ensures GPU order).
+        const double t_epi0 = (im.pre_prof || strip_prof) ? (q.wait(), subprof_now_ms()) : 0.0;
+        if (im.pre_prof) {
+            im.pre_prof_moe_vram_ms += t_epi0 - t_b0;
+        }
+        kernel_exl3_full_reduce_hc_f32(d_all_f16,
+                                       static_cast<const std::int32_t*>(im.exl3_strip_tok_slot_rows_.data()),
+                                       static_cast<const float*>(im.pre_full_sel_w.data()),
+                                       static_cast<const float*>(im.pre_full_out.data()),
+                                       static_cast<const float*>(im.pre_full_inject.data()),
+                                       res_full, N, n_used, embd_z, hc);
+        // Safe to free/reuse local std::vectors after single sync at end of layer.
+        q.wait();
+        im.vram_ex_hits += sel_all;
+        im.hits += sel_all;
+        if (strip_prof) {
+            im.exl3_sp_red_ms_ += subprof_now_ms() - t_epi0;
+            ++im.exl3_sp_layers_;
+            if (il == im.n_layers - 1) {
+                std::fprintf(stderr,
+                    "[StripProf L=%zu strips=%zu bex=%d] h2d=%.2f xrot=%.2f deq=%.2f xmx=%.2f swi=%.2f post=%.2f tail=%.2f red=%.2f ms\n",
+                    im.exl3_sp_layers_, im.exl3_sp_strips_, strip_bex,
+                    im.exl3_sp_h2d_ms_, im.exl3_sp_xrot_ms_, im.exl3_sp_deq_ms_,
+                    im.exl3_sp_xmx_ms_, im.exl3_sp_swi_ms_, im.exl3_sp_post_ms_,
+                    im.exl3_sp_tail_ms_, im.exl3_sp_red_ms_);
+                im.exl3_sp_h2d_ms_ = im.exl3_sp_xrot_ms_ = im.exl3_sp_deq_ms_ = 0.0;
+                im.exl3_sp_xmx_ms_ = im.exl3_sp_swi_ms_ = im.exl3_sp_post_ms_ = 0.0;
+                im.exl3_sp_tail_ms_ = im.exl3_sp_red_ms_ = 0.0;
+                im.exl3_sp_layers_ = im.exl3_sp_strips_ = 0;
+            }
+        }
+        if (im.pre_prof) {
+            const double t_end = subprof_now_ms();
+            im.pre_prof_moe_epilogue_ms += t_end - t_epi0;
+            im.pre_prof_moe_ms += t_end - t_prof0;
+        }
+        return true;
+    }
 
     const double t_bucket0 = im.pre_prof ? subprof_now_ms() : 0.0;
     struct ExpBucket {

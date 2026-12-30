@@ -39,6 +39,7 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE esimd_ns::simd<std::uint32_t, 16> exl3_wpack_ro
 
 SYCL_ESIMD_FUNCTION ESIMD_INLINE esimd_ns::simd<std::uint32_t, 8> esimd_shrd8_u32(
     esimd_ns::simd<std::uint32_t, 8> lo, esimd_ns::simd<std::uint32_t, 8> hi) {
+    // Byte-strided moves avoid Intel oneAPI 2026.3 ocloc VLD multi-entry-point bug triggered by llvm.fshl.
     esimd_ns::simd<std::uint32_t, 8> out(0);
     auto ob = out.bit_cast_view<std::uint8_t>();
     auto lb = lo.bit_cast_view<std::uint8_t>();
@@ -203,6 +204,140 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void exl3_wpack_gemm_contig_esimd(
                 acc.template select<16, 1>(m * 16) * kExl3Mul1CF32 + (kExl3Mul1DF32 * asum);
             esimd_ns::block_store<float, 16>(
                 out_row0 + static_cast<std::size_t>(m) * N + c0, out);
+        }
+    }
+}
+
+template <int MT>
+SYCL_ESIMD_FUNCTION ESIMD_INLINE void exl3_wpack_gemm_tile32_esimd(
+    const std::uint32_t* w_nt0,
+    const std::uint32_t* w_nt1,
+    const sycl::half* a_row0,
+    const float* asum_row0,
+    int cnt,
+    std::size_t K, std::size_t N,
+    std::size_t KT, std::size_t c0,
+    float* out_row0) {
+    esimd_ns::simd<float, 128> acc0[MT];
+    esimd_ns::simd<float, 128> acc1[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
+
+    const auto pfp = syclexp::properties{
+        esimd_ns::cache_hint_L1<esimd_ns::cache_hint::cached>,
+        esimd_ns::cache_hint_L2<esimd_ns::cache_hint::cached>};
+
+    const std::uint32_t* tp0 = w_nt0;
+    const std::uint32_t* tp1 = w_nt1;
+    for (std::size_t kt = 0; kt < KT; ++kt, tp0 += 16u, tp1 += 16u) {
+        if (kt + 4u < KT) {
+            esimd_ns::prefetch<std::uint32_t, 16>(tp0 + 64u, pfp);
+            esimd_ns::prefetch<std::uint32_t, 16>(tp1 + 64u, pfp);
+        }
+        const std::size_t k0 = kt * 16u;
+        esimd_ns::simd<int, 64> ai[MT];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            ai[m] = 0;
+            #pragma unroll
+            for (int rm = 0; rm < 8; ++rm) {
+                const int r = m * 8 + rm;
+                if (r < cnt) {
+                    const int* xp = reinterpret_cast<const int*>(
+                        a_row0 + static_cast<std::size_t>(r) * K + k0);
+                    ai[m].template select<8, 1>(rm * 8) = esimd_ns::block_load<int, 8>(xp);
+                }
+            }
+        }
+        esimd_ns::simd<int, 128> b0 = exl3_wpack_tile_to_dpas_b(tp0);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            acc0[m] = esimd_xmx::dpas<8, 8, float, float, int, int,
+                                      esimd_xmx::dpas_argument_type::fp16,
+                                      esimd_xmx::dpas_argument_type::fp16>(acc0[m], b0, ai[m]);
+        }
+        esimd_ns::simd<int, 128> b1 = exl3_wpack_tile_to_dpas_b(tp1);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            acc1[m] = esimd_xmx::dpas<8, 8, float, float, int, int,
+                                      esimd_xmx::dpas_argument_type::fp16,
+                                      esimd_xmx::dpas_argument_type::fp16>(acc1[m], b1, ai[m]);
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        #pragma unroll
+        for (int rm = 0; rm < 8; ++rm) {
+            const int r = m * 8 + rm;
+            if (r < cnt) {
+                const float bias = kExl3Mul1DF32 * asum_row0[r];
+                float* dst = out_row0 + static_cast<std::size_t>(r) * N + c0;
+                esimd_ns::block_store<float, 16>(
+                    dst, acc0[m].template select<16, 1>(rm * 16) * kExl3Mul1CF32 + bias);
+                esimd_ns::block_store<float, 16>(
+                    dst + 16u, acc1[m].template select<16, 1>(rm * 16) * kExl3Mul1CF32 + bias);
+            }
+        }
+    }
+}
+
+template <int RC>
+SYCL_ESIMD_FUNCTION ESIMD_INLINE void exl3_wpack_gemm_small32_esimd(
+    const std::uint32_t* w_nt0,
+    const std::uint32_t* w_nt1,
+    const sycl::half* a_row0,
+    const float* asum_row0,
+    int cnt,
+    std::size_t K, std::size_t N,
+    std::size_t KT, std::size_t c0,
+    float* out_row0) {
+    esimd_ns::simd<float, RC * 16> acc0(0.0f);
+    esimd_ns::simd<float, RC * 16> acc1(0.0f);
+
+    const auto pfp = syclexp::properties{
+        esimd_ns::cache_hint_L1<esimd_ns::cache_hint::cached>,
+        esimd_ns::cache_hint_L2<esimd_ns::cache_hint::cached>};
+
+    const std::uint32_t* tp0 = w_nt0;
+    const std::uint32_t* tp1 = w_nt1;
+    for (std::size_t kt = 0; kt < KT; ++kt, tp0 += 16u, tp1 += 16u) {
+        if (kt + 4u < KT) {
+            esimd_ns::prefetch<std::uint32_t, 16>(tp0 + 64u, pfp);
+            esimd_ns::prefetch<std::uint32_t, 16>(tp1 + 64u, pfp);
+        }
+        const std::size_t k0 = kt * 16u;
+        esimd_ns::simd<int, RC * 8> ai(0);
+        #pragma unroll
+        for (int r = 0; r < RC; ++r) {
+            if (r < cnt) {
+                const int* xp = reinterpret_cast<const int*>(
+                    a_row0 + static_cast<std::size_t>(r) * K + k0);
+                ai.template select<8, 1>(r * 8) = esimd_ns::block_load<int, 8>(xp);
+            }
+        }
+        esimd_ns::simd<int, 128> b0 = exl3_wpack_tile_to_dpas_b(tp0);
+        acc0 = esimd_xmx::dpas<8, RC, float, float, int, int,
+                               esimd_xmx::dpas_argument_type::fp16,
+                               esimd_xmx::dpas_argument_type::fp16>(acc0, b0, ai);
+        esimd_ns::simd<int, 128> b1 = exl3_wpack_tile_to_dpas_b(tp1);
+        acc1 = esimd_xmx::dpas<8, RC, float, float, int, int,
+                               esimd_xmx::dpas_argument_type::fp16,
+                               esimd_xmx::dpas_argument_type::fp16>(acc1, b1, ai);
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RC; ++r) {
+        if (r < cnt) {
+            const float bias = kExl3Mul1DF32 * asum_row0[r];
+            float* dst = out_row0 + static_cast<std::size_t>(r) * N + c0;
+            esimd_ns::block_store<float, 16>(
+                dst, acc0.template select<16, 1>(r * 16) * kExl3Mul1CF32 + bias);
+            esimd_ns::block_store<float, 16>(
+                dst + 16u, acc1.template select<16, 1>(r * 16) * kExl3Mul1CF32 + bias);
         }
     }
 }
@@ -497,6 +632,223 @@ void kernel_exl3_pref_down_wpack_f32(const std::uint32_t* blocks,
         h.parallel_for(sycl::nd_range<1>(ceil_div_wpack(total_th, WG) * WG, WG),
                        Exl3PrefDownWpackKernel{blocks, ar, layer_base, slot_bytes, gu_proj_bytes,
                                                d_rows, total_th, ffn, embd, NT, KT});
+    });
+}
+
+void kernel_exl3_wpack_dequant_batch_f16(const std::uint32_t* ex_ids,
+                                         std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                         std::uint64_t proj_off,
+                                         std::uint16_t* w_fp16,
+                                         std::size_t n_ex, std::size_t K, std::size_t N) {
+    if (!ex_ids || !w_fp16 || n_ex == 0 || (K % 32u) != 0u || (N % 16u) != 0u) return;
+    auto& q = get_sycl_queue();
+    const std::size_t NT = N / 16u;
+    const std::size_t KT = K / 16u;
+    const std::size_t KT2 = KT / 2u;
+    const std::size_t total_th = n_ex * NT * KT2;
+    constexpr std::size_t WG = 16u;
+    auto* out_u32 = reinterpret_cast<std::uint32_t*>(w_fp16);
+    const std::size_t K_u32 = K / 2u;
+
+    q.submit([&](sycl::handler& h) {
+        struct Exl3WpackDequantBatchF16Kernel {
+            const std::uint32_t* ex_ids;
+            std::uint64_t layer_base, slot_bytes, proj_off;
+            std::uint32_t* out_u32;
+            std::size_t total_th, NT, KT, KT2, N, K_u32;
+
+            auto get(syclexp::properties_tag) const {
+                return syclexp::properties{sycl::ext::intel::experimental::grf_size<256>};
+            }
+
+            static SYCL_ESIMD_FUNCTION ESIMD_INLINE esimd_ns::simd<std::uint32_t, 128>
+            decode_tile_fp16_pk(const std::uint32_t* tp) {
+                esimd_ns::simd<int, 128> b = exl3_wpack_tile_to_dpas_b(tp);
+                esimd_ns::simd<std::uint32_t, 128> bu = b.bit_cast_view<std::uint32_t>();
+                esimd_ns::simd<std::uint32_t, 128> pk;
+                #pragma unroll
+                for (int kp = 0; kp < 8; ++kp) {
+                    const esimd_ns::simd<std::uint32_t, 16> raw_pair = bu.select<16, 1>(kp * 16);
+                    esimd_ns::simd<std::uint16_t, 16> raw_lo = raw_pair & 0xFFFFu;
+                    esimd_ns::simd<std::uint16_t, 16> raw_hi = raw_pair >> 16u;
+                    const esimd_ns::simd<float, 16> f_lo =
+                        esimd_ns::simd<float, 16>(raw_lo.bit_cast_view<sycl::half>()) * kExl3Mul1CF32 + kExl3Mul1DF32;
+                    const esimd_ns::simd<float, 16> f_hi =
+                        esimd_ns::simd<float, 16>(raw_hi.bit_cast_view<sycl::half>()) * kExl3Mul1CF32 + kExl3Mul1DF32;
+                    esimd_ns::simd<sycl::half, 16> w_lo = f_lo;
+                    esimd_ns::simd<sycl::half, 16> w_hi = f_hi;
+                    esimd_ns::simd<std::uint16_t, 16> h_lo = w_lo.bit_cast_view<std::uint16_t>();
+                    esimd_ns::simd<std::uint16_t, 16> h_hi = w_hi.bit_cast_view<std::uint16_t>();
+                    pk.select<16, 1>(kp * 16) =
+                        esimd_ns::simd<std::uint32_t, 16>(h_lo) |
+                        (esimd_ns::simd<std::uint32_t, 16>(h_hi) << 16u);
+                }
+                return pk;
+            }
+
+            void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+                const std::size_t gid = it.get_global_id(0);
+                if (gid >= total_th) return;
+                const std::size_t kp2 = gid % KT2;
+                const std::size_t tmp = gid / KT2;
+                const std::size_t nt = tmp % NT;
+                const std::size_t bi = tmp / NT;
+                const std::uint32_t ex = ex_ids[bi];
+                const std::uint32_t* tp0 = reinterpret_cast<const std::uint32_t*>(
+                    layer_base + static_cast<std::uint64_t>(ex) * slot_bytes + proj_off) +
+                    (nt * KT + kp2 * 2u) * 16u;
+
+                esimd_ns::simd<std::uint32_t, 128> pk0 = decode_tile_fp16_pk(tp0);
+                esimd_ns::simd<std::uint32_t, 128> pk1 = decode_tile_fp16_pk(tp0 + 16u);
+
+                // Full 64-byte cache-line-aligned row stores (zero RFO write amplification).
+                std::uint32_t* dst_base = out_u32 + (bi * N + nt * 16u) * K_u32 + kp2 * 16u;
+                #pragma unroll
+                for (int nl = 0; nl < 16; ++nl) {
+                    esimd_ns::simd<std::uint32_t, 16> row16;
+                    row16.select<8, 1>(0) = pk0.select<8, 16>(nl);
+                    row16.select<8, 1>(8) = pk1.select<8, 16>(nl);
+                    esimd_ns::block_store<std::uint32_t, 16>(dst_base + static_cast<std::size_t>(nl) * K_u32, row16);
+                }
+            }
+        };
+        h.parallel_for(sycl::nd_range<1>(ceil_div_wpack(total_th, WG) * WG, WG),
+                       Exl3WpackDequantBatchF16Kernel{ex_ids, layer_base, slot_bytes, proj_off,
+                                                      out_u32, total_th, NT, KT, KT2, N, K_u32});
+    });
+}
+
+void kernel_exl3_pref_gu_fused32_wpack_f32(const std::uint32_t* blocks,
+                                           const std::uint16_t* x_rot_g, const std::uint16_t* x_rot_u,
+                                           const float* asum_g, const float* asum_u,
+                                           std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                           std::uint64_t gu_proj_bytes,
+                                           float* yg, float* yu,
+                                           std::size_t n_blocks, std::size_t embd, std::size_t ffn) {
+    if (!blocks || !x_rot_g || !x_rot_u || !asum_g || !asum_u || !yg || !yu || n_blocks == 0 ||
+        (embd % 16u) != 0u || (ffn % 32u) != 0u) return;
+    auto& q = get_sycl_queue();
+    const std::size_t NT2 = ffn / 32u;
+    const std::size_t KT = embd / 16u;
+    const std::size_t total_th = 2u * n_blocks * NT2;
+    constexpr std::size_t WG = 16u;
+    const auto* xg = reinterpret_cast<const sycl::half*>(x_rot_g);
+    const auto* xu = reinterpret_cast<const sycl::half*>(x_rot_u);
+
+    q.submit([&](sycl::handler& h) {
+        struct Exl3PrefGuFused32Kernel {
+            const std::uint32_t* blocks;
+            const sycl::half* xg;
+            const sycl::half* xu;
+            const float* asum_g;
+            const float* asum_u;
+            std::uint64_t layer_base, slot_bytes, gu_proj_bytes;
+            float* yg;
+            float* yu;
+            std::size_t total_th, embd, ffn, NT2, KT;
+
+            auto get(syclexp::properties_tag) const {
+                return syclexp::properties{sycl::ext::intel::experimental::grf_size<256>};
+            }
+
+            void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+                const std::size_t gid = it.get_global_id(0);
+                if (gid >= total_th) return;
+                const std::size_t nt2 = gid % NT2;
+                const std::size_t tmp = gid / NT2;
+                const std::size_t proj = tmp & 1u;
+                const std::size_t bi = tmp >> 1u;
+                const std::uint32_t ex = blocks[bi * 4u + 0u];
+                const std::size_t row0 = blocks[bi * 4u + 1u];
+                const int cnt = static_cast<int>(blocks[bi * 4u + 2u]);
+                const std::uint8_t* slot = reinterpret_cast<const std::uint8_t*>(
+                    layer_base + static_cast<std::uint64_t>(ex) * slot_bytes);
+                const auto* w_nt0 = reinterpret_cast<const std::uint32_t*>(
+                    slot + (proj == 0u ? 0ull : gu_proj_bytes)) + (nt2 * 2u) * KT * 16u;
+                const auto* w_nt1 = w_nt0 + KT * 16u;
+                const sycl::half* a_row0 = (proj == 0u ? xg : xu) + row0 * embd;
+                const float* asum_row0 = (proj == 0u ? asum_g : asum_u) + row0;
+                float* out_row0 = (proj == 0u ? yg : yu) + row0 * ffn;
+                const std::size_t c0 = nt2 * 32u;
+                if (cnt > 16) {
+                    exl3_wpack_gemm_tile32_esimd<4>(w_nt0, w_nt1, a_row0, asum_row0, cnt, embd, ffn, KT, c0, out_row0);
+                } else if (cnt > 8) {
+                    exl3_wpack_gemm_tile32_esimd<2>(w_nt0, w_nt1, a_row0, asum_row0, cnt, embd, ffn, KT, c0, out_row0);
+                } else if (cnt > 4) {
+                    exl3_wpack_gemm_tile32_esimd<1>(w_nt0, w_nt1, a_row0, asum_row0, cnt, embd, ffn, KT, c0, out_row0);
+                } else {
+                    exl3_wpack_gemm_small32_esimd<4>(w_nt0, w_nt1, a_row0, asum_row0, cnt, embd, ffn, KT, c0, out_row0);
+                }
+            }
+        };
+        h.parallel_for(sycl::nd_range<1>(ceil_div_wpack(total_th, WG) * WG, WG),
+                       Exl3PrefGuFused32Kernel{blocks, xg, xu, asum_g, asum_u,
+                                               layer_base, slot_bytes, gu_proj_bytes,
+                                               yg, yu, total_th, embd, ffn, NT2, KT});
+    });
+}
+
+void kernel_exl3_pref_down_fused32_wpack_f32(const std::uint32_t* blocks,
+                                             const std::uint16_t* a_rot_d,
+                                             const float* asum_d,
+                                             std::uint64_t layer_base, std::uint64_t slot_bytes,
+                                             std::uint64_t gu_proj_bytes,
+                                             float* d_rows,
+                                             std::size_t n_blocks, std::size_t ffn, std::size_t embd) {
+    if (!blocks || !a_rot_d || !asum_d || !d_rows || n_blocks == 0 ||
+        (ffn % 16u) != 0u || (embd % 32u) != 0u) return;
+    auto& q = get_sycl_queue();
+    const std::size_t NT2 = embd / 32u;
+    const std::size_t KT = ffn / 16u;
+    const std::size_t total_th = n_blocks * NT2;
+    constexpr std::size_t WG = 16u;
+    const auto* ar = reinterpret_cast<const sycl::half*>(a_rot_d);
+
+    q.submit([&](sycl::handler& h) {
+        struct Exl3PrefDownFused32Kernel {
+            const std::uint32_t* blocks;
+            const sycl::half* ar;
+            const float* asum_d;
+            std::uint64_t layer_base, slot_bytes, gu_proj_bytes;
+            float* d_rows;
+            std::size_t total_th, ffn, embd, NT2, KT;
+
+            auto get(syclexp::properties_tag) const {
+                return syclexp::properties{sycl::ext::intel::experimental::grf_size<256>};
+            }
+
+            void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+                const std::size_t gid = it.get_global_id(0);
+                if (gid >= total_th) return;
+                const std::size_t nt2 = gid % NT2;
+                const std::size_t bi = gid / NT2;
+                const std::uint32_t ex = blocks[bi * 4u + 0u];
+                const std::size_t row0 = blocks[bi * 4u + 1u];
+                const int cnt = static_cast<int>(blocks[bi * 4u + 2u]);
+                const std::uint8_t* slot = reinterpret_cast<const std::uint8_t*>(
+                    layer_base + static_cast<std::uint64_t>(ex) * slot_bytes);
+                const auto* w_nt0 = reinterpret_cast<const std::uint32_t*>(
+                    slot + 2ull * gu_proj_bytes) + (nt2 * 2u) * KT * 16u;
+                const auto* w_nt1 = w_nt0 + KT * 16u;
+                const sycl::half* a_row0 = ar + row0 * ffn;
+                const float* asum_row0 = asum_d + row0;
+                float* out_row0 = d_rows + row0 * embd;
+                const std::size_t c0 = nt2 * 32u;
+                if (cnt > 16) {
+                    exl3_wpack_gemm_tile32_esimd<4>(w_nt0, w_nt1, a_row0, asum_row0, cnt, ffn, embd, KT, c0, out_row0);
+                } else if (cnt > 8) {
+                    exl3_wpack_gemm_tile32_esimd<2>(w_nt0, w_nt1, a_row0, asum_row0, cnt, ffn, embd, KT, c0, out_row0);
+                } else if (cnt > 4) {
+                    exl3_wpack_gemm_tile32_esimd<1>(w_nt0, w_nt1, a_row0, asum_row0, cnt, ffn, embd, KT, c0, out_row0);
+                } else {
+                    exl3_wpack_gemm_small32_esimd<4>(w_nt0, w_nt1, a_row0, asum_row0, cnt, ffn, embd, KT, c0, out_row0);
+                }
+            }
+        };
+        h.parallel_for(sycl::nd_range<1>(ceil_div_wpack(total_th, WG) * WG, WG),
+                       Exl3PrefDownFused32Kernel{blocks, ar, asum_d,
+                                                 layer_base, slot_bytes, gu_proj_bytes,
+                                                 d_rows, total_th, ffn, embd, NT2, KT});
     });
 }
 

@@ -4072,6 +4072,355 @@ void test_qsa_sparse_list_prefill() {
         BM_CHECK(max_e < 2e-3);
     }
 }
+
+void test_exl3_l2strip_prefill_parity() {
+    std::cout << "=== Test 20: EXL3 W_pack L2-strip dequant + grouped FP16 XMX parity ===\n";
+    auto& q = get_sycl_queue();
+    std::mt19937 rng(20261230);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int perm[16] = {0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15};
+    auto repack = [&](const std::vector<std::uint32_t>& raw, std::size_t K, std::size_t N) {
+        const std::size_t KT = K / 16, NT = N / 16;
+        std::vector<std::uint32_t> out(KT * NT * 16);
+        for (std::size_t kt = 0; kt < KT; ++kt) {
+            for (std::size_t nt = 0; nt < NT; ++nt) {
+                for (std::size_t i = 0; i < 16; ++i) {
+                    out[(nt * KT + kt) * 16 + i] = raw[(kt * NT + nt) * 16 + static_cast<std::size_t>(perm[i])];
+                }
+            }
+        }
+        return out;
+    };
+
+    const std::size_t embd = 256, ffn = 128, n_ex = 3;
+    const std::size_t cnts[3] = {16u, 37u, 128u};
+    const std::size_t tr_gu_w = (embd / 16) * (ffn / 16) * 16;
+    const std::size_t tr_d_w = (ffn / 16) * (embd / 16) * 16;
+    const std::size_t gu_pb = tr_gu_w * 4 + (embd + ffn) * 2;
+    const std::size_t slot_b = 3 * gu_pb;
+    std::vector<std::uint8_t> arena(n_ex * slot_b, 0);
+    for (std::size_t e = 0; e < n_ex; ++e) {
+        auto fill_p = [&](std::size_t off, std::size_t K, std::size_t N) {
+            const std::size_t tw = (K / 16) * (N / 16) * 16;
+            std::vector<std::uint32_t> tr(tw);
+            for (auto& x : tr) x = rng();
+            auto trw = repack(tr, K, N);
+            std::vector<std::uint16_t> suh(K), svh(N);
+            for (std::size_t i = 0; i < K; ++i) suh[i] = f32_to_fp16_bits(0.25f * ((i & 1) ? 1.0f : -1.0f));
+            for (std::size_t i = 0; i < N; ++i) svh[i] = f32_to_fp16_bits(0.25f * ((i & 2) ? 1.0f : -1.0f));
+            std::memcpy(arena.data() + off, trw.data(), tw * 4);
+            std::memcpy(arena.data() + off + tw * 4, suh.data(), K * 2);
+            std::memcpy(arena.data() + off + tw * 4 + K * 2, svh.data(), N * 2);
+        };
+        fill_p(e * slot_b + 0 * gu_pb, embd, ffn);
+        fill_p(e * slot_b + 1 * gu_pb, embd, ffn);
+        fill_p(e * slot_b + 2 * gu_pb, ffn, embd);
+    }
+
+    const std::size_t n_rows = cnts[0] + cnts[1] + cnts[2];
+    std::vector<std::uint16_t> xg(n_rows * embd), xu(n_rows * embd), ard(n_rows * ffn);
+    for (auto& v : xg) v = f32_to_fp16_bits(nd(rng) * 0.35f);
+    for (auto& v : xu) v = f32_to_fp16_bits(nd(rng) * 0.35f);
+    for (auto& v : ard) v = f32_to_fp16_bits(nd(rng) * 0.35f);
+
+    struct PBlock { std::uint32_t ex, row0, cnt, pad; };
+    std::vector<PBlock> blocks_h;
+    std::vector<std::uint32_t> ex_ids_h(n_ex), desc_h(n_ex * 4), tmap_h;
+    std::vector<std::int32_t> rtok_h(n_rows), rex_h(n_rows);
+    std::vector<float> rw_h(n_rows);
+    std::uint32_t row_cur = 0, mt_cur = 0;
+    for (std::size_t bi = 0; bi < n_ex; ++bi) {
+        const std::uint32_t c = static_cast<std::uint32_t>(cnts[bi]);
+        const std::uint32_t mt = (c + 31u) / 32u;
+        ex_ids_h[bi] = static_cast<std::uint32_t>(bi);
+        desc_h[bi * 4 + 0] = row_cur;
+        desc_h[bi * 4 + 1] = c;
+        desc_h[bi * 4 + 2] = mt_cur;
+        desc_h[bi * 4 + 3] = mt;
+        for (std::uint32_t m = 0; m < mt; ++m) {
+            tmap_h.push_back(static_cast<std::uint32_t>(bi));
+            tmap_h.push_back(m * 32u);
+        }
+        for (std::uint32_t r = 0; r < c; ++r) {
+            rtok_h[row_cur + r] = static_cast<std::int32_t>(r % 17u);
+            rex_h[row_cur + r] = static_cast<std::int32_t>(bi);
+            rw_h[row_cur + r] = 0.25f + 0.05f * static_cast<float>(bi);
+        }
+        for (std::uint32_t off = 0; off < c; off += 8u) {
+            blocks_h.push_back(PBlock{static_cast<std::uint32_t>(bi), row_cur + off,
+                                      std::min<std::uint32_t>(8u, c - off), 0u});
+        }
+        row_cur += c;
+        mt_cur += mt;
+    }
+
+    Buffer ar(arena.size()), xgd(xg.size() * 2), xud(xu.size() * 2), ardd(ard.size() * 2);
+    Buffer bd(blocks_h.size() * sizeof(PBlock)), exid_d(ex_ids_h.size() * 4);
+    Buffer descd(desc_h.size() * 4), tmapd(tmap_h.size() * 4), wf16_d(n_ex * embd * ffn * 2);
+    Buffer yg_ref(n_rows * ffn * 4), yu_ref(n_rows * ffn * 4), dn_ref(n_rows * embd * 4);
+    Buffer yg_l2(n_rows * ffn * 4), yu_l2(n_rows * ffn * 4), dn_l2(n_rows * embd * 4);
+    ar.host_to_device(arena.data(), ar.size());
+    xgd.host_to_device(xg.data(), xgd.size());
+    xud.host_to_device(xu.data(), xud.size());
+    ardd.host_to_device(ard.data(), ardd.size());
+    bd.host_to_device(blocks_h.data(), bd.size());
+    exid_d.host_to_device(ex_ids_h.data(), exid_d.size());
+    descd.host_to_device(desc_h.data(), descd.size());
+    tmapd.host_to_device(tmap_h.data(), tmapd.size());
+    const std::uint64_t lbase = reinterpret_cast<std::uint64_t>(ar.data());
+
+    kernel_exl3_pref_gateup_wpack_f32(
+        static_cast<const std::uint32_t*>(bd.data()),
+        static_cast<const std::uint16_t*>(xgd.data()),
+        static_cast<const std::uint16_t*>(xud.data()),
+        lbase, slot_b, gu_pb,
+        static_cast<float*>(yg_ref.data()), static_cast<float*>(yu_ref.data()),
+        blocks_h.size(), embd, ffn);
+    kernel_exl3_pref_down_wpack_f32(
+        static_cast<const std::uint32_t*>(bd.data()),
+        static_cast<const std::uint16_t*>(ardd.data()),
+        lbase, slot_b, gu_pb,
+        static_cast<float*>(dn_ref.data()),
+        blocks_h.size(), ffn, embd);
+
+    kernel_exl3_wpack_dequant_batch_f16(
+        static_cast<const std::uint32_t*>(exid_d.data()),
+        lbase, slot_b, 0ull, static_cast<std::uint16_t*>(wf16_d.data()), n_ex, embd, ffn);
+    kernel_grouped_xmx_f16_f32(
+        static_cast<const std::uint16_t*>(xgd.data()), static_cast<const std::uint16_t*>(wf16_d.data()),
+        static_cast<const std::uint32_t*>(descd.data()), static_cast<const std::uint32_t*>(tmapd.data()),
+        static_cast<float*>(yg_l2.data()), mt_cur, embd, ffn);
+    kernel_exl3_wpack_dequant_batch_f16(
+        static_cast<const std::uint32_t*>(exid_d.data()),
+        lbase, slot_b, gu_pb, static_cast<std::uint16_t*>(wf16_d.data()), n_ex, embd, ffn);
+    kernel_grouped_xmx_f16_f32(
+        static_cast<const std::uint16_t*>(xud.data()), static_cast<const std::uint16_t*>(wf16_d.data()),
+        static_cast<const std::uint32_t*>(descd.data()), static_cast<const std::uint32_t*>(tmapd.data()),
+        static_cast<float*>(yu_l2.data()), mt_cur, embd, ffn);
+    kernel_exl3_wpack_dequant_batch_f16(
+        static_cast<const std::uint32_t*>(exid_d.data()),
+        lbase, slot_b, 2ull * gu_pb, static_cast<std::uint16_t*>(wf16_d.data()), n_ex, ffn, embd);
+    kernel_grouped_xmx_f16_f32(
+        static_cast<const std::uint16_t*>(ardd.data()), static_cast<const std::uint16_t*>(wf16_d.data()),
+        static_cast<const std::uint32_t*>(descd.data()), static_cast<const std::uint32_t*>(tmapd.data()),
+        static_cast<float*>(dn_l2.data()), mt_cur, ffn, embd);
+    q.wait();
+
+    auto check_pair = [&](const char* label, Buffer& a, Buffer& b, std::size_t n) {
+        std::vector<float> ha(n), hb(n);
+        a.device_to_host(ha.data(), n * 4);
+        b.device_to_host(hb.data(), n * 4);
+        double max_e = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            max_e = std::max(max_e, static_cast<double>(std::fabs(ha[i] - hb[i])));
+            dot += static_cast<double>(ha[i]) * hb[i];
+            na += static_cast<double>(ha[i]) * ha[i];
+            nb += static_cast<double>(hb[i]) * hb[i];
+        }
+        const double cos_s = dot / (std::sqrt(na * nb) + 1e-12);
+        std::cout << "  [l2strip " << label << "] cos=" << cos_s << " max_abs_err=" << max_e << "\n";
+        BM_CHECK(cos_s > 0.9999);
+        BM_CHECK(max_e < 5e-2);
+    };
+    check_pair("yg", yg_ref, yg_l2, n_rows * ffn);
+    check_pair("yu", yu_ref, yu_l2, n_rows * ffn);
+    check_pair("dn", dn_ref, dn_l2, n_rows * embd);
+
+    // Verify zero-atomic post_f16 + full_reduce_hc_f32 against final_hc_f32!
+    const int n_tok = 17, n_used = 1, hc = 4;
+    std::vector<std::uint32_t> sel_ids_t(static_cast<std::size_t>(n_tok) * n_used, 0u);
+    std::vector<float> sel_w_t(static_cast<std::size_t>(n_tok) * n_used, 0.35f);
+    std::vector<std::int32_t> tsr_t(static_cast<std::size_t>(n_tok) * n_used, -1);
+    for (int t = 0; t < n_tok; ++t) {
+        tsr_t[static_cast<std::size_t>(t)] = t;
+        sel_ids_t[static_cast<std::size_t>(t)] = 0u;
+    }
+    std::vector<float> res0(static_cast<std::size_t>(n_tok) * hc * embd, 0.1f);
+    std::vector<float> inj(static_cast<std::size_t>(n_tok) * hc, 0.5f);
+    Buffer rex_d(n_rows * 4), d_all_d(n_rows * embd * 2);
+    Buffer sids_d(sel_ids_t.size() * 4), sw_d(sel_w_t.size() * 4), tsr_d(tsr_t.size() * 4);
+    Buffer res_ref_d(res0.size() * 4), res_new_d(res0.size() * 4), inj_d(inj.size() * 4);
+    rex_d.host_to_device(rex_h.data(), rex_d.size());
+    sids_d.host_to_device(sel_ids_t.data(), sids_d.size());
+    sw_d.host_to_device(sel_w_t.data(), sw_d.size());
+    tsr_d.host_to_device(tsr_t.data(), tsr_d.size());
+    res_ref_d.host_to_device(res0.data(), res_ref_d.size());
+    res_new_d.host_to_device(res0.data(), res_new_d.size());
+    inj_d.host_to_device(inj.data(), inj_d.size());
+    kernel_exl3_pref_final_hc_f32(
+        static_cast<const float*>(dn_ref.data()),
+        static_cast<const std::uint32_t*>(sids_d.data()),
+        static_cast<const float*>(sw_d.data()),
+        static_cast<const std::int32_t*>(tsr_d.data()),
+        lbase, slot_b, gu_pb, tr_d_w * 4,
+        nullptr, nullptr, static_cast<const float*>(inj_d.data()),
+        static_cast<float*>(res_ref_d.data()), n_tok, n_used, embd, ffn, hc);
+    kernel_exl3_strip_post_f16(
+        static_cast<const float*>(dn_l2.data()),
+        static_cast<const std::int32_t*>(rex_d.data()),
+        lbase, slot_b, gu_pb, tr_d_w * 4,
+        static_cast<std::uint16_t*>(d_all_d.data()), n_rows, embd, ffn);
+    kernel_exl3_full_reduce_hc_f32(
+        static_cast<const std::uint16_t*>(d_all_d.data()),
+        static_cast<const std::int32_t*>(tsr_d.data()),
+        static_cast<const float*>(sw_d.data()),
+        nullptr, static_cast<const float*>(inj_d.data()),
+        static_cast<float*>(res_new_d.data()), n_tok, n_used, embd, hc);
+    q.wait();
+    check_pair("reduce_hc", res_ref_d, res_new_d, res0.size());
+
+    // Phase 1 v3: Fused BM=32 x BN=32 on-the-fly EXL3->XMX + SLM-reduced asum parity across cnt=1,3,7,12,25,45.
+    const std::size_t cnts32[6] = {1u, 3u, 7u, 12u, 25u, 45u};
+    const std::size_t n_ex32 = 6;
+    const std::size_t n_rows32 = 1 + 3 + 7 + 12 + 25 + 45;
+    std::vector<std::uint8_t> arena32(n_ex32 * slot_b, 0);
+    for (std::size_t e = 0; e < n_ex32; ++e) {
+        auto fill_p = [&](std::size_t off, std::size_t K, std::size_t N) {
+            const std::size_t tw = (K / 16) * (N / 16) * 16;
+            std::vector<std::uint32_t> tr(tw);
+            for (auto& x : tr) x = rng();
+            auto trw = repack(tr, K, N);
+            std::vector<std::uint16_t> suh(K), svh(N);
+            for (std::size_t i = 0; i < K; ++i) suh[i] = f32_to_fp16_bits(0.25f * ((i & 1) ? 1.0f : -1.0f));
+            for (std::size_t i = 0; i < N; ++i) svh[i] = f32_to_fp16_bits(0.25f * ((i & 2) ? 1.0f : -1.0f));
+            std::memcpy(arena32.data() + off, trw.data(), tw * 4);
+            std::memcpy(arena32.data() + off + tw * 4, suh.data(), K * 2);
+            std::memcpy(arena32.data() + off + tw * 4 + K * 2, svh.data(), N * 2);
+        };
+        fill_p(e * slot_b + 0 * gu_pb, embd, ffn);
+        fill_p(e * slot_b + 1 * gu_pb, embd, ffn);
+        fill_p(e * slot_b + 2 * gu_pb, ffn, embd);
+    }
+    const int n_tok32 = 31;
+    std::vector<std::uint16_t> x_in32(static_cast<std::size_t>(n_tok32) * embd);
+    for (auto& v : x_in32) v = f32_to_fp16_bits(nd(rng) * 0.35f);
+    std::vector<PBlock> blk8_h, blk32_h;
+    std::vector<std::int32_t> rtok32_h(n_rows32), rex32_h(n_rows32);
+    std::uint32_t rc32 = 0;
+    for (std::size_t bi = 0; bi < n_ex32; ++bi) {
+        const std::uint32_t c = static_cast<std::uint32_t>(cnts32[bi]);
+        for (std::uint32_t r = 0; r < c; ++r) {
+            rtok32_h[rc32 + r] = static_cast<std::int32_t>((rc32 + r) % static_cast<std::uint32_t>(n_tok32));
+            rex32_h[rc32 + r] = static_cast<std::int32_t>(bi);
+        }
+        for (std::uint32_t off = 0; off < c; off += 8u) {
+            blk8_h.push_back(PBlock{static_cast<std::uint32_t>(bi), rc32 + off,
+                                    std::min<std::uint32_t>(8u, c - off), 0u});
+        }
+        for (std::uint32_t off = 0; off < c; off += 32u) {
+            blk32_h.push_back(PBlock{static_cast<std::uint32_t>(bi), rc32 + off,
+                                     std::min<std::uint32_t>(32u, c - off), 0u});
+        }
+        rc32 += c;
+    }
+    Buffer ar32(arena32.size()), xin32_d(x_in32.size() * 2);
+    Buffer rtok32_d(n_rows32 * 4), rex32_d(n_rows32 * 4);
+    Buffer b8_d(blk8_h.size() * sizeof(PBlock)), b32_d(blk32_h.size() * sizeof(PBlock));
+    Buffer xg_r(n_rows32 * embd * 2), xu_r(n_rows32 * embd * 2), ard_r(n_rows32 * ffn * 2);
+    Buffer xg_f(n_rows32 * embd * 2), xu_f(n_rows32 * embd * 2), ard_f(n_rows32 * ffn * 2);
+    Buffer asg_d(n_rows32 * 4), asu_d(n_rows32 * 4), asd_d(n_rows32 * 4);
+    Buffer yg_r(n_rows32 * ffn * 4), yu_r(n_rows32 * ffn * 4), dn_r(n_rows32 * embd * 4);
+    Buffer yg_f(n_rows32 * ffn * 4), yu_f(n_rows32 * ffn * 4), dn_f(n_rows32 * embd * 4);
+    Buffer post_r(n_rows32 * embd * 2), post_f(n_rows32 * embd * 2);
+    ar32.host_to_device(arena32.data(), ar32.size());
+    xin32_d.host_to_device(x_in32.data(), xin32_d.size());
+    rtok32_d.host_to_device(rtok32_h.data(), rtok32_d.size());
+    rex32_d.host_to_device(rex32_h.data(), rex32_d.size());
+    b8_d.host_to_device(blk8_h.data(), b8_d.size());
+    b32_d.host_to_device(blk32_h.data(), b32_d.size());
+    const std::uint64_t lbase32 = reinterpret_cast<std::uint64_t>(ar32.data());
+
+    // Reference path (existing v2 scalar xrot + wpack8 + swiglu + down8)
+    kernel_exl3_pref_xrot_f16(
+        static_cast<const std::uint16_t*>(xin32_d.data()),
+        static_cast<const std::int32_t*>(rtok32_d.data()),
+        static_cast<const std::int32_t*>(rex32_d.data()),
+        lbase32, slot_b, gu_pb, tr_gu_w * 4,
+        static_cast<std::uint16_t*>(xg_r.data()),
+        static_cast<std::uint16_t*>(xu_r.data()), n_rows32, embd);
+    kernel_exl3_pref_gateup_wpack_f32(
+        static_cast<const std::uint32_t*>(b8_d.data()),
+        static_cast<const std::uint16_t*>(xg_r.data()),
+        static_cast<const std::uint16_t*>(xu_r.data()),
+        lbase32, slot_b, gu_pb,
+        static_cast<float*>(yg_r.data()), static_cast<float*>(yu_r.data()),
+        blk8_h.size(), embd, ffn);
+    kernel_exl3_pref_swiglu_dprep_f16(
+        static_cast<const float*>(yg_r.data()), static_cast<const float*>(yu_r.data()),
+        static_cast<const std::int32_t*>(rex32_d.data()),
+        lbase32, slot_b, gu_pb, tr_gu_w * 4, tr_d_w * 4,
+        static_cast<std::uint16_t*>(ard_r.data()), n_rows32, embd, ffn);
+    kernel_exl3_pref_down_wpack_f32(
+        static_cast<const std::uint32_t*>(b8_d.data()),
+        static_cast<const std::uint16_t*>(ard_r.data()),
+        lbase32, slot_b, gu_pb, static_cast<float*>(dn_r.data()),
+        blk8_h.size(), ffn, embd);
+    kernel_exl3_strip_post_f16(
+        static_cast<const float*>(dn_r.data()),
+        static_cast<const std::int32_t*>(rex32_d.data()),
+        lbase32, slot_b, gu_pb, tr_d_w * 4,
+        static_cast<std::uint16_t*>(post_r.data()), n_rows32, embd, ffn);
+
+    // Fused32 path (SLM asum + BM=32 x BN=32 on-the-fly EXL3->XMX)
+    kernel_exl3_pref_xrot_asum_f16(
+        static_cast<const std::uint16_t*>(xin32_d.data()),
+        static_cast<const std::int32_t*>(rtok32_d.data()),
+        static_cast<const std::int32_t*>(rex32_d.data()),
+        lbase32, slot_b, gu_pb, tr_gu_w * 4,
+        static_cast<std::uint16_t*>(xg_f.data()),
+        static_cast<std::uint16_t*>(xu_f.data()),
+        static_cast<float*>(asg_d.data()), static_cast<float*>(asu_d.data()),
+        n_rows32, embd);
+    kernel_exl3_pref_gu_fused32_wpack_f32(
+        static_cast<const std::uint32_t*>(b32_d.data()),
+        static_cast<const std::uint16_t*>(xg_f.data()),
+        static_cast<const std::uint16_t*>(xu_f.data()),
+        static_cast<const float*>(asg_d.data()), static_cast<const float*>(asu_d.data()),
+        lbase32, slot_b, gu_pb,
+        static_cast<float*>(yg_f.data()), static_cast<float*>(yu_f.data()),
+        blk32_h.size(), embd, ffn);
+    kernel_exl3_pref_swiglu_dprep_asum_f16(
+        static_cast<const float*>(yg_f.data()), static_cast<const float*>(yu_f.data()),
+        static_cast<const std::int32_t*>(rex32_d.data()),
+        lbase32, slot_b, gu_pb, tr_gu_w * 4, tr_d_w * 4,
+        static_cast<std::uint16_t*>(ard_f.data()), static_cast<float*>(asd_d.data()),
+        n_rows32, embd, ffn);
+    kernel_exl3_pref_down_fused32_wpack_f32(
+        static_cast<const std::uint32_t*>(b32_d.data()),
+        static_cast<const std::uint16_t*>(ard_f.data()),
+        static_cast<const float*>(asd_d.data()),
+        lbase32, slot_b, gu_pb, static_cast<float*>(dn_f.data()),
+        blk32_h.size(), ffn, embd);
+    kernel_exl3_strip_post_f16(
+        static_cast<const float*>(dn_f.data()),
+        static_cast<const std::int32_t*>(rex32_d.data()),
+        lbase32, slot_b, gu_pb, tr_d_w * 4,
+        static_cast<std::uint16_t*>(post_f.data()), n_rows32, embd, ffn);
+    q.wait();
+
+    check_pair("fused32_yg", yg_r, yg_f, n_rows32 * ffn);
+    check_pair("fused32_yu", yu_r, yu_f, n_rows32 * ffn);
+    check_pair("fused32_dn", dn_r, dn_f, n_rows32 * embd);
+    std::vector<std::uint16_t> hpr(n_rows32 * embd), hpf(n_rows32 * embd);
+    post_r.device_to_host(hpr.data(), hpr.size() * 2);
+    post_f.device_to_host(hpf.data(), hpf.size() * 2);
+    auto f16_to_f32_local = [](std::uint16_t h) {
+        sycl::half sh;
+        std::memcpy(&sh, &h, 2);
+        return static_cast<float>(sh);
+    };
+    double max_pe = 0.0, pdot = 0.0, pna = 0.0, pnb = 0.0;
+    for (std::size_t i = 0; i < hpr.size(); ++i) {
+        const double a = f16_to_f32_local(hpr[i]);
+        const double b = f16_to_f32_local(hpf[i]);
+        max_pe = std::max(max_pe, std::fabs(a - b));
+        pdot += a * b; pna += a * a; pnb += b * b;
+    }
+    const double pcos = pdot / (std::sqrt(pna * pnb) + 1e-12);
+    std::cout << "  [fused32 post_f16] cos=" << pcos << " max_abs_err=" << max_pe << "\n";
+    BM_CHECK(pcos > 0.9999);
+    BM_CHECK(max_pe < 1e-2);
+}
 #endif
 
 } // namespace
@@ -4100,6 +4449,7 @@ int main() {
         test_glimpse_kernels_and_ar32();
         test_hc_batch_and_lm_argmax();
         test_qsa_sparse_list_prefill();
+        test_exl3_l2strip_prefill_parity();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;
