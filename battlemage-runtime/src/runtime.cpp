@@ -2199,19 +2199,39 @@ std::string Runtime::generate_stream(const std::string& prompt, int max_new_toke
             return !(e && e[0] == '0');
 #endif
         }();
-        const int copy_max_k = []() {
-            int k = 7;
+        const bool copy_wide = []() {
 #ifdef _WIN32
             char* p = nullptr;
             std::size_t len = 0;
-            if (_dupenv_s(&p, &len, "BATTLEMAGE_SPEC_COPY_K") == 0 && p != nullptr) {
+            if (_dupenv_s(&p, &len, "BATTLEMAGE_SPEC_COPY_WIDE") == 0 && p != nullptr) {
+                const bool on = (p[0] == '1');
+                std::free(p);
+                return on;
+            }
+            return false;
+#else
+            const char* e = std::getenv("BATTLEMAGE_SPEC_COPY_WIDE");
+            return e && e[0] == '1';
+#endif
+        }();
+        const int copy_max_k = [copy_wide]() {
+            const int lim = copy_wide ? 31 : 7;
+            int k = lim;
+#ifdef _WIN32
+            char* p = nullptr;
+            std::size_t len = 0;
+            if (_dupenv_s(&p, &len, "BATTLEMAGE_SPEC_COPY_MAX_K") == 0 && p != nullptr) {
+                k = std::atoi(p);
+                std::free(p);
+            } else if (_dupenv_s(&p, &len, "BATTLEMAGE_SPEC_COPY_K") == 0 && p != nullptr) {
                 k = std::atoi(p);
                 std::free(p);
             }
 #else
-            if (const char* e = std::getenv("BATTLEMAGE_SPEC_COPY_K")) k = std::atoi(e);
+            if (const char* e = std::getenv("BATTLEMAGE_SPEC_COPY_MAX_K")) k = std::atoi(e);
+            else if (const char* e2 = std::getenv("BATTLEMAGE_SPEC_COPY_K")) k = std::atoi(e2);
 #endif
-            return std::clamp(k, 1, 7);
+            return std::clamp(k, 1, lim);
         }();
         const int copy_min_order = []() {
             int mo = 4;

@@ -2571,7 +2571,7 @@ bool Qwen4CpuEngine::forward_verify_batch(int seq_id,
                                           bool want_argmax,
                                           std::vector<std::int32_t>& out_argmax,
                                           std::vector<float>* out_logits) {
-    if (!backend_ || !model_ || tokens.empty() || tokens.size() > 8) return false;
+    if (!backend_ || !model_ || tokens.empty() || tokens.size() > 32) return false;
     SeqState& st = ensure_seq(seq_id);
     std::vector<std::int64_t> ple_rows_all;
     if (!cfg_.ple_layers.empty()) {

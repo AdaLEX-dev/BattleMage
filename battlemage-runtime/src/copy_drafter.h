@@ -16,7 +16,7 @@
 namespace battlemage {
 
 struct CopyDrafterConfig {
-    int max_draft = 7;          // clamped to [1..7] to match graphed M=2..8 verify slots
+    int max_draft = 7;          // clamped to [1..31] (default 7 keeps graphed M=2..8; wide copy-verify uses up to 31)
     int table_bits = 16;        // 2^16 = 65,536 flat slots (~1.0 MiB)
     int hist_bits = 17;         // 2^17 = 131,072 token history ring (~512 KiB)
     int min_order = 4;          // minimum matching suffix order (higher avoids noise)
@@ -51,7 +51,7 @@ public:
     }
 
     void set_max_draft(int max_draft) noexcept {
-        cfg_.max_draft = std::clamp(max_draft, 1, 7);
+        cfg_.max_draft = std::clamp(max_draft, 1, 31);
         cur_k_ = std::clamp(cur_k_, 1, cfg_.max_draft);
     }
 
@@ -85,8 +85,8 @@ public:
         const int lim = std::min({k_cap, cur_k_, cfg_.max_draft});
         if (lim <= 0) return 0;
 
-        // Stack context tail: last 16 committed tokens + anchor_tok + up to 7 drafts = 24 ints max.
-        std::int32_t ctx[16 + 1 + 7];
+        // Stack context tail: last 16 committed tokens + anchor_tok + up to 31 drafts = 48 ints max.
+        std::int32_t ctx[16 + 1 + 31];
         int ctx_len = 0;
         const std::size_t keep = std::min<std::size_t>(hist_len_, 16u);
         for (std::size_t i = 0; i < keep; ++i) {
@@ -124,7 +124,7 @@ public:
 
 private:
     static CopyDrafterConfig sanitize(CopyDrafterConfig cfg) noexcept {
-        cfg.max_draft = std::clamp(cfg.max_draft, 1, 7);
+        cfg.max_draft = std::clamp(cfg.max_draft, 1, 31);
         cfg.table_bits = std::clamp(cfg.table_bits, 10, 20);
         cfg.hist_bits = std::clamp(cfg.hist_bits, 12, 20);
         cfg.min_order = std::clamp(cfg.min_order, 3, 16);

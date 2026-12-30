@@ -4,6 +4,7 @@
 #ifdef BATTLEMAGE_USE_SYCL
 #include <battlemage/sycl_context.h>
 #include "kernels.h"
+#include "../battlemage-runtime/src/qwen4_gpu.h"
 #endif
 #include "cpu_kernels.h"
 #include "qwen4_cpu.h"
@@ -4850,6 +4851,195 @@ void test_phase4_top64_and_vec_gdn() {
 }
 #endif
 
+void test_copy_drafter_wide_unit() {
+    std::cout << "=== Test 24a: CopySuffixDrafter wide ramp (4->8->16->31, CPU) ===\n";
+    battlemage::CopyDrafterConfig cfg;
+    cfg.max_draft = 31;
+    cfg.table_bits = 12;
+    cfg.hist_bits = 12;
+    cfg.min_order = 4;
+    battlemage::CopySuffixDrafter dr(cfg);
+    // Repeated 40-token pattern with distinct IDs so no 3-identical repeat breaker triggers.
+    std::vector<std::int32_t> seq;
+    for (int i = 0; i < 40; ++i) seq.push_back(10 + i);
+    seq.push_back(99);
+    for (int i = 0; i < 4; ++i) seq.push_back(10 + i);
+    dr.ingest_prompt(seq.data(), seq.size());
+    std::vector<std::int32_t> out;
+    int got = dr.propose(14, 31, out);
+    BM_CHECK(got == 4);
+    for (int i = 0; i < 4; ++i) BM_CHECK(out[static_cast<std::size_t>(i)] == 15 + i);
+    dr.record_copy_outcome(4, 4);
+    BM_CHECK(dr.cur_k() == 8);
+    dr.record_copy_outcome(8, 8);
+    BM_CHECK(dr.cur_k() == 16);
+    dr.record_copy_outcome(16, 16);
+    BM_CHECK(dr.cur_k() == 31);
+    got = dr.propose(14, 31, out);
+    BM_CHECK(got == 31);
+    for (int i = 0; i < 31; ++i) BM_CHECK(out[static_cast<std::size_t>(i)] == 15 + i);
+    dr.record_copy_outcome(31, 0);
+    BM_CHECK(dr.cur_k() == 30);
+    std::cout << "  [CopySuffixDrafter wide] PASS (ramp 4->8->16->31, 31-tok exact, shrink 31->30)\n";
+}
+
+#ifdef BATTLEMAGE_USE_SYCL
+void test_wide_copy_verify_and_rollback() {
+    std::cout << "=== Test 24b: Wide copy-verify (M=16, 24, 32) & 8-slot checkpoint rollback ===\n";
+    auto set_env = [](const char* k, const char* v) {
+#ifdef _WIN32
+        _putenv_s(k, v);
+#else
+        setenv(k, v, 1);
+#endif
+    };
+    set_env("BATTLEMAGE_EXPERT_USAGE", "0");
+    set_env("BATTLEMAGE_MOE_CBIAS", "0");
+    set_env("BATTLEMAGE_BMG_CACHE", "0");
+    set_env("BATTLEMAGE_VERIFY_W4A8", "0");
+    set_env("BATTLEMAGE_EXPERT_Q3", "0");
+
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto path = dir / "battlemage_tiny_qwen4_wide_verify.gguf";
+    TinyDims D;
+    D.embd = 64; D.n_heads = 2; D.n_kv = 1; D.head_dim = 32;
+    D.n_expert = 4; D.n_used = 2; D.n_ff = 32; D.n_ff_sh = 32;
+    D.d_conv = 4; D.hv = 32; D.n_k = 2; D.n_v = 4;
+    D.idx_h = 2; D.idx_dim = 32; D.idx_top_k = 4; D.kpool = 4;
+    D.hc = 2; D.hc_lr = 32; D.rope_dim = 16;
+    D.ple_kernel = 4; D.ple_ngram = 3; D.ple_heads_per_ngram = 2; D.ple_head_dim = 16; D.ple_eos = 2;
+
+    std::vector<KV> kvs;
+    std::vector<TEntry> ts;
+    build_tiny_qwen4(D, kvs, ts, true, false);
+    write_gguf(path, kvs, ts);
+
+    Model model;
+    BM_CHECK(model.load_from_gguf(path.string()));
+    const int vocab = static_cast<int>(model.qwen4_config().vocab_size);
+    const std::vector<std::int32_t> prefix = {3, 4, 5, 6, 7, 8};
+
+    auto make_engine = [&](std::unique_ptr<Qwen4GpuBackend>& gpu,
+                           std::unique_ptr<Qwen4CpuEngine>& eng) {
+        gpu = std::make_unique<Qwen4GpuBackend>();
+        BM_CHECK(gpu->init(&model, 64, false, 128));
+        eng = std::make_unique<Qwen4CpuEngine>();
+        BM_CHECK(eng->init(&model));
+        eng->set_linear_backend(gpu.get());
+        eng->reset_sequence(0);
+    };
+
+    struct Case { int M; int acc; const char* tag; };
+    const Case cases[] = {
+        {16, 1,  "M=16 pre-cp1 (replay 2)"},
+        {16, 2,  "M=16 exact-cp1"},
+        {16, 7,  "M=16 mid-cp2..3 (replay 2)"},
+        {16, 15, "M=16 exact-full"},
+        {24, 0,  "M=24 pre-cp1 (replay 1)"},
+        {24, 13, "M=24 exact-cp3"},
+        {24, 22, "M=24 mid-cp4..5 (replay 4)"},
+        {24, 23, "M=24 exact-full"},
+        {32, 30, "M=32 mid-cp4..5 (replay 6)"},
+    };
+
+    for (const auto& c : cases) {
+        std::vector<std::int32_t> v_tokens;
+        for (int i = 0; i < c.M; ++i) {
+            v_tokens.push_back(static_cast<std::int32_t>(3 + ((i * 7 + c.M) % std::max(vocab - 3, 1))));
+        }
+        std::unique_ptr<Qwen4GpuBackend> ref_gpu, test_gpu;
+        std::unique_ptr<Qwen4CpuEngine> ref_eng, test_eng;
+        make_engine(ref_gpu, ref_eng);
+        make_engine(test_gpu, test_eng);
+
+        for (std::int32_t t : prefix) {
+            std::int32_t ra = -1, ta = -1;
+            BM_CHECK(ref_eng->forward_token_argmax(0, t, {}, ra));
+            BM_CHECK(test_eng->forward_token_argmax(0, t, {}, ta));
+            BM_CHECK(ra == ta);
+        }
+        // Reference serial AR over v_tokens.
+        std::vector<std::int32_t> ref_am(static_cast<std::size_t>(c.M), -1);
+        for (int i = 0; i < c.M; ++i) {
+            BM_CHECK(ref_eng->forward_token_argmax(0, v_tokens[static_cast<std::size_t>(i)], {}, ref_am[static_cast<std::size_t>(i)]));
+        }
+        // Wide verify under test.
+        std::vector<std::int32_t> got_am;
+        BM_CHECK(test_eng->forward_verify_batch(0, v_tokens, true, got_am, nullptr));
+        BM_CHECK(static_cast<int>(got_am.size()) == c.M);
+        int ndiff = 0;
+        for (int i = 0; i < c.M; ++i) {
+            if (got_am[static_cast<std::size_t>(i)] != ref_am[static_cast<std::size_t>(i)]) ++ndiff;
+        }
+        BM_CHECK(ndiff == 0);
+        BM_CHECK(test_eng->commit_verify_accept(0, v_tokens, c.acc));
+
+        // Fresh reference after prefix + v_tokens[0..c.acc], then 4 follow-up AR tokens.
+        std::unique_ptr<Qwen4GpuBackend> post_ref_gpu;
+        std::unique_ptr<Qwen4CpuEngine> post_ref_eng;
+        make_engine(post_ref_gpu, post_ref_eng);
+        for (std::int32_t t : prefix) {
+            std::int32_t a = -1;
+            BM_CHECK(post_ref_eng->forward_token_argmax(0, t, {}, a));
+        }
+        std::int32_t last_ref = -1;
+        for (int i = 0; i <= c.acc; ++i) {
+            BM_CHECK(post_ref_eng->forward_token_argmax(0, v_tokens[static_cast<std::size_t>(i)], {}, last_ref));
+        }
+        // Check exact logit parity (W4A8 XMX for M>8 vs FP16 GEMV for M=1) across 4 follow-up tokens.
+        int post_ndiff = 0;
+        double worst_diff = 0.0;
+        double worst_cos = 1.0;
+        std::int32_t cur_tok = last_ref;
+        std::vector<float> l_ref(static_cast<std::size_t>(vocab));
+        std::vector<float> l_got(static_cast<std::size_t>(vocab));
+        for (int s = 0; s < 4; ++s) {
+            BM_CHECK(post_ref_eng->forward_token_impl(0, cur_tok, l_ref, false, nullptr));
+            BM_CHECK(test_eng->forward_token_impl(0, cur_tok, l_got, false, nullptr));
+            const int ra = static_cast<int>(std::max_element(l_ref.begin(), l_ref.end()) - l_ref.begin());
+            const int ta = static_cast<int>(std::max_element(l_got.begin(), l_got.end()) - l_got.begin());
+            double md = 0.0, dot = 0.0, n1 = 0.0, n2 = 0.0;
+            for (std::size_t v = 0; v < l_ref.size(); ++v) {
+                md = std::max(md, static_cast<double>(std::fabs(l_ref[v] - l_got[v])));
+                dot += static_cast<double>(l_ref[v]) * l_got[v];
+                n1 += static_cast<double>(l_ref[v]) * l_ref[v];
+                n2 += static_cast<double>(l_got[v]) * l_got[v];
+            }
+            const double cos_v = (n1 > 0 && n2 > 0) ? dot / (std::sqrt(n1) * std::sqrt(n2)) : 0.0;
+            worst_diff = std::max(worst_diff, md);
+            worst_cos = std::min(worst_cos, cos_v);
+            BM_CHECK(cos_v > 0.999);
+            BM_CHECK(md < 0.05);
+            if (ra != ta) {
+                const double gap = static_cast<double>(l_ref[ra] - l_ref[ta]);
+                BM_CHECK(gap < md); // only allow tie-breaks strictly within W4A8 vs FP16 logit delta
+                ++post_ndiff;
+            }
+            cur_tok = ra;
+        }
+        std::cout << "  [" << c.tag << "] verify_ndiff=" << ndiff << " post_ndiff=" << post_ndiff
+                  << " min_cos=" << worst_cos << " max_diff=" << worst_diff << "\n";
+    }
+
+    // Verify wide non-argmax (out_logits) path at M=16.
+    {
+        std::unique_ptr<Qwen4GpuBackend> gpu;
+        std::unique_ptr<Qwen4CpuEngine> eng;
+        make_engine(gpu, eng);
+        for (std::int32_t t : prefix) {
+            std::int32_t a = -1;
+            BM_CHECK(eng->forward_token_argmax(0, t, {}, a));
+        }
+        std::vector<std::int32_t> vt(16, 4);
+        std::vector<std::int32_t> am;
+        std::vector<float> lg;
+        BM_CHECK(eng->forward_verify_batch(0, vt, false, am, &lg));
+        BM_CHECK(lg.size() == static_cast<std::size_t>(16 * vocab));
+        std::cout << "  [M=16 out_logits] PASS (size=" << lg.size() << ")\n";
+    }
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -4860,6 +5050,7 @@ int main() {
         test_multi_shard();
         test_qwen4_tokenizer_chat();
         test_copy_suffix_drafter_unit();
+        test_copy_drafter_wide_unit();
 #ifdef BATTLEMAGE_USE_SYCL
         test_qwen4_gpu_parity();
         test_qwen4_bmg_cache();
@@ -4880,6 +5071,7 @@ int main() {
         test_qsa_phase2_sparse_decode_fp16_tile8();
         test_exl3_wpack_32col_slm_asum();
         test_phase4_top64_and_vec_gdn();
+        test_wide_copy_verify_and_rollback();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;
