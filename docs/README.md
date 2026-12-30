@@ -13,7 +13,6 @@ This directory is the primary index for Battlemage (`v1.0.5` Phase D, `experimen
 - **Supported models & preparation:** [`docs/MODELS.md`](MODELS.md) — Qwen4-35B-A3B (verified flagship, BowandArrow package), dense Llama 3.x GGUF (run directly, no equipping), parked NemoChonk lab.
 - **Model equipper:** [BowandArrow](../BowandArrow/README.md) (`inspect`, `pack-exl3`, `bake`, `verify`, `compare`, `archive`) — Qwen4-35B-A3B only, not a generic converter; OpenCode adapter: [OpenCodeBattlemage](../OpenCodeBattlemage/README.md).
 - **Parked model work:** [`labs/nemochonk/`](../labs/nemochonk/README.md) — NemoChonk / BattleTendency work, isolated from the Qwen4 baseline; not built by root CMake.
-- **Active next-model development:** **[AdaLEX-dev/Battlemage-Muse](https://github.com/AdaLEX-dev/Battlemage-Muse)** — standalone repo for Muse-Glimmer 1.5 30B (EXL3 SC-2.5 + DFlash-2, Arc B580).
 
 ## Master & Stage Roadmaps
 

@@ -10,7 +10,6 @@ This document is a complete, standalone handoff for any model picking up this pr
 - [`docs/qwen4-roadmap.md`](docs/qwen4-roadmap.md) — Qwen4 verified state and sequential remaining checklist (Item 1 quick wins/safety, Phase C v1.0.0, Phase D v1.0.5, seams, verification).
 - [`docs/architecture-seams.md`](docs/architecture-seams.md) — Shared core vs. model-specific seams.
 - [`labs/nemochonk/README.md`](labs/nemochonk/README.md) — Parked NemoChonk / BattleTendency work.
-- **[AdaLEX-dev/Battlemage-Muse](https://github.com/AdaLEX-dev/Battlemage-Muse)** — Active separate repo for Muse-Glimmer 1.5 30B (EXL3 SC-2.5 + DFlash-2, Arc B580).
 
 ---
 

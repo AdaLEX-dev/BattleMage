@@ -4,7 +4,6 @@
 [![SYCL / ESIMD](https://img.shields.io/badge/SYCL-ESIMD%20%2F%20XMX-0f7bff)](#)
 [![Intel Arc B580](https://img.shields.io/badge/Intel%20Arc-B580%20%7C%20bmg--g21-0071c5)](#)
 [![Qwen4 v1.0.5 frozen](https://img.shields.io/badge/Qwen4%20v1.0.5-bf16590-6f42c1)](#)
-[![Muse-Glimmer](https://img.shields.io/badge/Muse--Glimmer-Battlemage--Muse-ff6b6b)](https://github.com/AdaLEX-dev/Battlemage-Muse)
 
 **From-scratch C++20 / SYCL / ESIMD XMX LLM inference engine targeting Intel Arc Battlemage (`bmg-g21`, Xe2-HPG, 12 GB VRAM, 456 GB/s GDDR6).**
 
@@ -33,15 +32,9 @@ See **[`docs/MODELS.md`](docs/MODELS.md)** for the full support matrix, package 
 | **Llama 3.x dense GGUF** (1B / 3B / 8B Instruct) | Dense pipeline present and exercised | **No equipping** — pass the GGUF directly to `battlemage.exe` |
 | Other dense GGUF architectures (Qwen dense, Gemma, …) | Generic dense path only; **not validated** yet | No BowandArrow step; verify per model |
 | **Mistral Neo — NemoChonk** (`BattleTendency`) | **Parked** under [`labs/nemochonk/`](labs/nemochonk/README.md) | Not built, not supported; archived plan/code in `labs/nemochonk/` |
-| **Muse-Glimmer 1.5 30B** | **Active development in a separate repo** | **[AdaLEX-dev/Battlemage-Muse](https://github.com/AdaLEX-dev/Battlemage-Muse)** — EXL3 SC-2.5 + DFlash-2 port for Arc B580 |
 
-> **Muse-Glimmer development moved out of this repository** to the standalone
-> **[Battlemage-Muse](https://github.com/AdaLEX-dev/Battlemage-Muse)** workspace. Battlemage stays
-> the frozen Qwen4 v1.0.5 baseline (`bf16590`) plus the agent-harness/BowandArrow tooling and the
-> parked NemoChonk lab.
->
 > **BowandArrow is a Qwen4-35B-A3B equipper, not a generic converter.** `pack-exl3` and `bake --tier exl3-wpack`
-> target Qwen4 (`qwen4exp`) routed experts; dense models need no baking.
+> target Qwen4 (`qwen4exp`) routed experts; dense models need no baking. NemoChonk/BattleTendency is parked under `labs/nemochonk/`.
 
 ---
 
@@ -142,7 +135,6 @@ Battlemage panel, and hosted base prompt. Details: [`OpenCodeBattlemage/README.m
 - [`docs/qwen4-roadmap.md`](docs/qwen4-roadmap.md) — Verified Qwen4 baseline history, benchmarks, Heretic-v3 A/B, graph safety fix
 - [`docs/architecture-seams.md`](docs/architecture-seams.md) — Parameterization seams for shared core vs. model-specific modules
 - [`labs/nemochonk/README.md`](labs/nemochonk/README.md) — Parked NemoChonk / BattleTendency work (not built by root CMake)
-- **[Battlemage-Muse](https://github.com/AdaLEX-dev/Battlemage-Muse)** — Separate active repository for Muse-Glimmer 1.5 30B (EXL3 SC-2.5 + DFlash-2, Arc B580)
 - [`docs/breakthrough-audit-200tps.md`](docs/breakthrough-audit-200tps.md) — B580 roofline math & competitive scoreboard
 - [`docs/excavation-audit.md`](docs/excavation-audit.md) — 5-repo architecture excavation & measured integrations
 - [`docs/roadmap.md`](docs/roadmap.md) — Master roadmap (Phases 1–9)
