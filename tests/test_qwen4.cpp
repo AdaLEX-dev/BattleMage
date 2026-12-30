@@ -4725,6 +4725,129 @@ void test_exl3_wpack_32col_slm_asum() {
         BM_CHECK(max_e < 1e-4);
     }
 }
+
+void test_phase4_top64_and_vec_gdn() {
+    std::cout << "=== Test 23: W4A8 fused top-64 LM head & vectorized half8 GDN batch ===\n";
+    auto& q = get_sycl_queue();
+    std::mt19937 rng(20261233);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    // 1) W4A8 top-64 exact match across M=1,4,8 (K=256, N=65536).
+    const std::size_t K = 256, N = 65536;
+    std::vector<float> wf(N * K);
+    for (auto& v : wf) v = nd(rng);
+    auto w_q4 = quantize_matrix_bmg_q4(wf.data(), N, K);
+    Buffer wp_d(w_q4.packed.size() * 4), ws_d(w_q4.scales.size() * 2);
+    wp_d.host_to_device(w_q4.packed.data(), wp_d.size());
+    ws_d.host_to_device(w_q4.scales.data(), ws_d.size());
+
+    for (int M : {1, 4, 8}) {
+        const std::size_t Mz = static_cast<std::size_t>(M);
+        std::vector<std::uint16_t> x16(Mz * K);
+        for (auto& v : x16) v = f32_to_fp16_bits(nd(rng));
+        Buffer xd(x16.size() * 2), yref_d(Mz * N * 4), ytmp_d(Mz * N * 4);
+        Buffer tv_d(Mz * 64 * 4), ti_d(Mz * 64 * 4);
+        xd.host_to_device(x16.data(), xd.size());
+        kernel_linear_q4_w4a8_f16_f32(static_cast<const std::uint16_t*>(xd.data()),
+                                      static_cast<const std::uint32_t*>(wp_d.data()),
+                                      static_cast<const std::uint16_t*>(ws_d.data()),
+                                      static_cast<float*>(yref_d.data()), Mz, K, N);
+        kernel_linear_q4_w4a8_top64_f16(static_cast<const std::uint16_t*>(xd.data()),
+                                        static_cast<const std::uint32_t*>(wp_d.data()),
+                                        static_cast<const std::uint16_t*>(ws_d.data()),
+                                        static_cast<float*>(ytmp_d.data()),
+                                        static_cast<float*>(tv_d.data()),
+                                        static_cast<std::int32_t*>(ti_d.data()), Mz, K, N);
+        q.wait();
+        std::vector<float> yref(Mz * N), tv(Mz * 64);
+        std::vector<std::int32_t> ti(Mz * 64);
+        yref_d.device_to_host(yref.data(), yref.size() * 4);
+        tv_d.device_to_host(tv.data(), tv.size() * 4);
+        ti_d.device_to_host(ti.data(), ti.size() * 4);
+        for (std::size_t r = 0; r < Mz; ++r) {
+            std::vector<std::pair<float, std::int32_t>> ref(N);
+            for (std::size_t c = 0; c < N; ++c) ref[c] = {yref[r * N + c], static_cast<std::int32_t>(c)};
+            std::partial_sort(ref.begin(), ref.begin() + 64, ref.end(),
+                              [](const auto& a, const auto& b) {
+                                  if (a.first != b.first) return a.first > b.first;
+                                  return a.second < b.second;
+                              });
+            for (int k = 0; k < 64; ++k) {
+                BM_CHECK(ti[r * 64 + k] == ref[k].second);
+                BM_CHECK(tv[r * 64 + k] == ref[k].first);
+            }
+        }
+        std::cout << "  [W4A8 top-64 M=" << M << " vocab=" << N << "] EXACT bit-for-bit match\n";
+    }
+
+    // 2) Vectorized half8 GDN batch (S=128) parity vs serial FP16 kernel across M=1,4,8 + reset.
+    const std::size_t n_v = 8, n_k = 4, S = 128;
+    const std::size_t st_elems = n_v * S * S;
+    std::vector<std::uint16_t> st0(st_elems);
+    for (auto& v : st0) v = f32_to_fp16_bits(nd(rng) * 0.1f);
+    for (int M : {1, 4, 8}) {
+        const std::size_t Mz = static_cast<std::size_t>(M);
+        const int rst = (M >= 4) ? 2 : -1;
+        std::vector<float> qb(Mz * n_k * S), kb(Mz * n_k * S), vb(Mz * n_v * S), gb(Mz * n_v), bb(Mz * n_v);
+        for (auto& x : qb) x = nd(rng) * 0.25f;
+        for (auto& x : kb) x = nd(rng) * 0.25f;
+        for (auto& x : vb) x = nd(rng) * 0.25f;
+        for (auto& x : gb) x = -std::fabs(nd(rng)) * 0.2f;
+        for (auto& x : bb) x = 0.25f + 0.2f * std::fabs(nd(rng));
+        Buffer st_in(st_elems * 2), st_ser(st_elems * 2);
+        Buffer qd(qb.size() * 4), kd(kb.size() * 4), vd(vb.size() * 4), gd(gb.size() * 4), bd(bb.size() * 4);
+        Buffer o_ser(Mz * n_v * S * 4), o_vec(Mz * n_v * S * 4);
+        st_in.host_to_device(st0.data(), st_in.size());
+        st_ser.host_to_device(st0.data(), st_ser.size());
+        qd.host_to_device(qb.data(), qd.size());
+        kd.host_to_device(kb.data(), kd.size());
+        vd.host_to_device(vb.data(), vd.size());
+        gd.host_to_device(gb.data(), gd.size());
+        bd.host_to_device(bb.data(), bd.size());
+        std::vector<std::unique_ptr<Buffer>> snaps;
+        GdnVerifySnapPtrs sptrs{};
+        for (int m = 0; m < M; ++m) {
+            snaps.push_back(std::make_unique<Buffer>(st_elems * 2));
+            sptrs.p[m] = reinterpret_cast<std::uint64_t>(snaps.back()->data());
+        }
+        kernel_gdn_state_update_batch_f16_state(
+            static_cast<const std::uint16_t*>(st_in.data()), sptrs,
+            static_cast<const float*>(qd.data()), static_cast<const float*>(kd.data()),
+            static_cast<const float*>(vd.data()), static_cast<const float*>(gd.data()),
+            static_cast<const float*>(bd.data()), static_cast<float*>(o_vec.data()),
+            M, n_v, n_k, S, rst);
+        for (int m = 0; m < M; ++m) {
+            kernel_gdn_state_update_f16_state(
+                static_cast<std::uint16_t*>(st_ser.data()),
+                static_cast<const float*>(qd.data()) + static_cast<std::size_t>(m) * n_k * S,
+                static_cast<const float*>(kd.data()) + static_cast<std::size_t>(m) * n_k * S,
+                static_cast<const float*>(vd.data()) + static_cast<std::size_t>(m) * n_v * S,
+                static_cast<const float*>(gd.data()) + static_cast<std::size_t>(m) * n_v,
+                static_cast<const float*>(bd.data()) + static_cast<std::size_t>(m) * n_v,
+                static_cast<float*>(o_ser.data()) + static_cast<std::size_t>(m) * n_v * S,
+                n_v, n_k, S, (m == rst));
+        }
+        q.wait();
+        std::vector<float> ho_s(Mz * n_v * S), ho_v(Mz * n_v * S);
+        o_ser.device_to_host(ho_s.data(), ho_s.size() * 4);
+        o_vec.device_to_host(ho_v.data(), ho_v.size() * 4);
+        std::vector<std::uint16_t> hs_s(st_elems), hs_v(st_elems);
+        st_ser.device_to_host(hs_s.data(), st_elems * 2);
+        snaps.back()->device_to_host(hs_v.data(), st_elems * 2);
+        double max_oe = 0.0, max_se = 0.0;
+        int max_ulp = 0;
+        for (std::size_t i = 0; i < ho_s.size(); ++i) max_oe = std::max(max_oe, static_cast<double>(std::fabs(ho_s[i] - ho_v[i])));
+        auto f16f = [](std::uint16_t h) { sycl::half sh; std::memcpy(&sh, &h, 2); return static_cast<float>(sh); };
+        for (std::size_t i = 0; i < st_elems; ++i) {
+            max_se = std::max(max_se, static_cast<double>(std::fabs(f16f(hs_s[i]) - f16f(hs_v[i]))));
+            max_ulp = std::max(max_ulp, std::abs(static_cast<int>(hs_s[i]) - static_cast<int>(hs_v[i])));
+        }
+        std::cout << "  [GDN half8 vec M=" << M << " rst=" << rst << "] max_out_err=" << std::scientific << max_oe
+                  << " max_state_err=" << max_se << " max_fp16_ulp=" << std::defaultfloat << max_ulp << "\n";
+        BM_CHECK(max_oe < 5e-5);
+        BM_CHECK(max_se < 1e-4 || max_ulp <= 1);
+    }
+}
 #endif
 
 } // namespace
@@ -4756,6 +4879,7 @@ int main() {
         test_exl3_l2strip_prefill_parity();
         test_qsa_phase2_sparse_decode_fp16_tile8();
         test_exl3_wpack_32col_slm_asum();
+        test_phase4_top64_and_vec_gdn();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;

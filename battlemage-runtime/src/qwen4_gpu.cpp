@@ -5273,12 +5273,25 @@ struct Qwen4GpuBackend::Impl {
                 tp2 = subprof_now_ms();
                 subprof.ffn_hc_wd_ms += tp2 - tp1;
             }
-            kernel_hc_wu_mix_q4_f16(static_cast<const std::uint16_t*>(hc_lo_f16.data()),
-                                    static_cast<const float*>(hc_x_f32.data()),
-                                    static_cast<const std::uint32_t*>(wu.packed.data()),
-                                    static_cast<const std::uint16_t*>(wu.scales.data()),
-                                    write_f32 ? static_cast<float*>(hc_mixed.data()) : nullptr,
-                                    out_f16, hc, embd, hc_lr);
+            static const bool hc_fused_m1 = []() {
+                const char* e = bm_getenv_cstr("BATTLEMAGE_HC_FUSED_M1");
+                return e && e[0] == '1';
+            }();
+            if (hc_fused_m1) {
+                kernel_hc_wu_mix_batch_q4_f16(static_cast<const std::uint16_t*>(hc_lo_f16.data()),
+                                              static_cast<const float*>(hc_x_f32.data()),
+                                              static_cast<const std::uint32_t*>(wu.packed.data()),
+                                              static_cast<const std::uint16_t*>(wu.scales.data()),
+                                              write_f32 ? static_cast<float*>(hc_mixed.data()) : nullptr,
+                                              out_f16, 1, hc, embd, hc_lr);
+            } else {
+                kernel_hc_wu_mix_q4_f16(static_cast<const std::uint16_t*>(hc_lo_f16.data()),
+                                        static_cast<const float*>(hc_x_f32.data()),
+                                        static_cast<const std::uint32_t*>(wu.packed.data()),
+                                        static_cast<const std::uint16_t*>(wu.scales.data()),
+                                        write_f32 ? static_cast<float*>(hc_mixed.data()) : nullptr,
+                                        out_f16, hc, embd, hc_lr);
+            }
             if (do_prof && prof_hc_parts) {
                 get_sycl_queue().wait();
                 const double tp3 = subprof_now_ms();
@@ -9072,22 +9085,40 @@ bool Qwen4GpuBackend::output_hc_lm_dev_step(const float* hc_norm, int hc, int em
     auto& q = get_sycl_queue();
     double tp0 = 0.0;
     if (do_prof) { q.wait(); tp0 = subprof_now_ms(); }
-    kernel_linear_q4_f16_f32(static_cast<const std::uint16_t*>(im.hc_mixed_f16.data()),
-                             static_cast<const std::uint32_t*>(w.packed.data()),
-                             static_cast<const std::uint16_t*>(w.scales.data()),
-                             nullptr, static_cast<float*>(im.lm_out_dev.data()), 1, w.cols, w.rows);
-    if (do_prof) { q.wait(); im.subprof.lm_head_ms += subprof_now_ms() - tp0; }
-    if (im.zero_d2h) {
-        kernel_sample_top64_f32(static_cast<const float*>(im.lm_out_dev.data()),
-                                nullptr, 0,
-                                static_cast<float*>(im.lm_top64_val_dev.data()),
-                                static_cast<std::int32_t*>(im.lm_top64_idx_dev.data()),
-                                static_cast<std::size_t>(vocab));
+    static const bool lm_fused_top64 = []() {
+        const char* e = bm_getenv_cstr("BATTLEMAGE_LM_FUSED_TOP64");
+        return !e || e[0] != '0';
+    }();
+    if (im.zero_d2h && lm_fused_top64) {
+        kernel_linear_q4_w4a8_top64_f16(
+            static_cast<const std::uint16_t*>(im.hc_mixed_f16.data()),
+            static_cast<const std::uint32_t*>(w.packed.data()),
+            static_cast<const std::uint16_t*>(w.scales.data()),
+            static_cast<float*>(im.lm_out_dev.data()),
+            static_cast<float*>(im.lm_top64_val_dev.data()),
+            static_cast<std::int32_t*>(im.lm_top64_idx_dev.data()),
+            1, w.cols, w.rows);
+        if (do_prof) { q.wait(); im.subprof.lm_head_ms += subprof_now_ms() - tp0; }
         q.memcpy(im.lm_top64_val_host.data(), im.lm_top64_val_dev.data(), 64u * sizeof(float));
         q.memcpy(im.lm_top64_idx_host.data(), im.lm_top64_idx_dev.data(), 64u * sizeof(std::int32_t));
     } else {
-        q.memcpy(im.lm_out_host.data(), im.lm_out_dev.data(),
-                 static_cast<std::size_t>(vocab) * sizeof(float));
+        kernel_linear_q4_f16_f32(static_cast<const std::uint16_t*>(im.hc_mixed_f16.data()),
+                                 static_cast<const std::uint32_t*>(w.packed.data()),
+                                 static_cast<const std::uint16_t*>(w.scales.data()),
+                                 nullptr, static_cast<float*>(im.lm_out_dev.data()), 1, w.cols, w.rows);
+        if (do_prof) { q.wait(); im.subprof.lm_head_ms += subprof_now_ms() - tp0; }
+        if (im.zero_d2h) {
+            kernel_sample_top64_f32(static_cast<const float*>(im.lm_out_dev.data()),
+                                    nullptr, 0,
+                                    static_cast<float*>(im.lm_top64_val_dev.data()),
+                                    static_cast<std::int32_t*>(im.lm_top64_idx_dev.data()),
+                                    static_cast<std::size_t>(vocab));
+            q.memcpy(im.lm_top64_val_host.data(), im.lm_top64_val_dev.data(), 64u * sizeof(float));
+            q.memcpy(im.lm_top64_idx_host.data(), im.lm_top64_idx_dev.data(), 64u * sizeof(std::int32_t));
+        } else {
+            q.memcpy(im.lm_out_host.data(), im.lm_out_dev.data(),
+                     static_cast<std::size_t>(vocab) * sizeof(float));
+        }
     }
     if (im.df_gpu.ready) {
         const std::size_t H = static_cast<std::size_t>(im.df_gpu.hidden);
@@ -15192,6 +15223,35 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
     if (min_qsa_kv_cap == SIZE_MAX) min_qsa_kv_cap = 0;
     if (min_qsa_mask_cap == SIZE_MAX) min_qsa_mask_cap = 0;
     im.ensure_trunk_hc_norm("output_hc_", hc_dim);
+    static const bool lm_fused_top64_v = []() {
+        const char* e = bm_getenv_cstr("BATTLEMAGE_LM_FUSED_TOP64");
+        return !e || e[0] != '0';
+    }();
+    const bool use_lm_top64_v = lm_fused_top64_v && im.zero_d2h && out_logits && !want_argmax &&
+                                M >= 1 && M <= 8 && im.lm_head_w != nullptr;
+    if (use_lm_top64_v) {
+        if (im.lm_top64_val_dev.size() < 8u * 64u * sizeof(float)) {
+            im.clear_graphs();
+            im.lm_top64_val_dev = Buffer(8u * 64u * sizeof(float));
+            im.lm_top64_idx_dev = Buffer(8u * 64u * sizeof(std::int32_t));
+        }
+        im.lm_top64_val_host.ensure(8u * 64u);
+        im.lm_top64_idx_host.ensure(8u * 64u);
+    }
+    auto scatter_top64_v = [&]() {
+        if (!out_logits) return;
+        out_logits->assign(mc * static_cast<std::size_t>(vocab), -std::numeric_limits<float>::infinity());
+        for (int r = 0; r < M; ++r) {
+            float* dst = out_logits->data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(vocab);
+            const std::size_t base = static_cast<std::size_t>(r) * 64u;
+            for (int k = 0; k < 64; ++k) {
+                const std::int32_t id = im.lm_top64_idx_host[base + static_cast<std::size_t>(k)];
+                if (id >= 0 && static_cast<std::size_t>(id) < static_cast<std::size_t>(vocab)) {
+                    dst[static_cast<std::size_t>(id)] = im.lm_top64_val_host[base + static_cast<std::size_t>(k)];
+                }
+            }
+        }
+    };
     const std::size_t need_verify_scratch = std::max<std::size_t>(16ull << 20,
         ((max_u * mc * static_cast<std::size_t>(ffn) * sizeof(std::uint16_t) + 63u) & ~std::size_t{63}) +
         ((max_u * mc * static_cast<std::size_t>(embd) * sizeof(float) + 63u) & ~std::size_t{63}) + 65536ull);
@@ -15776,6 +15836,17 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
                 static_cast<std::int32_t*>(im.verify_argmax_dev_.data()),
                 mc, im.lm_head_w->cols, im.lm_head_w->rows);
             q.memcpy(im.verify_argmax_h_.data(), im.verify_argmax_dev_.data(), mc * sizeof(std::int32_t));
+        } else if (use_lm_top64_v) {
+            kernel_linear_q4_w4a8_top64_f16(
+                static_cast<const std::uint16_t*>(im.pre_hc_mixed_f16.data()),
+                static_cast<const std::uint32_t*>(im.lm_head_w->packed.data()),
+                static_cast<const std::uint16_t*>(im.lm_head_w->scales.data()),
+                static_cast<float*>(im.verify_logits_dev_.data()),
+                static_cast<float*>(im.lm_top64_val_dev.data()),
+                static_cast<std::int32_t*>(im.lm_top64_idx_dev.data()),
+                mc, im.lm_head_w->cols, im.lm_head_w->rows);
+            q.memcpy(im.lm_top64_val_host.data(), im.lm_top64_val_dev.data(), mc * 64u * sizeof(float));
+            q.memcpy(im.lm_top64_idx_host.data(), im.lm_top64_idx_dev.data(), mc * 64u * sizeof(std::int32_t));
         } else {
             im.linear_low_m(static_cast<const std::uint16_t*>(im.pre_hc_mixed_f16.data()), im.lm_head_w,
                             static_cast<float*>(im.verify_logits_dev_.data()), mc, true);
@@ -15858,14 +15929,20 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
                 im.vram_ex_hits += static_cast<std::size_t>(M * im.n_layers * n_used);
                 im.hits += static_cast<std::size_t>(M * im.n_layers * n_used);
                 if (want_argmax) out_argmax.assign(im.verify_argmax_h_.data(), im.verify_argmax_h_.data() + M);
-                if (out_logits) out_logits->assign(im.verify_logits_host_.data(), im.verify_logits_host_.data() + mc * static_cast<std::size_t>(vocab));
+                if (out_logits) {
+                    if (use_lm_top64_v) scatter_top64_v();
+                    else out_logits->assign(im.verify_logits_host_.data(), im.verify_logits_host_.data() + mc * static_cast<std::size_t>(vocab));
+                }
                 return true;
             }
             im.moe_miss_flag_pinned[0] = 0;
             im.verify_safe_cooldown_ = 4;
             if (!run_pass(true, false)) return false;
             if (want_argmax) out_argmax.assign(im.verify_argmax_h_.data(), im.verify_argmax_h_.data() + M);
-            if (out_logits) out_logits->assign(im.verify_logits_host_.data(), im.verify_logits_host_.data() + mc * static_cast<std::size_t>(vocab));
+            if (out_logits) {
+                if (use_lm_top64_v) scatter_top64_v();
+                else out_logits->assign(im.verify_logits_host_.data(), im.verify_logits_host_.data() + mc * static_cast<std::size_t>(vocab));
+            }
             return true;
         }
     }
@@ -15887,7 +15964,8 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
         out_argmax.assign(im.verify_argmax_h_.data(), im.verify_argmax_h_.data() + M);
     }
     if (out_logits) {
-        out_logits->assign(im.verify_logits_host_.data(), im.verify_logits_host_.data() + mc * static_cast<std::size_t>(vocab));
+        if (use_lm_top64_v) scatter_top64_v();
+        else out_logits->assign(im.verify_logits_host_.data(), im.verify_logits_host_.data() + mc * static_cast<std::size_t>(vocab));
     }
     return true;
 }

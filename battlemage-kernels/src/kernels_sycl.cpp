@@ -5465,6 +5465,11 @@ void kernel_gdn_state_update_batch_f16_state(const std::uint16_t* state_f16_in,
     const std::size_t key_dim = n_k * S;
     const std::size_t val_dim = n_v * S;
     const auto* st_in_h = reinterpret_cast<const sycl::half*>(state_f16_in);
+    static const bool vec_batch_on = []() {
+        const char* e = bm_getenv_cstr("BATTLEMAGE_GDN_VEC_BATCH");
+        return !e || e[0] != '0';
+    }();
+    const bool use_vec_batch = vec_batch_on;
     qq.parallel_for(sycl::nd_range<1>(sycl::range<1>(num_wg * SG * ROWS_PER_WG),
                                       sycl::range<1>(SG * ROWS_PER_WG)),
                     [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
@@ -5478,7 +5483,53 @@ void kernel_gdn_state_update_batch_f16_state(const std::uint16_t* state_f16_in,
         const std::size_t row_off = (h * S + j) * S;
         const sycl::half* row_in = st_in_h + row_off;
 
-        if (S <= 128) {
+        if (S == 128 && use_vec_batch) {
+            const std::size_t i0 = lane * 8u;
+            const auto h8_in = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(row_in + i0);
+            float s_reg[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) s_reg[k] = static_cast<float>(h8_in[k]);
+            for (int m = 0; m < M; ++m) {
+                const bool do_rst = (m == reset_m_idx);
+                const float g = do_rst ? 0.0f : sycl::exp(gate_batch[static_cast<std::size_t>(m) * n_v + h]);
+                const float b = beta_batch[static_cast<std::size_t>(m) * n_v + h];
+                const float* qh = q_batch + static_cast<std::size_t>(m) * key_dim + kh * S;
+                const float* khp = k_batch + static_cast<std::size_t>(m) * key_dim + kh * S;
+                const float v_hj = v_batch[static_cast<std::size_t>(m) * val_dim + h * S + j];
+                auto* row_out = reinterpret_cast<sycl::half*>(state_snaps.p[m]) + row_off;
+                const auto k0 = *reinterpret_cast<const sycl::float4*>(khp + i0);
+                const auto k1 = *reinterpret_cast<const sycl::float4*>(khp + i0 + 4u);
+                const float k_reg[8] = {k0.x(), k0.y(), k0.z(), k0.w(), k1.x(), k1.y(), k1.z(), k1.w()};
+                float r_dec[8];
+                float acc_k = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const float r = do_rst ? 0.0f : (s_reg[k] * g);
+                    r_dec[k] = r;
+                    acc_k += r * k_reg[k];
+                }
+                acc_k = sycl::reduce_over_group(sg, acc_k, sycl::plus<float>());
+                const float delta = (v_hj - acc_k) * b;
+                const auto q0 = *reinterpret_cast<const sycl::float4*>(qh + i0);
+                const auto q1 = *reinterpret_cast<const sycl::float4*>(qh + i0 + 4u);
+                const float q_reg[8] = {q0.x(), q0.y(), q0.z(), q0.w(), q1.x(), q1.y(), q1.z(), q1.w()};
+                sycl::vec<sycl::half, 8> rh;
+                float acc_q = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const sycl::half rv = static_cast<sycl::half>(r_dec[k] + k_reg[k] * delta);
+                    rh[k] = rv;
+                    const float rf = static_cast<float>(rv);
+                    s_reg[k] = rf;
+                    acc_q += rf * q_reg[k];
+                }
+                *reinterpret_cast<sycl::vec<sycl::half, 8>*>(row_out + i0) = rh;
+                acc_q = sycl::reduce_over_group(sg, acc_q, sycl::plus<float>());
+                if (lane == 0) {
+                    out_rows_batch[static_cast<std::size_t>(m) * val_dim + row] = acc_q * q_scale;
+                }
+            }
+        } else if (S <= 128) {
             float s_reg[8];
             int u = 0;
             for (std::size_t i = lane; i < S; i += SG, ++u) {
@@ -16134,8 +16185,16 @@ void kernel_hc_wu_mix_batch_q4_f16(const std::uint16_t* lo_f16,
                                    std::uint16_t* mixed_f16,
                                    int M, int hc, int embd, int hc_lr) {
     if (M <= 0 || hc <= 0 || embd <= 0 || hc_lr <= 0) return;
+    static const bool hc_fused_m1 = []() {
+        const char* e = bm_getenv_cstr("BATTLEMAGE_HC_FUSED_M1");
+        return e && e[0] == '1';
+    }();
     if (M == 1) {
-        kernel_hc_wu_mix_q4_f16(lo_f16, xn_f32, wu_packed, wu_scales, mixed, mixed_f16, hc, embd, hc_lr);
+        if (hc_fused_m1) {
+            launch_hc_wu_mix_batch_q4_f16<1>(lo_f16, xn_f32, wu_packed, wu_scales, mixed, mixed_f16, 1, hc, embd, hc_lr);
+        } else {
+            kernel_hc_wu_mix_q4_f16(lo_f16, xn_f32, wu_packed, wu_scales, mixed, mixed_f16, hc, embd, hc_lr);
+        }
         return;
     }
     if (M <= 4) {
@@ -16226,6 +16285,23 @@ void kernel_linear_q4_w4a8_argmax_f16(const std::uint16_t* x_f16,
             if (tid == 0) out_ids[row] = sm_i[0];
         });
     });
+}
+
+void kernel_linear_q4_w4a8_top64_f16(const std::uint16_t* x_f16,
+                                     const std::uint32_t* w_packed,
+                                     const std::uint16_t* w_scales,
+                                     float* logits_tmp,
+                                     float* out_vals,
+                                     std::int32_t* out_ids,
+                                     std::size_t M, std::size_t K, std::size_t N) {
+    if (!x_f16 || !w_packed || !w_scales || !logits_tmp || !out_vals || !out_ids ||
+        M == 0 || M > 8 || K == 0 || N == 0) return;
+    if ((K % 32u) == 0u && K >= 128u) {
+        kernel_linear_q4_w4a8_f16_f32(x_f16, w_packed, w_scales, logits_tmp, M, K, N);
+    } else {
+        kernel_linear_q4_f16_f32(x_f16, w_packed, w_scales, nullptr, logits_tmp, M, K, N);
+    }
+    kernel_dflash_top64_f32(logits_tmp, out_vals, out_ids, static_cast<int>(M), N);
 }
 
 // =========================================================================

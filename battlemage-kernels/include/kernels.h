@@ -1151,6 +1151,15 @@ void kernel_linear_q4_w4a8_argmax_f16(const std::uint16_t* x_f16,
                                       std::int32_t* out_ids,
                                       std::size_t M, std::size_t K, std::size_t N);
 
+// ===== v1.1 Phase 4a: W4A8 LM head -> exact global top-64 (516 B/row Zero-D2H packet) =====
+void kernel_linear_q4_w4a8_top64_f16(const std::uint16_t* x_f16,
+                                     const std::uint32_t* w_packed,
+                                     const std::uint16_t* w_scales,
+                                     float* logits_tmp,
+                                     float* out_vals,
+                                     std::int32_t* out_ids,
+                                     std::size_t M, std::size_t K, std::size_t N);
+
 // ===== Stage 4.6: Compact-list QSA top-k + 8-head GQA-shared sparse Q8 FlashAttention =====
 void kernel_qsa_index_topk_list_batch_f32(const float* idx_q_norm, const float* idx_pool_cache,
                                           std::int32_t* sel_groups_out, float* scores_scratch,

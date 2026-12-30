@@ -1673,6 +1673,17 @@ void kernel_qsa_list_to_mask(const std::int32_t* sel_groups, std::uint8_t* keep_
     (void)max_tok; (void)kpool; (void)n_top_cap;
 }
 
+void kernel_linear_q4_w4a8_top64_f16(const std::uint16_t* x_f16,
+                                     const std::uint32_t* w_packed,
+                                     const std::uint16_t* w_scales,
+                                     float* logits_tmp,
+                                     float* out_vals,
+                                     std::int32_t* out_ids,
+                                     std::size_t M, std::size_t K, std::size_t N) {
+    (void)x_f16; (void)w_packed; (void)w_scales; (void)logits_tmp;
+    (void)out_vals; (void)out_ids; (void)M; (void)K; (void)N;
+}
+
 } // namespace battlemage
 
 #endif // BATTLEMAGE_USE_SYCL
