@@ -11,6 +11,7 @@ This page is the honest support matrix for the `v1.0.5` / `experimental` era.
 | **Llama 3.x dense** (e.g. Llama-3.2-1B/3B Q4_0, Llama-3.1-8B Instruct Q4_K_M) | Dense pipeline present and exercised locally | `battlemage.exe --model <gguf>` / `--chat` | **No** — point Battlemage straight at the GGUF |
 | Other dense GGUF architectures (Qwen dense, Gemma, …) | Dense GGUF pipeline is generic Llama/Qwen/Gemma-style, but **only Llama 3.x is exercised today** | Try `battlemage.exe --model <gguf>` | No BowandArrow step; expect to verify tokenizer/chat-template/ops per model |
 | **Mistral Neo — NemoChonk (`NemoChonk-Nano-95B-A7B`, BattleTendency)** | **Parked** | Not supported; archived under [`labs/nemochonk/`](../labs/nemochonk/README.md) | Parked — do not expect it to run |
+| **Muse-Glimmer 1.5 30B** (EXL3 SC-2.5 + official DFlash-2 drafter) | **Active development — separate repo** | Not part of this repository | See **[AdaLEX-dev/Battlemage-Muse](https://github.com/AdaLEX-dev/Battlemage-Muse)** |
 
 ## Qwen4-35B-A3B (`qwen4exp`) — the flagship
 
@@ -81,6 +82,13 @@ The **Mistral Neo / NemoChonk** work (`NemoChonk-Nano-95B-A7B`, `BattleTendency`
 [`labs/nemochonk/`](../labs/nemochonk/README.md). It is not built by the root CMake tree and is not
 supported; the archived plan, parser/CPU reference overlay and CTest wiring remain there for a future session.
 No model conversion or Battlemage kernels for NemoChonk are active in this tree.
+
+## Muse-Glimmer 1.5 30B — separate repository
+
+Muse-Glimmer (`Honkware/Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-2.5bpw` + official DFlash-2
+drafter) is under active development in its own workspace:
+**[AdaLEX-dev/Battlemage-Muse](https://github.com/AdaLEX-dev/Battlemage-Muse)**. It is not built or
+run from this repository; see that repo's README, plan and audit docs for status.
 
 ## Other integration
 

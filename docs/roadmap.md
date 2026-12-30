@@ -27,9 +27,14 @@
 - Live 27-step autonomous coding verification on the Dio Tkinter GUI prompt (`F:\Programming\DioEasterEgg`, commit `5d390c9`, `95`-frame `dio.wav` player + `smoke_test.py` PASS).
 - **Parked:** Longer multi-turn coding/RE transcripts for NemoChonk expert-routing calibration are parked with the NemoChonk work (archived under `labs/nemochonk/`).
 
-## Phase 4 — Parked: NemoChonk / `BattleTendency` (`NemoChonk-Nano-95B-A7B`)
+## Phase 4 — Next flagship / parked work
 
-- **Status:** parked under [`labs/nemochonk/`](../labs/nemochonk/README.md); not built by root CMake and not part of the Qwen4 baseline. Resume only if re-prioritized.
+- **Muse-Glimmer 1.5 30B** is under active development in its own repository:
+  **[AdaLEX-dev/Battlemage-Muse](https://github.com/AdaLEX-dev/Battlemage-Muse)** (not built from
+  this repo). Keep Muse changes there, not in the frozen Qwen4 tree.
+- **Parked:** NemoChonk / `BattleTendency` (`NemoChonk-Nano-95B-A7B`) under
+  [`labs/nemochonk/`](../labs/nemochonk/README.md); not built by root CMake. Resume only if
+  re-prioritized.
 
 ---
 
