@@ -817,6 +817,28 @@ struct Qwen4GpuBackend::Impl {
     double exl3_sp_swi_ms_ = 0.0, exl3_sp_post_ms_ = 0.0, exl3_sp_red_ms_ = 0.0;
     double exl3_sp_tail_ms_ = 0.0, exl3_sp_h2d_ms_ = 0.0;
     std::size_t exl3_sp_layers_ = 0, exl3_sp_strips_ = 0;
+
+    void release_exl3_prefill_scratch() {
+        if (exl3_strip_d_all_f16_.size() == 0 && exl3_pref_xrot_g_.size() == 0 &&
+            exl3_strip_w_f16_.size() == 0) {
+            return;
+        }
+        get_sycl_queue().wait();
+        exl3_pref_xrot_g_ = Buffer();
+        exl3_pref_xrot_u_ = Buffer();
+        exl3_pref_yg_ = Buffer();
+        exl3_pref_yu_ = Buffer();
+        exl3_pref_ard_ = Buffer();
+        exl3_pref_drows_ = Buffer();
+        exl3_pref_asum_g_ = Buffer();
+        exl3_pref_asum_u_ = Buffer();
+        exl3_pref_asum_d_ = Buffer();
+        exl3_strip_d_all_f16_ = Buffer();
+        exl3_strip_w_f16_ = Buffer();
+        exl3_pref_row_tok_ = Buffer();
+        exl3_pref_row_ex_ = Buffer();
+        exl3_pref_blocks_ = Buffer();
+    }
     double expert_q4_hot_frac = 0.50;
     std::vector<LayerSlots> layer_slots;
     std::unique_ptr<Buffer> raw_arena;   // now BMG-Q4 expert arena
@@ -4447,6 +4469,8 @@ struct Qwen4GpuBackend::Impl {
         std::size_t kv_cap_tok = 0;
         std::unique_ptr<Buffer> idx_scores; // scratch for top-k block scores
         std::size_t idx_scores_cap = 0;
+        Buffer sel_groups_dev;              // [8 * n_top_cap] int32 for graph-safe sparse-list decode/verify
+        std::size_t sel_groups_cap = 0;
         // Device copies of norm weights (for graph replay).
         std::unique_ptr<Buffer> idx_k_norm_dev, idx_q_norm_dev_w, attn_q_norm_dev, attn_k_norm_dev;
         bool resolved = false;
@@ -4693,6 +4717,9 @@ struct Qwen4GpuBackend::Impl {
     // ---- v0.9.7/0.9.8 Chunked Prefill device buffers + diagnostics ----
     bool prefill_enabled = true;
     bool qsa_kv_q8 = true;
+    bool qsa_sparse_decode = true;
+    bool qsa_idx_fp16 = true;
+    bool qsa_tile8_union = true;
     bool pre_prof = false;
     double pre_prof_wall_ms = 0.0;
     double pre_prof_emb_ms = 0.0, pre_prof_ple_ms = 0.0, pre_prof_ple_rows_ms = 0.0;
@@ -6873,6 +6900,12 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
     }
     im.qsa_kv_q8 = true;
     if (const char* e = bm_getenv_cstr("BATTLEMAGE_QSA_KV_Q8")) im.qsa_kv_q8 = (e[0] != '0');
+    im.qsa_sparse_decode = true;
+    if (const char* e = bm_getenv_cstr("BATTLEMAGE_QSA_SPARSE_DECODE")) im.qsa_sparse_decode = (e[0] != '0');
+    im.qsa_idx_fp16 = im.qsa_sparse_decode && im.qsa_kv_q8;
+    if (const char* e = bm_getenv_cstr("BATTLEMAGE_QSA_IDX_FP16")) im.qsa_idx_fp16 = (e[0] != '0') && im.qsa_sparse_decode && im.qsa_kv_q8;
+    im.qsa_tile8_union = false;
+    if (const char* e = bm_getenv_cstr("BATTLEMAGE_QSA_TILE8_UNION")) im.qsa_tile8_union = (e[0] == '1');
     im.expert_budget = expert_cache_mb * 1024ull * 1024ull;
     const char* ram_env = bm_getenv_cstr("BATTLEMAGE_RAM_CACHE_MB");
     const bool ram_env_set = (ram_env && std::atol(ram_env) > 0);
@@ -7633,6 +7666,10 @@ bool Qwen4GpuBackend::init(const Model* model, std::size_t expert_cache_mb, bool
     im.prefill_enabled = true;
     im.pre_prof = false;
     if (const char* e = bm_getenv_cstr("BATTLEMAGE_QSA_KV_Q8")) im.qsa_kv_q8 = (e[0] != '0');
+    if (const char* e = bm_getenv_cstr("BATTLEMAGE_QSA_SPARSE_DECODE")) im.qsa_sparse_decode = (e[0] != '0');
+    if (const char* e = bm_getenv_cstr("BATTLEMAGE_QSA_IDX_FP16")) im.qsa_idx_fp16 = (e[0] != '0') && im.qsa_sparse_decode && im.qsa_kv_q8;
+    else im.qsa_idx_fp16 = im.qsa_idx_fp16 && im.qsa_sparse_decode && im.qsa_kv_q8;
+    if (const char* e = bm_getenv_cstr("BATTLEMAGE_QSA_TILE8_UNION")) im.qsa_tile8_union = (e[0] == '1');
     if (const char* e = bm_getenv_cstr("BATTLEMAGE_V095_PREFILL")) im.prefill_enabled = (e[0] != '0');
     if (const char* e = bm_getenv_cstr("BATTLEMAGE_PREFILL_PROFILE")) im.pre_prof = (e[0] == '1');
     if (const char* e = bm_getenv_cstr("BATTLEMAGE_V095_MOE")) im.dbg_disable_moe_gpu = (e[0] == '0');
@@ -7758,13 +7795,14 @@ bool Qwen4GpuBackend::qsa_full_dev_step(int il, std::int64_t pos, const float* h
                 mut_qs.idx_raw_cap_tok = ring_tok;
             }
 
-            auto new_pool = std::make_unique<Buffer>(need_blk * static_cast<std::size_t>(idx_dim) * sizeof(float));
+            const std::size_t ip_eb = im.qsa_idx_fp16 ? sizeof(std::uint16_t) : sizeof(float);
+            auto new_pool = std::make_unique<Buffer>(need_blk * static_cast<std::size_t>(idx_dim) * ip_eb);
             if (mut_qs.idx_pool && mut_qs.idx_pool_cap_blk > 0 && pos > 0) {
                 const std::size_t old_blk = static_cast<std::size_t>(pos) / kp_sz;
                 const std::size_t cp_blk = std::min<std::size_t>(old_blk, mut_qs.idx_pool_cap_blk);
                 if (cp_blk > 0) {
                     get_sycl_queue().memcpy(new_pool->data(), mut_qs.idx_pool->data(),
-                                            cp_blk * static_cast<std::size_t>(idx_dim) * sizeof(float)).wait();
+                                            cp_blk * static_cast<std::size_t>(idx_dim) * ip_eb).wait();
                 }
             }
             mut_qs.idx_pool = std::move(new_pool);
@@ -7773,6 +7811,11 @@ bool Qwen4GpuBackend::qsa_full_dev_step(int il, std::int64_t pos, const float* h
             if (!mut_qs.idx_scores || mut_qs.idx_scores_cap < need_blk) {
                 mut_qs.idx_scores = std::make_unique<Buffer>(need_blk * sizeof(float));
                 mut_qs.idx_scores_cap = need_blk;
+            }
+            const std::size_t need_sg = 8u * static_cast<std::size_t>(std::max(1, top_k / std::max(kpool, 1)));
+            if (mut_qs.sel_groups_cap < need_sg) {
+                mut_qs.sel_groups_dev = Buffer(need_sg * sizeof(std::int32_t));
+                mut_qs.sel_groups_cap = need_sg;
             }
         }
         mut_qs.keep_mask_dev = Buffer(cap);
@@ -7882,32 +7925,68 @@ bool Qwen4GpuBackend::qsa_full_dev_step(int il, std::int64_t pos, const float* h
     // QSA prep/norm/imrope + indexer/top-k + attention + wo + HC combine, all on GPU.
     const std::int64_t* pdev = im.graph_recording ? im.pos_pinned.data() : nullptr;
     const std::size_t pos_arg = im.graph_recording ? 0u : static_cast<std::size_t>(pos);
+    const bool use_sparse_dec = do_idx && im.qsa_sparse_decode && im.qsa_kv_q8 &&
+                                mut_qs.k_code && mut_qs.v_code &&
+                                hd <= 256 && (n_heads / n_kv) <= 8;
+    const int n_top_cap_step = std::max(1, top_k / std::max(kpool, 1));
+    if (use_sparse_dec && mut_qs.sel_groups_cap < static_cast<std::size_t>(n_top_cap_step) * 8u) {
+        if (im.graph_recording) return false;
+        mut_qs.sel_groups_dev = Buffer(static_cast<std::size_t>(n_top_cap_step) * 8u * sizeof(std::int32_t));
+        mut_qs.sel_groups_cap = static_cast<std::size_t>(n_top_cap_step) * 8u;
+    }
     if (do_idx) {
         double t0 = 0.0;
         if (do_prof) { get_sycl_queue().wait(); t0 = subprof_now_ms(); }
-        kernel_qsa_prep_norm_f32(
-            pd + off_ik, static_cast<float*>(mut_qs.idx_raw->data()),
-            pd + off_iq, static_cast<float*>(mut_qs.idx_q_norm_dev.data()),
-            pd + off_q, static_cast<float*>(mut_qs.qnorm_dev.data()),
-            static_cast<float*>(mut_qs.gate_q_dev.data()),
-            pd + off_k, static_cast<float*>(mut_qs.knorm_dev.data()),
-            static_cast<const float*>(mut_qs.idx_k_norm_dev->data()),
-            static_cast<const float*>(mut_qs.idx_q_norm_dev_w->data()),
-            static_cast<const float*>(mut_qs.attn_q_norm_dev->data()),
-            static_cast<const float*>(mut_qs.attn_k_norm_dev->data()),
-            static_cast<float*>(mut_qs.idx_pool->data()),
-            pos_arg, n_heads, n_kv, hd,
-            idx_h, idx_dim, kpool, rope_dim, rope_theta, eps, pdev,
-            mut_qs.idx_raw_cap_tok);
+        if (im.qsa_idx_fp16) {
+            kernel_qsa_prep_norm_pool_f16(
+                pd + off_ik, static_cast<float*>(mut_qs.idx_raw->data()),
+                pd + off_iq, static_cast<float*>(mut_qs.idx_q_norm_dev.data()),
+                pd + off_q, static_cast<float*>(mut_qs.qnorm_dev.data()),
+                static_cast<float*>(mut_qs.gate_q_dev.data()),
+                pd + off_k, static_cast<float*>(mut_qs.knorm_dev.data()),
+                static_cast<const float*>(mut_qs.idx_k_norm_dev->data()),
+                static_cast<const float*>(mut_qs.idx_q_norm_dev_w->data()),
+                static_cast<const float*>(mut_qs.attn_q_norm_dev->data()),
+                static_cast<const float*>(mut_qs.attn_k_norm_dev->data()),
+                static_cast<std::uint16_t*>(mut_qs.idx_pool->data()),
+                pos_arg, n_heads, n_kv, hd,
+                idx_h, idx_dim, kpool, rope_dim, rope_theta, eps, pdev,
+                mut_qs.idx_raw_cap_tok);
+        } else {
+            kernel_qsa_prep_norm_f32(
+                pd + off_ik, static_cast<float*>(mut_qs.idx_raw->data()),
+                pd + off_iq, static_cast<float*>(mut_qs.idx_q_norm_dev.data()),
+                pd + off_q, static_cast<float*>(mut_qs.qnorm_dev.data()),
+                static_cast<float*>(mut_qs.gate_q_dev.data()),
+                pd + off_k, static_cast<float*>(mut_qs.knorm_dev.data()),
+                static_cast<const float*>(mut_qs.idx_k_norm_dev->data()),
+                static_cast<const float*>(mut_qs.idx_q_norm_dev_w->data()),
+                static_cast<const float*>(mut_qs.attn_q_norm_dev->data()),
+                static_cast<const float*>(mut_qs.attn_k_norm_dev->data()),
+                static_cast<float*>(mut_qs.idx_pool->data()),
+                pos_arg, n_heads, n_kv, hd,
+                idx_h, idx_dim, kpool, rope_dim, rope_theta, eps, pdev,
+                mut_qs.idx_raw_cap_tok);
+        }
         if (do_prof) { get_sycl_queue().wait(); im.subprof.qsa_prep_norm_ms += subprof_now_ms() - t0; t0 = subprof_now_ms(); }
-        kernel_qsa_index_topk_mask_f32(
-            static_cast<const float*>(mut_qs.idx_q_norm_dev.data()),
-            static_cast<const float*>(mut_qs.idx_pool->data()),
-            static_cast<std::uint8_t*>(mut_qs.keep_mask_dev.data()),
-            static_cast<float*>(mut_qs.idx_scores->data()),
-            pos_arg,
-            pdev ? mut_qs.mask_cap : total_tok,
-            idx_h, idx_dim, kpool, top_k, pdev);
+        if (use_sparse_dec) {
+            kernel_qsa_index_topk_list_ex(
+                static_cast<const float*>(mut_qs.idx_q_norm_dev.data()),
+                mut_qs.idx_pool->data(), im.qsa_idx_fp16,
+                static_cast<std::int32_t*>(mut_qs.sel_groups_dev.data()),
+                static_cast<float*>(mut_qs.idx_scores->data()),
+                1, pos_arg, mut_qs.idx_pool_cap_blk,
+                idx_h, idx_dim, kpool, top_k, n_top_cap_step, pdev);
+        } else {
+            kernel_qsa_index_topk_mask_f32(
+                static_cast<const float*>(mut_qs.idx_q_norm_dev.data()),
+                static_cast<const float*>(mut_qs.idx_pool->data()),
+                static_cast<std::uint8_t*>(mut_qs.keep_mask_dev.data()),
+                static_cast<float*>(mut_qs.idx_scores->data()),
+                pos_arg,
+                pdev ? mut_qs.mask_cap : total_tok,
+                idx_h, idx_dim, kpool, top_k, pdev);
+        }
         if (do_prof) { get_sycl_queue().wait(); im.subprof.qsa_indexer_topk_ms += subprof_now_ms() - t0; }
     } else {
         double t0 = 0.0;
@@ -7928,7 +8007,21 @@ bool Qwen4GpuBackend::qsa_full_dev_step(int il, std::int64_t pos, const float* h
     {
         double t0 = 0.0;
         if (do_prof) { get_sycl_queue().wait(); t0 = subprof_now_ms(); }
-        if (im.qsa_kv_q8 && mut_qs.k_code && mut_qs.v_code) {
+        if (use_sparse_dec) {
+            kernel_qsa_attention_sparse_list_flash_q8(
+                static_cast<std::int8_t*>(mut_qs.k_code->data()),
+                static_cast<std::int8_t*>(mut_qs.v_code->data()),
+                static_cast<std::uint16_t*>(mut_qs.k_scale->data()),
+                static_cast<std::uint16_t*>(mut_qs.v_scale->data()),
+                mut_qs.kv_cap_tok,
+                static_cast<const float*>(mut_qs.qnorm_dev.data()),
+                static_cast<const float*>(mut_qs.knorm_dev.data()),
+                pd + off_v,
+                static_cast<const float*>(mut_qs.gate_q_dev.data()),
+                static_cast<const std::int32_t*>(mut_qs.sel_groups_dev.data()),
+                static_cast<std::uint16_t*>(im.qsa_gated_f16.data()),
+                1, pos_arg, n_heads, n_kv, hd, kpool, n_top_cap_step, pdev);
+        } else if (im.qsa_kv_q8 && mut_qs.k_code && mut_qs.v_code) {
             kernel_qsa_attention_step_q8(
                 static_cast<std::int8_t*>(mut_qs.k_code->data()),
                 static_cast<std::int8_t*>(mut_qs.v_code->data()),
@@ -8080,6 +8173,7 @@ bool Qwen4GpuBackend::is_expert_resident(int il, int ex) const {
 bool Qwen4GpuBackend::begin_token_res_hc(const float* emb, int hc, int embd) {
     if (!emb || hc <= 0 || embd <= 0) return false;
     Impl& im = *impl_;
+    if (!im.graph_recording) im.release_exl3_prefill_scratch();
     im.ensure_hc_buffers(hc, embd, 0, 0);
     if (im.graph_recording) {
         kernel_hc_broadcast_from_host(im.emb_host.data(),
@@ -11120,13 +11214,14 @@ bool Qwen4GpuBackend::prefill_chunk_qsa(int il, std::int64_t pos0, int M,
             mut_qs.idx_raw = std::make_unique<Buffer>(ring_tok * static_cast<std::size_t>(std::max(idx_dim, 1)) * sizeof(float));
             mut_qs.idx_raw_cap_tok = ring_tok;
         }
-        auto new_pool = std::make_unique<Buffer>(need_blk * static_cast<std::size_t>(std::max(idx_dim, 1)) * sizeof(float));
+        const std::size_t ip_eb = im.qsa_idx_fp16 ? sizeof(std::uint16_t) : sizeof(float);
+        auto new_pool = std::make_unique<Buffer>(need_blk * static_cast<std::size_t>(std::max(idx_dim, 1)) * ip_eb);
         const std::size_t ng = (static_cast<std::size_t>(hd) + 63u) / 64u;
         const std::size_t scale_per_tok = static_cast<std::size_t>(std::max(n_kv, 1)) * std::max<std::size_t>(ng, 1);
         std::unique_ptr<Buffer> new_k, new_v, new_kc, new_vc, new_ks, new_vs;
         if (mut_qs.idx_pool && mut_qs.idx_pool_cap_blk > 0 && pos0 > 0) {
             const std::size_t cp_blk = std::min<std::size_t>(static_cast<std::size_t>(pos0) / kp_sz, mut_qs.idx_pool_cap_blk);
-            if (cp_blk > 0) q.memcpy(new_pool->data(), mut_qs.idx_pool->data(), cp_blk * static_cast<std::size_t>(idx_dim) * sizeof(float));
+            if (cp_blk > 0) q.memcpy(new_pool->data(), mut_qs.idx_pool->data(), cp_blk * static_cast<std::size_t>(idx_dim) * ip_eb);
         }
         if (im.qsa_kv_q8) {
             new_kc = std::make_unique<Buffer>(cap * kv_dim * sizeof(std::int8_t));
@@ -11203,12 +11298,21 @@ bool Qwen4GpuBackend::prefill_chunk_qsa(int il, std::int64_t pos0, int M,
                                 static_cast<float*>(mut_qs.idx_raw->data()),
                                 M, static_cast<std::size_t>(pos0), idx_dim,
                                 mut_qs.idx_raw_cap_tok);
-        kernel_qsa_pool_batch_f32(static_cast<const float*>(mut_qs.idx_raw->data()),
-                                  static_cast<float*>(mut_qs.idx_pool->data()),
-                                  static_cast<const float*>(mut_qs.idx_k_norm_dev->data()),
-                                  static_cast<std::size_t>(pos0), M, idx_dim, kpool,
-                                  rope_dim, rope_theta, eps,
-                                  mut_qs.idx_raw_cap_tok);
+        if (im.qsa_idx_fp16) {
+            kernel_qsa_pool_batch_pool_f16(static_cast<const float*>(mut_qs.idx_raw->data()),
+                                           static_cast<std::uint16_t*>(mut_qs.idx_pool->data()),
+                                           static_cast<const float*>(mut_qs.idx_k_norm_dev->data()),
+                                           static_cast<std::size_t>(pos0), M, idx_dim, kpool,
+                                           rope_dim, rope_theta, eps,
+                                           mut_qs.idx_raw_cap_tok);
+        } else {
+            kernel_qsa_pool_batch_f32(static_cast<const float*>(mut_qs.idx_raw->data()),
+                                      static_cast<float*>(mut_qs.idx_pool->data()),
+                                      static_cast<const float*>(mut_qs.idx_k_norm_dev->data()),
+                                      static_cast<std::size_t>(pos0), M, idx_dim, kpool,
+                                      rope_dim, rope_theta, eps,
+                                      mut_qs.idx_raw_cap_tok);
+        }
         if (im.pre_prof) { q.wait(); const double tn = subprof_now_ms(); im.pre_prof_qsa_proj_idx_ms += tn - tq0; tq0 = tn; }
     }
     {
@@ -11275,26 +11379,42 @@ bool Qwen4GpuBackend::prefill_chunk_qsa(int il, std::int64_t pos0, int M,
             if (im.pre_qsa_sel_groups.size() < smc * static_cast<std::size_t>(n_top_cap) * sizeof(std::int32_t)) {
                 im.pre_qsa_sel_groups = Buffer(smc * static_cast<std::size_t>(n_top_cap) * sizeof(std::int32_t));
             }
-            kernel_qsa_index_topk_list_batch_f32(
+            kernel_qsa_index_topk_list_ex(
                 static_cast<const float*>(im.pre_qsa_idx_q_norm.data()) + static_cast<std::size_t>(s0) * idx_q_stride,
-                static_cast<const float*>(mut_qs.idx_pool->data()),
+                mut_qs.idx_pool->data(), im.qsa_idx_fp16,
                 static_cast<std::int32_t*>(im.pre_qsa_sel_groups.data()),
                 static_cast<float*>(im.pre_qsa_scores.data()),
-                sm, spos, max_pool, idx_h, idx_dim, kpool, top_k, n_top_cap);
+                sm, spos, max_pool, idx_h, idx_dim, kpool, top_k, n_top_cap, nullptr);
             if (im.pre_prof) { q.wait(); const double tn = subprof_now_ms(); im.pre_prof_qsa_topk_ms += tn - tq0; tq0 = tn; }
-            kernel_qsa_attention_sparse_list_q8(
-                static_cast<std::int8_t*>(mut_qs.k_code->data()),
-                static_cast<std::int8_t*>(mut_qs.v_code->data()),
-                static_cast<std::uint16_t*>(mut_qs.k_scale->data()),
-                static_cast<std::uint16_t*>(mut_qs.v_scale->data()),
-                mut_qs.kv_cap_tok,
-                static_cast<const float*>(im.pre_qsa_qnorm.data()) + static_cast<std::size_t>(s0) * hd_f,
-                static_cast<const float*>(im.pre_qsa_knorm.data()) + static_cast<std::size_t>(s0) * kv_dim,
-                static_cast<const float*>(im.pre_qsa_vcur.data()) + static_cast<std::size_t>(s0) * kv_dim,
-                static_cast<const float*>(im.pre_qsa_gate_q.data()) + static_cast<std::size_t>(s0) * hd_f,
-                static_cast<const std::int32_t*>(im.pre_qsa_sel_groups.data()),
-                static_cast<std::uint16_t*>(im.pre_qsa_gated_f16.data()) + static_cast<std::size_t>(s0) * hd_f,
-                sm, spos, n_heads, n_kv, hd, kpool, n_top_cap);
+            if (im.qsa_tile8_union && max_pool <= 32768u && kpool <= 8) {
+                kernel_qsa_attention_sparse_list_tile8_q8(
+                    static_cast<std::int8_t*>(mut_qs.k_code->data()),
+                    static_cast<std::int8_t*>(mut_qs.v_code->data()),
+                    static_cast<std::uint16_t*>(mut_qs.k_scale->data()),
+                    static_cast<std::uint16_t*>(mut_qs.v_scale->data()),
+                    mut_qs.kv_cap_tok,
+                    static_cast<const float*>(im.pre_qsa_qnorm.data()) + static_cast<std::size_t>(s0) * hd_f,
+                    static_cast<const float*>(im.pre_qsa_knorm.data()) + static_cast<std::size_t>(s0) * kv_dim,
+                    static_cast<const float*>(im.pre_qsa_vcur.data()) + static_cast<std::size_t>(s0) * kv_dim,
+                    static_cast<const float*>(im.pre_qsa_gate_q.data()) + static_cast<std::size_t>(s0) * hd_f,
+                    static_cast<const std::int32_t*>(im.pre_qsa_sel_groups.data()),
+                    static_cast<std::uint16_t*>(im.pre_qsa_gated_f16.data()) + static_cast<std::size_t>(s0) * hd_f,
+                    sm, spos, n_heads, n_kv, hd, kpool, n_top_cap, max_pool);
+            } else {
+                kernel_qsa_attention_sparse_list_q8(
+                    static_cast<std::int8_t*>(mut_qs.k_code->data()),
+                    static_cast<std::int8_t*>(mut_qs.v_code->data()),
+                    static_cast<std::uint16_t*>(mut_qs.k_scale->data()),
+                    static_cast<std::uint16_t*>(mut_qs.v_scale->data()),
+                    mut_qs.kv_cap_tok,
+                    static_cast<const float*>(im.pre_qsa_qnorm.data()) + static_cast<std::size_t>(s0) * hd_f,
+                    static_cast<const float*>(im.pre_qsa_knorm.data()) + static_cast<std::size_t>(s0) * kv_dim,
+                    static_cast<const float*>(im.pre_qsa_vcur.data()) + static_cast<std::size_t>(s0) * kv_dim,
+                    static_cast<const float*>(im.pre_qsa_gate_q.data()) + static_cast<std::size_t>(s0) * hd_f,
+                    static_cast<const std::int32_t*>(im.pre_qsa_sel_groups.data()),
+                    static_cast<std::uint16_t*>(im.pre_qsa_gated_f16.data()) + static_cast<std::size_t>(s0) * hd_f,
+                    sm, spos, n_heads, n_kv, hd, kpool, n_top_cap);
+            }
             if (im.pre_prof) { q.wait(); const double tn = subprof_now_ms(); im.pre_prof_qsa_attn_ms += tn - tq0; tq0 = tn; }
             continue;
         }
@@ -11307,12 +11427,28 @@ bool Qwen4GpuBackend::prefill_chunk_qsa(int il, std::int64_t pos0, int M,
             if (im.pre_qsa_mask.size() < smc * max_tok) {
                 im.pre_qsa_mask = Buffer(smc * max_tok);
             }
-            kernel_qsa_index_topk_mask_batch_f32(
-                static_cast<const float*>(im.pre_qsa_idx_q_norm.data()) + static_cast<std::size_t>(s0) * idx_q_stride,
-                static_cast<const float*>(mut_qs.idx_pool->data()),
-                static_cast<std::uint8_t*>(im.pre_qsa_mask.data()),
-                static_cast<float*>(im.pre_qsa_scores.data()),
-                sm, spos, max_tok, max_pool, idx_h, idx_dim, kpool, top_k);
+            if (im.qsa_idx_fp16) {
+                if (im.pre_qsa_sel_groups.size() < smc * static_cast<std::size_t>(n_top_cap) * sizeof(std::int32_t)) {
+                    im.pre_qsa_sel_groups = Buffer(smc * static_cast<std::size_t>(n_top_cap) * sizeof(std::int32_t));
+                }
+                kernel_qsa_index_topk_list_ex(
+                    static_cast<const float*>(im.pre_qsa_idx_q_norm.data()) + static_cast<std::size_t>(s0) * idx_q_stride,
+                    mut_qs.idx_pool->data(), true,
+                    static_cast<std::int32_t*>(im.pre_qsa_sel_groups.data()),
+                    static_cast<float*>(im.pre_qsa_scores.data()),
+                    sm, spos, max_pool, idx_h, idx_dim, kpool, top_k, n_top_cap, nullptr);
+                kernel_qsa_list_to_mask(
+                    static_cast<const std::int32_t*>(im.pre_qsa_sel_groups.data()),
+                    static_cast<std::uint8_t*>(im.pre_qsa_mask.data()),
+                    sm, spos, max_tok, kpool, n_top_cap);
+            } else {
+                kernel_qsa_index_topk_mask_batch_f32(
+                    static_cast<const float*>(im.pre_qsa_idx_q_norm.data()) + static_cast<std::size_t>(s0) * idx_q_stride,
+                    static_cast<const float*>(mut_qs.idx_pool->data()),
+                    static_cast<std::uint8_t*>(im.pre_qsa_mask.data()),
+                    static_cast<float*>(im.pre_qsa_scores.data()),
+                    sm, spos, max_tok, max_pool, idx_h, idx_dim, kpool, top_k);
+            }
             if (im.pre_prof) { q.wait(); const double tn = subprof_now_ms(); im.pre_prof_qsa_topk_ms += tn - tq0; tq0 = tn; }
         }
         if (im.qsa_kv_q8 && mut_qs.k_code && mut_qs.v_code && mut_qs.k_scale && mut_qs.v_scale) {
@@ -12580,14 +12716,17 @@ bool Qwen4GpuBackend::prefill_full_layer_moe(int il, int N, const float* hc_ffn_
     }();
     if (im.exl3_active && im.exl3_wpack_active && exl3_fused32_on) {
         const double t_b0 = im.pre_prof ? subprof_now_ms() : 0.0;
-        static const std::size_t max_batch_rows = []() -> std::size_t {
+        static const int forced_batch_rows = []() {
             const char* e = bm_getenv_cstr("BATTLEMAGE_EXL3_PREF_BATCH_ROWS");
             if (e && *e) {
                 const int v = std::atoi(e);
-                if (v >= 256) return static_cast<std::size_t>(v);
+                if (v >= 256) return v;
             }
-            return 8192u;
+            return 0;
         }();
+        const std::size_t max_batch_rows = (forced_batch_rows > 0)
+            ? static_cast<std::size_t>(forced_batch_rows)
+            : ((N <= 2048) ? 2048u : 8192u);
         static const bool strip_prof = []() {
             const char* e = bm_getenv_cstr("BATTLEMAGE_EXL3_STRIP_PROF");
             return e && e[0] == '1';
@@ -14750,6 +14889,7 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
                                          std::vector<std::int32_t>& out_argmax,
                                          std::vector<float>* out_logits) {
     Impl& im = *impl_;
+    if (!im.graph_recording) im.release_exl3_prefill_scratch();
     const int M = static_cast<int>(tokens.size());
     if (!im.model || M <= 0 || M > 8 || pos0 < 0) return false;
     const auto& cfg = im.model->qwen4_config();
@@ -14949,10 +15089,11 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
                     mut_qs.idx_raw = std::make_unique<Buffer>(ring_tok * static_cast<std::size_t>(std::max(idx_dim, 1)) * sizeof(float));
                     mut_qs.idx_raw_cap_tok = ring_tok;
                 }
-                auto new_pool = std::make_unique<Buffer>(need_blk * static_cast<std::size_t>(std::max(idx_dim, 1)) * sizeof(float));
+                const std::size_t ip_eb = im.qsa_idx_fp16 ? sizeof(std::uint16_t) : sizeof(float);
+                auto new_pool = std::make_unique<Buffer>(need_blk * static_cast<std::size_t>(std::max(idx_dim, 1)) * ip_eb);
                 if (mut_qs.idx_pool && mut_qs.idx_pool_cap_blk > 0 && pos0 > 0) {
                     const std::size_t cp_blk = std::min<std::size_t>(static_cast<std::size_t>(pos0) / kp_sz, mut_qs.idx_pool_cap_blk);
-                    if (cp_blk > 0) q.memcpy(new_pool->data(), mut_qs.idx_pool->data(), cp_blk * static_cast<std::size_t>(idx_dim) * sizeof(float));
+                    if (cp_blk > 0) q.memcpy(new_pool->data(), mut_qs.idx_pool->data(), cp_blk * static_cast<std::size_t>(idx_dim) * ip_eb);
                 }
                 const std::size_t ng = (static_cast<std::size_t>(hd) + 63u) / 64u;
                 const std::size_t sc_pt = static_cast<std::size_t>(std::max(n_kv, 1)) * std::max<std::size_t>(ng, 1);
@@ -14992,6 +15133,11 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
                 if (do_idx && (!mut_qs.idx_scores || mut_qs.idx_scores_cap < need_blk)) {
                     mut_qs.idx_scores = std::make_unique<Buffer>(need_blk * sizeof(float));
                     mut_qs.idx_scores_cap = need_blk;
+                }
+                const std::size_t need_sg = 8u * static_cast<std::size_t>(std::max(1, top_k / std::max(kpool, 1)));
+                if (do_idx && mut_qs.sel_groups_cap < need_sg) {
+                    mut_qs.sel_groups_dev = Buffer(need_sg * sizeof(std::int32_t));
+                    mut_qs.sel_groups_cap = need_sg;
                 }
                 im.clear_graphs();
             }
@@ -15306,12 +15452,21 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
                                             static_cast<float*>(mut_qs.idx_raw->data()),
                                             M, static_cast<std::size_t>(pos0), idx_dim,
                                             mut_qs.idx_raw_cap_tok, pos_dev_arg);
-                    kernel_qsa_pool_batch_f32(static_cast<const float*>(mut_qs.idx_raw->data()),
-                                              static_cast<float*>(mut_qs.idx_pool->data()),
-                                              static_cast<const float*>(mut_qs.idx_k_norm_dev->data()),
-                                              static_cast<std::size_t>(pos0), M, idx_dim, kpool,
-                                              rope_dim, rope_theta, eps,
-                                              mut_qs.idx_raw_cap_tok, pos_dev_arg);
+                    if (im.qsa_idx_fp16) {
+                        kernel_qsa_pool_batch_pool_f16(static_cast<const float*>(mut_qs.idx_raw->data()),
+                                                       static_cast<std::uint16_t*>(mut_qs.idx_pool->data()),
+                                                       static_cast<const float*>(mut_qs.idx_k_norm_dev->data()),
+                                                       static_cast<std::size_t>(pos0), M, idx_dim, kpool,
+                                                       rope_dim, rope_theta, eps,
+                                                       mut_qs.idx_raw_cap_tok, pos_dev_arg);
+                    } else {
+                        kernel_qsa_pool_batch_f32(static_cast<const float*>(mut_qs.idx_raw->data()),
+                                                  static_cast<float*>(mut_qs.idx_pool->data()),
+                                                  static_cast<const float*>(mut_qs.idx_k_norm_dev->data()),
+                                                  static_cast<std::size_t>(pos0), M, idx_dim, kpool,
+                                                  rope_dim, rope_theta, eps,
+                                                  mut_qs.idx_raw_cap_tok, pos_dev_arg);
+                    }
                 }
                 qsa_lin(mut_qs.wq, im.pre_qsa_qgate);
                 qsa_lin(mut_qs.wk, im.pre_qsa_kcur);
@@ -15331,19 +15486,20 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
                     do_idx ? idx_h : 0, idx_dim, rope_dim, rope_theta, eps, pos_dev_arg);
                 const bool need_topk = do_idx && (static_cast<int>(total_tok) > top_k ||
                                                   (graph_mode && static_cast<int>(mut_qs.kv_cap_tok) > top_k));
-                if (need_topk) {
-                    const std::size_t max_tok = mut_qs.kv_cap_tok;
+                const bool use_sparse_ver = need_topk && im.qsa_sparse_decode && im.qsa_kv_q8 &&
+                                            mut_qs.k_code && mut_qs.v_code &&
+                                            hd <= 256 && (n_heads / n_kv) <= 8 && M <= 8;
+                if (use_sparse_ver) {
+                    const int n_top_cap_v = std::max(1, top_k / std::max(kpool, 1));
                     const std::size_t max_pool = mut_qs.idx_pool_cap_blk;
-                    kernel_qsa_index_topk_mask_batch_f32(
+                    kernel_qsa_index_topk_list_ex(
                         static_cast<const float*>(im.pre_qsa_idx_q_norm.data()),
-                        static_cast<const float*>(mut_qs.idx_pool->data()),
-                        static_cast<std::uint8_t*>(im.pre_qsa_mask.data()),
+                        mut_qs.idx_pool->data(), im.qsa_idx_fp16,
+                        static_cast<std::int32_t*>(mut_qs.sel_groups_dev.data()),
                         static_cast<float*>(im.pre_qsa_scores.data()),
-                        M, static_cast<std::size_t>(pos0), max_tok, max_pool,
-                        idx_h, idx_dim, kpool, top_k, pos_dev_arg);
-                }
-                if (im.qsa_kv_q8 && mut_qs.k_code && mut_qs.v_code && mut_qs.k_scale && mut_qs.v_scale) {
-                    kernel_qsa_attention_batch_q8(
+                        M, static_cast<std::size_t>(pos0), max_pool,
+                        idx_h, idx_dim, kpool, top_k, n_top_cap_v, pos_dev_arg);
+                    kernel_qsa_attention_sparse_list_flash_q8(
                         static_cast<std::int8_t*>(mut_qs.k_code->data()),
                         static_cast<std::int8_t*>(mut_qs.v_code->data()),
                         static_cast<std::uint16_t*>(mut_qs.k_scale->data()),
@@ -15353,21 +15509,49 @@ bool Qwen4GpuBackend::verify_trunk_batch(const std::vector<std::int32_t>& tokens
                         static_cast<const float*>(im.pre_qsa_knorm.data()),
                         static_cast<const float*>(im.pre_qsa_vcur.data()),
                         static_cast<const float*>(im.pre_qsa_gate_q.data()),
-                        need_topk ? static_cast<const std::uint8_t*>(im.pre_qsa_mask.data()) : nullptr,
+                        static_cast<const std::int32_t*>(mut_qs.sel_groups_dev.data()),
                         static_cast<std::uint16_t*>(im.pre_qsa_gated_f16.data()),
-                        M, static_cast<std::size_t>(pos0), n_heads, n_kv, hd, pos_dev_arg);
+                        M, static_cast<std::size_t>(pos0), n_heads, n_kv, hd,
+                        kpool, n_top_cap_v, pos_dev_arg);
                 } else {
-                    kernel_qsa_attention_batch_f32(
-                        static_cast<float*>(mut_qs.k_cache->data()),
-                        static_cast<float*>(mut_qs.v_cache->data()),
-                        mut_qs.kv_cap_tok,
-                        static_cast<const float*>(im.pre_qsa_qnorm.data()),
-                        static_cast<const float*>(im.pre_qsa_knorm.data()),
-                        static_cast<const float*>(im.pre_qsa_vcur.data()),
-                        static_cast<const float*>(im.pre_qsa_gate_q.data()),
-                        need_topk ? static_cast<const std::uint8_t*>(im.pre_qsa_mask.data()) : nullptr,
-                        static_cast<std::uint16_t*>(im.pre_qsa_gated_f16.data()),
-                        M, static_cast<std::size_t>(pos0), n_heads, n_kv, hd, pos_dev_arg);
+                    if (need_topk) {
+                        const std::size_t max_tok = mut_qs.kv_cap_tok;
+                        const std::size_t max_pool = mut_qs.idx_pool_cap_blk;
+                        kernel_qsa_index_topk_mask_batch_f32(
+                            static_cast<const float*>(im.pre_qsa_idx_q_norm.data()),
+                            static_cast<const float*>(mut_qs.idx_pool->data()),
+                            static_cast<std::uint8_t*>(im.pre_qsa_mask.data()),
+                            static_cast<float*>(im.pre_qsa_scores.data()),
+                            M, static_cast<std::size_t>(pos0), max_tok, max_pool,
+                            idx_h, idx_dim, kpool, top_k, pos_dev_arg);
+                    }
+                    if (im.qsa_kv_q8 && mut_qs.k_code && mut_qs.v_code && mut_qs.k_scale && mut_qs.v_scale) {
+                        kernel_qsa_attention_batch_q8(
+                            static_cast<std::int8_t*>(mut_qs.k_code->data()),
+                            static_cast<std::int8_t*>(mut_qs.v_code->data()),
+                            static_cast<std::uint16_t*>(mut_qs.k_scale->data()),
+                            static_cast<std::uint16_t*>(mut_qs.v_scale->data()),
+                            mut_qs.kv_cap_tok,
+                            static_cast<const float*>(im.pre_qsa_qnorm.data()),
+                            static_cast<const float*>(im.pre_qsa_knorm.data()),
+                            static_cast<const float*>(im.pre_qsa_vcur.data()),
+                            static_cast<const float*>(im.pre_qsa_gate_q.data()),
+                            need_topk ? static_cast<const std::uint8_t*>(im.pre_qsa_mask.data()) : nullptr,
+                            static_cast<std::uint16_t*>(im.pre_qsa_gated_f16.data()),
+                            M, static_cast<std::size_t>(pos0), n_heads, n_kv, hd, pos_dev_arg);
+                    } else {
+                        kernel_qsa_attention_batch_f32(
+                            static_cast<float*>(mut_qs.k_cache->data()),
+                            static_cast<float*>(mut_qs.v_cache->data()),
+                            mut_qs.kv_cap_tok,
+                            static_cast<const float*>(im.pre_qsa_qnorm.data()),
+                            static_cast<const float*>(im.pre_qsa_knorm.data()),
+                            static_cast<const float*>(im.pre_qsa_vcur.data()),
+                            static_cast<const float*>(im.pre_qsa_gate_q.data()),
+                            need_topk ? static_cast<const std::uint8_t*>(im.pre_qsa_mask.data()) : nullptr,
+                            static_cast<std::uint16_t*>(im.pre_qsa_gated_f16.data()),
+                            M, static_cast<std::size_t>(pos0), n_heads, n_kv, hd, pos_dev_arg);
+                    }
                 }
                 im.linear_low_m(static_cast<const std::uint16_t*>(im.pre_qsa_gated_f16.data()), mut_qs.wo,
                                 static_cast<float*>(im.pre_block_out.data()), mc, true);

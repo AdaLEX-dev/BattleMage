@@ -1073,6 +1073,61 @@ void kernel_exl3_pref_down_fused32_wpack_f32(const std::uint32_t* blocks,
                                              float* d_rows,
                                              std::size_t n_blocks, std::size_t ffn, std::size_t embd);
 
+// ===== v1.1 Phase 2: QSA FP16 idx_pool + sparse-list FlashDecode + tile8_union prefill =====
+void kernel_qsa_prep_norm_pool_f16(const float* idx_kraw, float* idx_raw_cache,
+                                   const float* idx_q_raw, float* idx_q_norm_out,
+                                   const float* qgate, float* qnorm_q, float* gate_q,
+                                   const float* kcur, float* knorm_k,
+                                   const float* idx_k_norm, const float* idx_q_norm_w,
+                                   const float* attn_q_norm, const float* attn_k_norm,
+                                   std::uint16_t* idx_pool_cache_f16,
+                                   std::size_t pos, int n_heads, int n_kv, int hd,
+                                   int idx_h, int idx_dim, int kpool, int rope_dim,
+                                   float rope_theta, float rms_eps, const std::int64_t* pos_dev = nullptr,
+                                   std::size_t idx_raw_ring_tok = 0);
+
+void kernel_qsa_pool_batch_pool_f16(const float* idx_raw_cache, std::uint16_t* idx_pool_cache_f16,
+                                    const float* idx_k_norm,
+                                    std::size_t pos0, int M, int idx_dim, int kpool,
+                                    int rope_dim, float rope_theta, float rms_eps,
+                                    std::size_t idx_raw_ring_tok = 0,
+                                    const std::int64_t* pos0_dev = nullptr);
+
+void kernel_qsa_index_topk_list_ex(const float* idx_q_norm,
+                                   const void* idx_pool_cache, bool idx_pool_fp16,
+                                   std::int32_t* sel_groups_out, float* scores_scratch,
+                                   int M, std::size_t pos0, std::size_t max_pool,
+                                   int idx_h, int idx_dim, int kpool, int top_k,
+                                   int n_top_cap, const std::int64_t* pos0_dev = nullptr);
+
+void kernel_qsa_attention_sparse_list_flash_q8(std::int8_t* k_code, std::int8_t* v_code,
+                                               std::uint16_t* k_scale, std::uint16_t* v_scale,
+                                               std::size_t max_tok,
+                                               const float* q_norm, const float* k_new, const float* v_new,
+                                               const float* gate_q,
+                                               const std::int32_t* sel_groups,
+                                               std::uint16_t* out_gated_f16,
+                                               int M, std::size_t pos0,
+                                               int n_heads, int n_kv, int hd,
+                                               int kpool, int n_top_cap,
+                                               const std::int64_t* pos0_dev = nullptr);
+
+void kernel_qsa_attention_sparse_list_tile8_q8(std::int8_t* k_code, std::int8_t* v_code,
+                                               std::uint16_t* k_scale, std::uint16_t* v_scale,
+                                               std::size_t max_tok,
+                                               const float* q_norm, const float* k_new, const float* v_new,
+                                               const float* gate_q,
+                                               const std::int32_t* sel_groups,
+                                               std::uint16_t* out_gated_f16,
+                                               int M, std::size_t pos0,
+                                               int n_heads, int n_kv, int hd,
+                                               int kpool, int n_top_cap,
+                                               std::size_t max_pool);
+
+void kernel_qsa_list_to_mask(const std::int32_t* sel_groups, std::uint8_t* keep_mask_out,
+                             int M, std::size_t pos0, std::size_t max_tok,
+                             int kpool, int n_top_cap);
+
 // ===== Stage 4.2: Batched fused Hyper-Connections (M = 1..8, 0 intermediate global round-trips) =====
 void kernel_hc_wd_post_batch_q4_f16(const std::uint16_t* xn_f16,
                                     const std::uint32_t* wd_packed,

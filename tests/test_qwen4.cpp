@@ -4421,6 +4421,198 @@ void test_exl3_l2strip_prefill_parity() {
     BM_CHECK(pcos > 0.9999);
     BM_CHECK(max_pe < 1e-2);
 }
+
+void test_qsa_phase2_sparse_decode_fp16_tile8() {
+    std::cout << "=== Test 21: QSA sparse-list FlashDecode, FP16 idx_pool & tile8_union parity ===\n";
+    auto& q = get_sycl_queue();
+    std::mt19937 rng(20261231);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int n_heads = 16, n_kv = 2, hd = 256, idx_h = 4, idx_dim = 128, kpool = 4, top_k = 512;
+    const int n_top_cap = top_k / kpool;
+    const std::size_t max_tok = 20480 + 16;
+    const std::size_t max_pool = (max_tok / kpool) + 16;
+    const std::size_t kv_dim = static_cast<std::size_t>(n_kv * hd);
+    const std::size_t ng = static_cast<std::size_t>((hd + 63) / 64);
+    const std::size_t scale_tok = static_cast<std::size_t>(n_kv) * ng;
+
+    // Seed KV-Q8 + FP32/FP16 idx_pool caches.
+    std::vector<std::int8_t> kc(max_tok * kv_dim), vc(max_tok * kv_dim);
+    std::vector<std::uint16_t> ks(max_tok * scale_tok), vs(max_tok * scale_tok);
+    for (auto& x : kc) x = static_cast<std::int8_t>((rng() % 200u) - 100);
+    for (auto& x : vc) x = static_cast<std::int8_t>((rng() % 200u) - 100);
+    for (auto& x : ks) x = f32_to_fp16_bits(0.01f + 0.005f * std::fabs(nd(rng)));
+    for (auto& x : vs) x = f32_to_fp16_bits(0.01f + 0.005f * std::fabs(nd(rng)));
+
+    std::vector<float> pool_f32(max_pool * static_cast<std::size_t>(idx_dim));
+    std::vector<std::uint16_t> pool_f16(pool_f32.size());
+    for (std::size_t i = 0; i < pool_f32.size(); ++i) {
+        const float v = nd(rng) * 0.2f;
+        pool_f16[i] = f32_to_fp16_bits(v);
+        sycl::half sh;
+        std::memcpy(&sh, &pool_f16[i], 2);
+        pool_f32[i] = static_cast<float>(sh);
+    }
+
+    Buffer kc_d(kc.size()), vc_d(vc.size()), ks_d(ks.size() * 2), vs_d(vs.size() * 2);
+    Buffer pf32_d(pool_f32.size() * 4), pf16_d(pool_f16.size() * 2);
+    Buffer scores_d(16u * (max_pool + 64u) * 4);
+    Buffer sg_ref_d(16u * n_top_cap * 4), sg_new_d(16u * n_top_cap * 4);
+    Buffer mask_d(16u * max_tok);
+    Buffer pdev_d(sizeof(std::int64_t));
+    kc_d.host_to_device(kc.data(), kc_d.size());
+    vc_d.host_to_device(vc.data(), vc_d.size());
+    ks_d.host_to_device(ks.data(), ks_d.size());
+    vs_d.host_to_device(vs.data(), vs_d.size());
+    pf32_d.host_to_device(pool_f32.data(), pf32_d.size());
+    pf16_d.host_to_device(pool_f16.data(), pf16_d.size());
+
+    auto f16_f32 = [](std::uint16_t h) {
+        sycl::half sh; std::memcpy(&sh, &h, 2); return static_cast<float>(sh);
+    };
+
+    const std::size_t test_pos[3] = {500u, 5000u, 20000u};
+    const int test_m[2] = {1, 4};
+    for (std::size_t pos0 : test_pos) {
+        for (int M : test_m) {
+            std::vector<float> iq(static_cast<std::size_t>(M * idx_h * idx_dim));
+            std::vector<float> qn(static_cast<std::size_t>(M * n_heads * hd));
+            std::vector<float> kn(static_cast<std::size_t>(M) * kv_dim);
+            std::vector<float> vn(static_cast<std::size_t>(M) * kv_dim);
+            std::vector<float> gq(static_cast<std::size_t>(M * n_heads * hd));
+            for (auto& x : iq) x = nd(rng) * 0.5f;
+            for (auto& x : qn) x = nd(rng) * 0.5f;
+            for (auto& x : kn) x = nd(rng) * 0.5f;
+            for (auto& x : vn) x = nd(rng) * 0.5f;
+            for (auto& x : gq) x = nd(rng) * 0.5f;
+            Buffer iq_d(iq.size() * 4), qn_d(qn.size() * 4), kn_d(kn.size() * 4), vn_d(vn.size() * 4), gq_d(gq.size() * 4);
+            Buffer out_ref_d(qn.size() * 2), out_new_d(qn.size() * 2);
+            iq_d.host_to_device(iq.data(), iq_d.size());
+            qn_d.host_to_device(qn.data(), qn_d.size());
+            kn_d.host_to_device(kn.data(), kn_d.size());
+            vn_d.host_to_device(vn.data(), vn_d.size());
+            gq_d.host_to_device(gq.data(), gq_d.size());
+            std::int64_t p_host = static_cast<std::int64_t>(pos0);
+            pdev_d.host_to_device(&p_host, sizeof(p_host));
+
+            // Reference dense mask + attention
+            kernel_qsa_index_topk_mask_batch_f32(
+                static_cast<const float*>(iq_d.data()), static_cast<const float*>(pf32_d.data()),
+                static_cast<std::uint8_t*>(mask_d.data()), static_cast<float*>(scores_d.data()),
+                M, pos0, max_tok, max_pool, idx_h, idx_dim, kpool, top_k, nullptr);
+            kernel_qsa_attention_batch_q8(
+                static_cast<std::int8_t*>(kc_d.data()), static_cast<std::int8_t*>(vc_d.data()),
+                static_cast<std::uint16_t*>(ks_d.data()), static_cast<std::uint16_t*>(vs_d.data()),
+                max_tok, static_cast<const float*>(qn_d.data()),
+                static_cast<const float*>(kn_d.data()), static_cast<const float*>(vn_d.data()),
+                static_cast<const float*>(gq_d.data()), static_cast<const std::uint8_t*>(mask_d.data()),
+                static_cast<std::uint16_t*>(out_ref_d.data()), M, pos0, n_heads, n_kv, hd, nullptr);
+
+            // Graph-safe FP16-pool sparse-list topk + FlashDecode
+            kernel_qsa_index_topk_list_ex(
+                static_cast<const float*>(iq_d.data()), pf16_d.data(), true,
+                static_cast<std::int32_t*>(sg_new_d.data()), static_cast<float*>(scores_d.data()),
+                M, 0u, max_pool, idx_h, idx_dim, kpool, top_k, n_top_cap,
+                static_cast<const std::int64_t*>(pdev_d.data()));
+            kernel_qsa_attention_sparse_list_flash_q8(
+                static_cast<std::int8_t*>(kc_d.data()), static_cast<std::int8_t*>(vc_d.data()),
+                static_cast<std::uint16_t*>(ks_d.data()), static_cast<std::uint16_t*>(vs_d.data()),
+                max_tok, static_cast<const float*>(qn_d.data()),
+                static_cast<const float*>(kn_d.data()), static_cast<const float*>(vn_d.data()),
+                static_cast<const float*>(gq_d.data()), static_cast<const std::int32_t*>(sg_new_d.data()),
+                static_cast<std::uint16_t*>(out_new_d.data()), M, 0u, n_heads, n_kv, hd,
+                kpool, n_top_cap, static_cast<const std::int64_t*>(pdev_d.data()));
+            q.wait();
+
+            std::vector<std::uint16_t> hr(qn.size()), hn(qn.size());
+            out_ref_d.device_to_host(hr.data(), hr.size() * 2);
+            out_new_d.device_to_host(hn.data(), hn.size() * 2);
+            double max_e = 0.0;
+            for (std::size_t i = 0; i < hr.size(); ++i) {
+                max_e = std::max(max_e, static_cast<double>(std::fabs(f16_f32(hr[i]) - f16_f32(hn[i]))));
+            }
+            std::cout << "  [sparse FlashDecode+FP16 pos0=" << pos0 << " M=" << M << " pdev=1] max_abs_err=" << max_e << "\n";
+            BM_CHECK(max_e < 2e-3);
+        }
+    }
+
+    // Tile-8 union prefill vs 1-tok sparse-list attention at pos0=10000, M=13 (tests partial tail tile!)
+    {
+        const std::size_t pos0 = 10000u;
+        const int M = 13;
+        std::vector<float> iq(static_cast<std::size_t>(M * idx_h * idx_dim));
+        std::vector<float> qn(static_cast<std::size_t>(M * n_heads * hd));
+        std::vector<float> kn(static_cast<std::size_t>(M) * kv_dim);
+        std::vector<float> vn(static_cast<std::size_t>(M) * kv_dim);
+        std::vector<float> gq(static_cast<std::size_t>(M * n_heads * hd));
+        for (auto& x : iq) x = nd(rng) * 0.5f;
+        for (auto& x : qn) x = nd(rng) * 0.5f;
+        for (auto& x : kn) x = nd(rng) * 0.5f;
+        for (auto& x : vn) x = nd(rng) * 0.5f;
+        for (auto& x : gq) x = nd(rng) * 0.5f;
+        Buffer iq_d(iq.size() * 4), qn_d(qn.size() * 4), kn_d(kn.size() * 4), vn_d(vn.size() * 4), gq_d(gq.size() * 4);
+        Buffer out_1_d(qn.size() * 2), out_8_d(qn.size() * 2);
+        iq_d.host_to_device(iq.data(), iq_d.size());
+        qn_d.host_to_device(qn.data(), qn_d.size());
+        kn_d.host_to_device(kn.data(), kn_d.size());
+        vn_d.host_to_device(vn.data(), vn_d.size());
+        gq_d.host_to_device(gq.data(), gq_d.size());
+        kernel_qsa_index_topk_list_ex(
+            static_cast<const float*>(iq_d.data()), pf16_d.data(), true,
+            static_cast<std::int32_t*>(sg_ref_d.data()), static_cast<float*>(scores_d.data()),
+            M, pos0, max_pool, idx_h, idx_dim, kpool, top_k, n_top_cap, nullptr);
+        kernel_qsa_attention_sparse_list_q8(
+            static_cast<std::int8_t*>(kc_d.data()), static_cast<std::int8_t*>(vc_d.data()),
+            static_cast<std::uint16_t*>(ks_d.data()), static_cast<std::uint16_t*>(vs_d.data()),
+            max_tok, static_cast<const float*>(qn_d.data()),
+            static_cast<const float*>(kn_d.data()), static_cast<const float*>(vn_d.data()),
+            static_cast<const float*>(gq_d.data()), static_cast<const std::int32_t*>(sg_ref_d.data()),
+            static_cast<std::uint16_t*>(out_1_d.data()), M, pos0, n_heads, n_kv, hd, kpool, n_top_cap);
+        kernel_qsa_attention_sparse_list_tile8_q8(
+            static_cast<std::int8_t*>(kc_d.data()), static_cast<std::int8_t*>(vc_d.data()),
+            static_cast<std::uint16_t*>(ks_d.data()), static_cast<std::uint16_t*>(vs_d.data()),
+            max_tok, static_cast<const float*>(qn_d.data()),
+            static_cast<const float*>(kn_d.data()), static_cast<const float*>(vn_d.data()),
+            static_cast<const float*>(gq_d.data()), static_cast<const std::int32_t*>(sg_ref_d.data()),
+            static_cast<std::uint16_t*>(out_8_d.data()), M, pos0, n_heads, n_kv, hd, kpool, n_top_cap, max_pool);
+        q.wait();
+        std::vector<std::uint16_t> h1(qn.size()), h8(qn.size());
+        out_1_d.device_to_host(h1.data(), h1.size() * 2);
+        out_8_d.device_to_host(h8.data(), h8.size() * 2);
+        double max_e = 0.0;
+        for (std::size_t i = 0; i < h1.size(); ++i) {
+            max_e = std::max(max_e, static_cast<double>(std::fabs(f16_f32(h1[i]) - f16_f32(h8[i]))));
+        }
+        std::cout << "  [tile8_union pos0=" << pos0 << " M=" << M << "] max_abs_err=" << max_e << "\n";
+        BM_CHECK(max_e < 2e-3);
+    }
+
+    // FP16 idx_pool pooling parity vs FP32 pool_batch
+    {
+        const int M = 16;
+        std::vector<float> raw(static_cast<std::size_t>(M * idx_dim));
+        std::vector<float> normw(static_cast<std::size_t>(idx_dim), 1.0f);
+        for (auto& x : raw) x = nd(rng);
+        Buffer raw_d(raw.size() * 4), nw_d(normw.size() * 4);
+        Buffer p32_d(static_cast<std::size_t>(M / kpool + 4) * idx_dim * 4);
+        Buffer p16_d(static_cast<std::size_t>(M / kpool + 4) * idx_dim * 2);
+        raw_d.host_to_device(raw.data(), raw_d.size());
+        nw_d.host_to_device(normw.data(), nw_d.size());
+        kernel_qsa_pool_batch_f32(static_cast<const float*>(raw_d.data()), static_cast<float*>(p32_d.data()),
+                                  static_cast<const float*>(nw_d.data()), 0u, M, idx_dim, kpool, 64, 10000.0f, 1e-6f, M, nullptr);
+        kernel_qsa_pool_batch_pool_f16(static_cast<const float*>(raw_d.data()), static_cast<std::uint16_t*>(p16_d.data()),
+                                       static_cast<const float*>(nw_d.data()), 0u, M, idx_dim, kpool, 64, 10000.0f, 1e-6f, M, nullptr);
+        q.wait();
+        const std::size_t n_chk = static_cast<std::size_t>(M / kpool) * idx_dim;
+        std::vector<float> h32(n_chk);
+        std::vector<std::uint16_t> h16(n_chk);
+        p32_d.device_to_host(h32.data(), n_chk * 4);
+        p16_d.device_to_host(h16.data(), n_chk * 2);
+        double max_e = 0.0;
+        for (std::size_t i = 0; i < n_chk; ++i) max_e = std::max(max_e, static_cast<double>(std::fabs(h32[i] - f16_f32(h16[i]))));
+        std::cout << "  [idx_pool FP16 vs FP32] max_abs_err=" << max_e << "\n";
+        BM_CHECK(max_e < 2e-3);
+    }
+}
 #endif
 
 } // namespace
@@ -4450,6 +4642,7 @@ int main() {
         test_hc_batch_and_lm_argmax();
         test_qsa_sparse_list_prefill();
         test_exl3_l2strip_prefill_parity();
+        test_qsa_phase2_sparse_decode_fp16_tile8();
 #endif
         std::cout << "\nAll Qwen4 tests passed!\n";
         return 0;
