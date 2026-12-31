@@ -1,6 +1,8 @@
-# HANDOFF DOCUMENT: Battlemage Engine (v0.9.8 Layer-Major XMX Prefill Verified)
+# HANDOFF DOCUMENT: Battlemage Engine (`v1.1` Verified — Intel Arc B580)
 
 This document is a complete, standalone handoff for any model picking up this project. Read it from top to bottom before touching code.
+
+> **Current state (`v1.1`, `b04326c` + Phase 6 docs sync, `experimental`):** All 5 `v1.1` upgrade phases landed and verified on Intel Arc B580 (`12 GB`, Windows 11, `EXL3 2.0 W_pack` Heretic-v3, `<1 GiB` RAM, `0/0/0` misses): **`pp_b4k` `1,603.4 tok/s`** (+38.4%), **`pp_src16k` `1,326.0 tok/s`** (+34.3%), **`pp_104k` `1,032.5–1,047.3 tok/s`** (+24.4–26.2%, post-104K **`35.15/37.08/46.83 tok/s`**), cold `prose` `hyb3` **`86.10/122.62/175.96`**, `code` `hyb3` **`135.11/167.29/258.95`**, `json` `hyb3` **`110.96/164.62/257.15`**, `file_edit` peak **`250.80`**, CPU `8/8` (`0` warnings), SYCL AOT `10/10` (Tests 1–24), `FP64_MODULES=0` (`17` images), `4/4` quality gate & OpenAI SSE PASS. See §12 below and [`docs/qwen4-roadmap.md`](docs/qwen4-roadmap.md) §17 for complete tables and env flags.
 
 ---
 
@@ -259,3 +261,21 @@ $env:BATTLEMAGE_PREFILL_PROFILE="1"
 - When mentioning files in responses, use clickable `file:///` markdown links with forward slashes.
 - Keep final reports concise and include only real measured numbers.
 - The user asked earlier to shut down the computer once the whole job is completely done. Only shut down if the user explicitly confirms the entire multi-stage mission is finished and requests shutdown.
+
+---
+
+## 12. `v1.1` Upgrade Complete (`experimental`, `b04326c` + Phase 6 Docs)
+
+- **Commits on `experimental`:**
+  - `928f78a` — Phase 1: fused `BM=32 × BN=32` EXL3→XMX prefill + zero-atomic SLM `asum` + `LM4K` (Test 20)
+  - `c37837c` — Phase 2: QSA FP16 `idx_pool`, sparse-list FlashDecode, self-token fix (`|| c == pp`), adaptive scratch hygiene (Test 21)
+  - `8edeba2` — Phase 3: EXL3 `W_pack` auto 32-col ESIMD (`M >= 3`) + zero-atomic SLM `asum` (Test 22)
+  - `40c0d69` — Phase 4: W4A8 top-64 Zero-D2H LM head, `M=1` HC flag (`default=0`), vectorized `half8` GDN batch (Test 23)
+  - `b04326c` — Phase 5: opt-in wide copy-verify (`K <= 31`, 8-slot GDN checkpoints, zero extra GDN VRAM, Phase-1 `fused32` MoE; `BATTLEMAGE_SPEC_COPY_WIDE=0` default after A/B) (Test 24a/24b)
+- **Final `v1.1` numbers (`EXL3 2.0 W_pack` Heretic-v3, `0/0/0` misses, clean VRAM `11.0–11.3 GiB` budget):**
+  - `pp_b4k` (`4,879 tok`): **`3,042.8 ms` / `1,603.4 tok/s`** (`COBALT-HERON-4827.`, `736.3 MiB` RAM, post dec `65.61/73.93`)
+  - `pp_src16k` (`16,522 tok`): **`12,459.7 ms` / `1,326.0 tok/s`** (`bm_getenv_cstr`, `1,023.1 MiB` RAM, post dec `63.47/68.39`)
+  - `pp_104k` (`103,809 tok`): **`100,544.4 ms` / `1,032.5 tok/s`** (`prof=0`: **`99.1 s` / `1,047.3 tok/s`**, verbatim `OBSIDIAN-LYNX-9642`, `737.4 MiB` RAM, `439.2 MiB` free VRAM, post dec **`35.15/37.08/46.83`**)
+  - Cold `T=0` (`hyb3`): `prose` **`86.10/122.62/175.96`**, `code` **`135.11/167.29/258.95`**, `json` **`110.96/164.62/257.15`**, `file_edit` `97.16/122.88/`**`250.80`**
+  - Cold `T=0.6` 3-seed median (`hyb3`): `prose` **`60.62/63.70`**, `code` **`99.29/122.88`**, `json` **`92.98/120.36`**, `file_edit` **`92.91/118.28`**
+- **Checks:** CPU `8/8` (`0` warnings), SYCL AOT `10/10` (Tests 1–24, `0` new `ocloc` spill/VLD/scratch warnings), `17` images / `FP64_MODULES=0`, `4/4` quality gate, OpenAI SSE loopback (`SPEC_MODE=0 & 3`). Full table & env flags: [`docs/qwen4-roadmap.md`](docs/qwen4-roadmap.md) §17 and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §5.

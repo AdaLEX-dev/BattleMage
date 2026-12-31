@@ -1,6 +1,6 @@
 # Battlemage Architecture Reference
 
-> **Status:** `v1.0.5` + Heretic-v3 default (`experimental`). Builds on `v0.9.8` Layer-Major XMX prefill + `EXL3 2.0 W_pack` (`BMGEWP01`, 128-K supertile `ESIMD dp4a + XMX DPAS` arena, `7,830 MiB`, **100% VRAM-resident, `0` spill**), fused batched HC (`BATTLEMAGE_HC_FUSED_BATCH=1`), fused W4A8 greedy `lm_head` argmax (`BATTLEMAGE_LM_FUSED_ARGMAX=1`), `Glimpse v1` Q4 `w_sel_h`, `CopySuffixDrafter` hybrid copy-first + native `blk.40` MTP (`SPEC_MODE=3`), compact-list sparse QSA prefill (`BATTLEMAGE_QSA_SPARSE_MIN_CTX=8192`), in-process C-ABI wrapper `tools/battlemage_capi.cpp` (`battlemage_capi.dll`), and command-graph queue-wait / scratch-reallocation UAF fixes in `qwen4_gpu.cpp` (`clear_graphs()` waits for in-flight graphs before destroying `exec`/`pre_ple_exec`, and every buffer/scratch growth clears graphs before reallocating). Active flagship weights: `Qwen4-35B-A3B-Uncensored-Heretic-v3` (`UD-Q4_K_XL`, `models/qwen4-heretic-v3/`); OG Qwen4 archived at `models/archive/qwen4-og/`. See [`README.md`](../README.md), [`docs/qwen4-roadmap.md`](qwen4-roadmap.md), and [`HANDOFF.MD`](../HANDOFF.MD).
+> **Status:** **`v1.1`** (`experimental`, `b04326c` + Phase 6 docs). Builds on `v1.0.5` + Heretic-v3 default with **Phase 1** fused on-the-fly `BM=32 × BN=32` EXL3→XMX prefill + zero-atomic SLM `asum` (`LM4K`), **Phase 2** QSA FP16 `idx_pool` + sparse-list FlashDecode + self-token fix + adaptive prefill scratch hygiene, **Phase 3** EXL3 `W_pack` auto 32-col ESIMD (`M >= 3`) + zero-atomic SLM `asum`, **Phase 4** W4A8 top-64 Zero-D2H LM head + vectorized `half8` GDN batch, and **Phase 5** opt-in wide copy-verify (`K <= 31`, strictly 8-slot GDN ping-pong + stride-checkpoint rollback, zero extra GDN VRAM). Active flagship weights: `Qwen4-35B-A3B-Uncensored-Heretic-v3` (`UD-Q4_K_XL`, `models/qwen4-heretic-v3/`); OG Qwen4 archived at `models/archive/qwen4-og/`. See [`README.md`](../README.md), [`docs/qwen4-roadmap.md`](qwen4-roadmap.md) §17, and [`HANDOFF.MD`](../HANDOFF.MD).
 
 Battlemage is a from-scratch C++20 LLM inference engine targeting **Intel Arc Battlemage (`bmg-g21`, Xe2-HPG)** discrete GPUs via oneAPI Level Zero / SYCL and ESIMD XMX kernels.
 
@@ -198,6 +198,26 @@ Used for standard dense GGUF models (`!model->is_qwen4()`):
 | `BATTLEMAGE_QSA_XMX` | `1` | `0` = force scalar online-softmax QSA attention (bypasses direct-global XMX FlashAttention). |
 | `BATTLEMAGE_EXPERT_USAGE` | `<model_dir>/expert-usage.bin` | Usage persistence file path (`0` disables loading/saving). |
 | `BATTLEMAGE_MOE_CBIAS` | `0.2` | LocalMaxxer resident-expert routing bias multiplier (`0` disables). |
+
+#### `v1.1` Performance & Speculative Flags
+| Variable | Default | Description |
+|---|---|---|
+| `BATTLEMAGE_EXL3_PREF_FUSED32` | `1` | Fused on-the-fly `BM=32 × BN=32` EXL3→XMX prefill (`0` = L2-strip fallback). |
+| `BATTLEMAGE_EXL3_PREF_L2STRIP` | `1` | Phase 1 v2 L2-strip fallback when `FUSED32=0`. |
+| `BATTLEMAGE_EXL3_PREF_BATCH_ROWS` | auto (`2048` if `N<=2048` else `8192`) | Adaptive EXL3 prefill macro-batch row cap. |
+| `BATTLEMAGE_PREFILL_LM_MAX_TOKENS` | auto (`4096` if `<=32K` else `2048`) | Layer-Major prefill chunk ceiling (`512..8192`). |
+| `BATTLEMAGE_EXL3_STRIP_PROF` | `0` | `1` = print `[Fused32Prof]` per-stage timings. |
+| `BATTLEMAGE_QSA_SPARSE_DECODE` | `1` | Split-KV sparse-list FlashDecode (`kernel_qsa_attention_sparse_list_flash_q8`). |
+| `BATTLEMAGE_QSA_IDX_FP16` | `1` | FP16 QSA indexer pool (`kernel_qsa_prep_norm_pool_f16` / `pool_batch_pool_f16`). |
+| `BATTLEMAGE_QSA_TILE8_UNION` | `0` | Optional 8-query union tile sparse QSA kernel. |
+| `BATTLEMAGE_EXL3_WPACK_32COL` | `1` (auto `M>=3`) | `0` = force 16-col, `1` = auto 32-col for `M_z>=3`, `2` = force 32-col. |
+| `BATTLEMAGE_EXL3_KSPLIT_GU` / `_D` | auto | Override EXL3 `W_pack` K-split factors for gate+up / down. |
+| `BATTLEMAGE_LM_FUSED_TOP64` | `1` | W4A8 XMX top-64 Zero-D2H LM head (`4 KiB` vs `7.78 MiB` D2H). |
+| `BATTLEMAGE_HC_FUSED_M1` | `0` | Experimental `M=1` fused HC mix (default `0`; regressed AR in A/B). |
+| `BATTLEMAGE_GDN_VEC_BATCH` | `1` | Vectorized `half8` (16B coalesced) GDN batch update for `S==128`. |
+| `BATTLEMAGE_SPEC_COPY_WIDE` | `0` (opt-in) | `1` = enable wide copy-verify (`M=9..32`, 8-slot GDN checkpoints, zero extra GDN VRAM). |
+| `BATTLEMAGE_SPEC_COPY_MAX_K` | `31` (when wide) | Max wide copy draft length (`1..31`, honors explicit `BATTLEMAGE_SPEC_COPY_K`). |
+| `BATTLEMAGE_WIDE_VERIFY_FUSED32` | `1` | Use Phase 1 `fused32` EXL3 MoE across all `M` tokens in wide verify (`0` = chunk-of-8). |
 | `BATTLEMAGE_MOE_CPROT` | `5` | Number of top raw-probability experts protected from residency bias. |
 | `BATTLEMAGE_QWEN4_TIMING` | `0` | Set `1` for per-token timing breakdown (`hc`, `attn[gdn,qsa]`, `ffn`, `ple`, `lm`, `gpu_batch`). |
 | `BATTLEMAGE_VERBOSE_LOAD` | `0` | *(v0.9.0 WIP)* Set `1` to print all 475 individual `[GPU resident]` tensor lines on load. |

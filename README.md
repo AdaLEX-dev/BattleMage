@@ -3,7 +3,7 @@
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#)
 [![SYCL / ESIMD](https://img.shields.io/badge/SYCL-ESIMD%20%2F%20XMX-0f7bff)](#)
 [![Intel Arc B580](https://img.shields.io/badge/Intel%20Arc-B580%20%7C%20bmg--g21-0071c5)](#)
-[![Qwen4 v1.0.5 frozen](https://img.shields.io/badge/Qwen4%20v1.0.5-bf16590-6f42c1)](#)
+[![Qwen4 v1.1](https://img.shields.io/badge/Qwen4-v1.1-6f42c1)](#)
 
 **From-scratch C++20 / SYCL / ESIMD XMX LLM inference engine targeting Intel Arc Battlemage (`bmg-g21`, Xe2-HPG, 12 GB VRAM, 456 GB/s GDDR6).**
 
@@ -40,16 +40,22 @@ See **[`docs/MODELS.md`](docs/MODELS.md)** for the full support matrix, package 
 
 ## Verified performance
 
-Intel Arc B580, `v1.0.5` / `experimental`, `EXL3 2.0 W_pack` for Qwen4, `EXPERT_USAGE=0`, `0` spill:
+Intel Arc B580 (`bmg-g21`, 12 GB VRAM, Windows 11), **`v1.1`** (`experimental`), `EXL3 2.0 W_pack` (`Qwen4-35B-A3B-Uncensored-Heretic-v3`), `EXPERT_USAGE=0`, `DXGI=1`, `QSA_KV_Q8=1`, `0` spill / `0` disk / `0` CPU misses, **`< 1 GiB` host RAM**:
 
-| Metric | Result |
-|---|---|
-| 4K prefill (`b4k.txt`, 3,798 tok) | **1,258.7 tok/s** (`3.017 s`, exact `COBALT-HERON-4827.`) |
-| 16K prefill (`src_dump_16k`) | **1,008.5 tok/s** (`18.15 s`) |
-| 104K prefill (`b96k_104k`) | **851.0 tok/s** (`122.7 s`, exact `OBSIDIAN-LYNX-9642.`, `696 MiB` peak RAM, `366 MiB` free VRAM) |
-| Cold-shot decode (`T=0`) | `prose` **82.52** (`87.29` MTP K=3), `code` **104.38** mean / **152.16** med, `json` **122.85** mean / **236.41** peak, `math` **116.32**, `file_edit` **129.25** mean / **236.71** peak |
-| `Qwen4 Heretic-v3` A/B vs OG (`UD-Q4_K_XL`) | Load `5,793 ms` vs `6,283 ms`; `prose_256` `91.16` vs `81.46 tok/s`; `code_256` `120.92` vs `118.87 tok/s`; `3/3` quality (`391`, `is_prime` `11/11`, strict JSON); `0` spill/disk/cpu |
-| Quality & tests | `EXL3 2.0 W_pack` `4/4` quality gate PASS, CPU `8/8`, SYCL AOT `1–19` ALL PASS, `FP64_MODULES=0` |
+| Metric | `v1.0.5` baseline (`6c3a093`) | **`v1.1` final (`b04326c`)** | Gain |
+|---|---:|---:|---:|
+| 4K prefill (`b4k.txt`, 4,879 tok) | 1,158.2 tok/s (`4,212.6 ms`) | **1,603.4 tok/s** (`3,042.8 ms`, exact `COBALT-HERON-4827.`, `736.3 MiB` RAM) | **+38.4%** |
+| 16K prefill (`src_dump_16k.txt`, 16,522 tok) | 987.4 tok/s (`16,732.6 ms`) | **1,326.0 tok/s** (`12,459.7 ms`, exact `bm_getenv_cstr`, `1,023.1 MiB` RAM) | **+34.3%** |
+| 104K prefill (`b96k_104k.txt`, 103,809 tok) | 830.1 tok/s (`125,057.5 ms`) | **1,032.5 tok/s** (`100,544.4 ms`, `PREFILL_PROFILE=0`: **1,047.3 tok/s / `99.1 s`**, exact `OBSIDIAN-LYNX-9642`, `737.4 MiB` RAM, `439.2 MiB` free VRAM) | **+24.4–26.2%** |
+| Post-104K decode (AR) | 25.08 mean / 25.91 med / 28.65 peak | **35.15 mean / 37.08 med / 46.83 peak** | **+43.1% med / +63.5% peak** |
+| Cold-shot `prose` (`T=0`, `hyb3` / AR) | 74.12 / 79.72 (`AR` 79.96 / 80.94) | **86.10 mean / 122.62 med / 175.96 peak** (`AR` **81.45 / 82.22**) | **+16.2% mean / +53.8% med** |
+| Cold-shot `code` (`T=0`, `hyb3`) | 116.62 mean / 151.11 med / 206.93 peak | **135.11 mean / 167.29 med / 258.95 peak** (`al=0.699`) | **+15.9% mean / +10.7% med / +25.1% peak** |
+| Cold-shot `json` (`T=0`, `hyb3`) | 109.83 mean / 151.97 med / 230.04 peak | **110.96 mean / 164.62 med / 257.15 peak** (`al=0.528`) | **+8.3% med / +11.8% peak** |
+| Cold-shot `file_edit` (`T=0`, `hyb3`) | 135.23 mean / 168.00 med / 205.70 peak (`al=0.776`) | 97.16 mean / 122.88 med / **250.80 peak** (`al=0.496`; `T=0.6 s777`: **112.55 / 142.23**, `al=0.780`) | **peak +21.9%** |
+| Cold-shot `T=0.6` 3-seed medians (`hyb3`) | `prose` 58.37/60.13, `code` 92.82/113.56, `json` 89.87/115.91 | `prose` **60.62/63.70**, `code` **99.29/122.88**, `json` **92.98/120.36**, `file_edit` **92.91/118.28** | **+4–8%** |
+| Quality, API & tests | CPU `8/8`, SYCL `10/10` (Tests 1–19), `FP64_MODULES=0` | `4/4` quality gate (`391`, `is_prime` `11/11`, strict raw JSON, C++20 3-bug debug), OpenAI SSE (`SPEC_MODE=0 & 3`), CPU `8/8` (`0` warnings), SYCL AOT `10/10` (Tests 1–24), `17` images / **`FP64_MODULES=0`** | **100% pass** |
+
+*Full v1.1 phase-by-phase breakdown, new kernels, env flags, and A/B receipts: [`docs/qwen4-roadmap.md`](docs/qwen4-roadmap.md) §17 and [`docs/breakthrough-audit-200tps.md`](docs/breakthrough-audit-200tps.md) §9.*
 
 ---
 

@@ -850,3 +850,47 @@ Progress:
 - Long multi-turn `battlemage_capi.dll` sessions at `ctx=16384` with `SPEC_MODE=3` + `GRAPH=1` intermittently crashed inside `ze_intel_gpu64.dll+0x39b62d` (`0xc0000005`) when buffer or scratch growth reallocated USM buffers (`Buffer` frees immediately in `sycl::free`) and called `clear_graphs()` without first waiting on the SYCL queue.
 - **Fix:** `clear_graphs()` now waits on `get_sycl_queue()` whenever any graph/recording is active; all `grow_hc` / `grow_buf` / `prefill_chunk_begin` / `verify` / `ensure_sycl_scratch_capacity` reallocation sites now call `clear_graphs()` **before** allocating the replacement `Buffer`.
 - **Docs & onboarding:** see [`README.md`](../README.md), [`docs/ARCHITECTURE.md`](ARCHITECTURE.md), and parked NemoChonk work under [`labs/nemochonk/`](../labs/nemochonk/README.md).
+
+---
+
+## 17. v1.1 Upgrade — B580 Prefill, QSA Sparse FlashDecode, W_pack 32-col, Zero-D2H Top-64 & Wide Copy-Verify (Dec 30–31, 2026)
+
+*Target: Intel Arc B580 (`bmg-g21`, 12 GB VRAM, 456 GB/s GDDR6), Windows 11, `<1 GiB` host RAM (16 GB ceiling), `EXL3 2.0 W_pack` (`Qwen4-35B-A3B-Uncensored-Heretic-v3`), `EXPERT_USAGE=0`, `DXGI=1`, `QSA_KV_Q8=1`, `0` spill / `0` disk / `0` CPU misses. Starting baseline: `6c3a093`. All 5 phases committed cleanly on `experimental` through `b04326c`.*
+
+### 17.1 Phase-by-Phase Engineering Summary
+
+| Phase / Commit | What Landed | Key Verified Impact |
+|---|---|---|
+| **Phase 1** (`928f78a`) | Fused on-the-fly `BM=32 × BN=32` ESIMD EXL3→XMX prefill (`kernel_exl3_pref_gu_fused32_wpack_f32`, `kernel_exl3_pref_down_fused32_wpack_f32`, `grf_size<256>`, zero `w_f16` buffer), vectorized zero-atomic SLM `asum` (`kernel_exl3_pref_xrot_asum_f16`, `kernel_exl3_pref_swiglu_dprep_asum_f16`), vectorized `strip_post_f16` / `full_reduce_hc_f32`, default `lm_max_tokens=4096` (`<=32K`). Test 20 (`cos=1.0000 max_abs_err=0.0000`). | `pp_b4k`: `1,158.2 → 1,587.4 tok/s` (**+37.1%**, `moe vram: 1,791→643 ms`, **2.78×**); `pp_src16k`: `987.4 → 1,291.8 tok/s` (**+30.8%**, `moe vram: 6,104→2,059 ms`, **2.96×**). |
+| **Phase 2** (`c37837c`) | QSA FP16 `idx_pool` (`kernel_qsa_prep_norm_pool_f16`, `kernel_qsa_pool_batch_pool_f16`), 2-stage graph-safe `kernel_qsa_index_topk_list_ex`, split-KV `kernel_qsa_attention_sparse_list_flash_q8`, optional `tile8_union` (`default=0`), `kernel_qsa_list_to_mask` (`<8K` dense FlashAttn), **latent self-token fix** (`\|\| c == pp`) in sparse-list kernels, adaptive `max_batch_rows` (`2048` if `N<=2048` else `8192`) + `release_exl3_prefill_scratch()`. Test 21 (`max_abs_err=0.0000`). | `topk`: `75.7 → 19.5 ms` (**3.89× faster**); post-16K decode **+27.4%** (`46.09 → 58.70 mean`); post-4K decode `57.09 → 60.41 mean`. |
+| **Phase 3** (`8edeba2`) | `exl3_wpack_gemm_rows32_esimd<RC>` + `Exl3WpackGu32Kernel`/`Exl3WpackDown32Kernel` (`WG=16`, `grf_size<128>`) with auto-gate `BATTLEMAGE_EXL3_WPACK_32COL=1` (`M_z >= 3` → 32-col, `M_z <= 2` → 16-col) + zero-atomic SLM reductions in `kernel_moe_exl3_wpack_hc_f16`. Test 22 (`cos=1.0000 max_abs_err=0.0000`). | Test 16 `M=8 all8`: `0.5155 → 0.4319 ms/layer` (**−16.2%**); verify workloads **+2.4–3.5%** while preserving `M=1` AR (+2.0–2.2% vs forced 32-col). |
+| **Phase 4** (`40c0d69`) | W4A8 top-64 Zero-D2H LM head (`kernel_linear_q4_w4a8_top64_f16`, `4 KiB` vs `7.78 MiB` D2H), `M=1` HC fusion flag (`BATTLEMAGE_HC_FUSED_M1=0`, regressed `M=1` AR in A/B), vectorized `half8` GDN batch kernel (`S==128`, `16B` coalesced load/store, `BATTLEMAGE_GDN_VEC_BATCH=1`). Test 23 (top-64 bit-exact, GDN `1–2 FP16 ULPs`). | `prose_hyb3_t0`: `74.28/77.16 → 80.88/114.48/164.8 peak`; `code_hyb3_t0`: `113.46/151.07 → 126.64/156.72/244.17 peak`. |
+| **Phase 5** (`b04326c`) | `CopySuffixDrafter` wide clamp (`1..31`, `ctx[16+1+31]`, default `max_draft=7`), zero-extra-GDN-VRAM **8-slot ping-pong + stride-checkpoint wide copy-verify** (`cp_m = {-1, (c*M)/5-1, M-1}`, max replay gap `<=6` via graphed `M<=8`), Phase-1 `fused32` MoE across all `M` tokens (`BATTLEMAGE_WIDE_VERIFY_FUSED32=1`), chunk-of-8 fallback & LM head, `qwen4_cpu.cpp` guard raised `>8 → >32`. Test 24a/24b green. | A/B showed graphed `M<=8` (`COPY_WIDE=0`) beat eager wide verify (`file_edit T=0`: `91.02` vs `82.83`/`82.71`; clean VRAM spot-check: **`97.16` vs `88.09`**), so `BATTLEMAGE_SPEC_COPY_WIDE` is locked **opt-in (`default=0`)**. Inside wide mode, `fused32` beat `chunk8` by ~2%. |
+
+### 17.2 Final Clean-VRAM `v1.1` Verification Matrix (`b04326c`, `budget=11,047–11,350 MiB`, `0/0/0` misses)
+
+#### Prefill, Recall & Post-Prefill Decode
+| Workload | Tokens | `6c3a093` TTFT / `tok/s` | **`v1.1` TTFT / `tok/s`** | `moe` (vram) | `qsa` (topk / attn) | Post-Prefill AR Decode (mean / med / peak) | Peak RAM | Free VRAM | Recall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `pp_b4k` | 4,879 | `4,212.6 ms` / 1,158.2 | **`3,042.8 ms` / 1,603.4** (+38.4%) | 1,087.0 (648.8) | 456.8 (26.8 / 329.1) | **65.61 / 73.93 / 75.30** | 736.3 MiB | 1,459.3 MiB | **`COBALT-HERON-4827.`** |
+| `pp_src16k` | 16,522 | `16,732.6 ms` / 987.4 | **`12,459.7 ms` / 1,326.0** (+34.3%) | 3,478.0 (2,046.0) | 4,176.7 (208.6 / 3,662.4) | **63.47 / 68.39 / 71.62** | 1,023.1 MiB | 1,351.3 MiB | **`bm_getenv_cstr`** |
+| `pp_104k` (`prof=1`) | 103,809 | `125,057.5 ms` / 830.1 | **`100,544.4 ms` / 1,032.5** (+24.4%) | 22,471.7 (13,587.1) | 53,813.8 (14,869.3 / 37,092.7) | **35.15 / 37.08 / 46.83** (+43.1% med) | 737.4 MiB | 439.2 MiB | **`OBSIDIAN-LYNX-9642`** |
+| `pp_104k` (`prof=0`) | 103,809 | — | **`99,115.9 ms` / 1,047.3** (+26.2%) | — | — | **36.7** (23 tok) | 737.4 MiB | — | **verbatim `OBSIDIAN-LYNX-9642`** |
+
+#### Cold-Shot Decode Matrix (`tokens=256`, `ctx=4096`, `T=0` & 3-seed `T=0.6` medians on seeds `42, 123, 777`)
+| Workload | `6c3a093` AR (`T=0`) | `6c3a093` `hyb3` (`T=0`) | **`v1.1` AR (`T=0`)** | **`v1.1` `hyb3` (`T=0`)** (mean / med / peak, `al`) | **`v1.1` `hyb3` (`T=0.6` 3-seed med)** (mean / med / peak, `al`) | Peak RAM | Free VRAM |
+|---|---:|---:|---:|---|---|---:|---:|
+| `prose` | 79.96 / 80.94 | 74.12 / 79.72 / 162.63 (0.324) | **81.45 / 82.22 / 83.92** | **86.10 / 122.62 / 175.96** (0.370) | **60.62 / 63.70 / 125.80** (0.316) | 702–755 MiB | 1,132–1,790 MiB |
+| `code` | 82.02 / 82.71 | 116.62 / 151.11 / 206.93 (0.671) | 81.64 / 82.68 / 83.60 | **135.11 / 167.29 / 258.95** (0.699) | **99.29 / 122.88 / 187.56** (0.686) | 700–751 MiB | 1,191–1,780 MiB |
+| `json` | 81.98 / 83.03 | 109.83 / 151.97 / 230.04 (0.578) | 81.87 / 82.82 / 83.67 | **110.96 / 164.62 / 257.15** (0.528) | **92.98 / 120.36 / 193.91** (0.570) | 698–772 MiB | 1,143–1,889 MiB |
+| `file_edit` | 76.50 / 77.58 | 135.23 / 168.00 / 205.70 (0.776) | **80.09 / 80.51 / 82.85** | 97.16 / 122.88 / **250.80** (0.496) | **92.91 / 118.28 / 188.06** (0.611; `s777`: **112.55 / 142.23**, 0.780) | 768–839 MiB | 830–1,469 MiB |
+| `file_edit` (`WIDE=1, K=15`) | — | — | — | 88.09 / 116.35 / 250.85 (0.454) | — | 799 MiB | 828 MiB |
+
+### 17.3 Final Quality, API & Build Audit
+
+- **CPU build** (`build-cpu/`, `-Wall -Wextra -Werror`): **8/8 PASS** (`2.15 s`, `0` warnings).
+- **SYCL AOT build** (`build-sycl-aot/`, `bmg-g21`, oneAPI 2026.3): **10/10 PASS** (`7.17 s`, Tests 1–24), **`0`** new `ocloc` spill/VLD/scratch warnings.
+- **FP64 offload audit** (`clang-offload-extract.exe` on `build-sycl-aot/bin/battlemage.exe`): **`EXTRACTED_IMAGES=17, FP64_MODULES=0`**.
+- **Quality gate (`4/4`):** `17*23=391` PASS (`hyb3` & `AR`), `is_prime` **`11/11`** executed in Python, raw strict JSON PASS (zero markdown fences), C++20 3-bug debug PASS (dangling `string_view`, off-by-one `i <= v.size()`, non-virtual `Base` destructor / signed `int` overflow; `GDN_VEC_BATCH=1` vs `0` byte-identical).
+- **Loopback OpenAI SSE API (`127.0.0.1:18080`):** `SPEC_MODE=0` & `SPEC_MODE=3` both `200 OK` (`/v1/models`, `/v1/plan`), `33` SSE chunks + `[DONE]`, byte-identical output.
+- **New `v1.1` env flags (defaults):** `BATTLEMAGE_EXL3_PREF_FUSED32=1`, `BATTLEMAGE_EXL3_PREF_L2STRIP=1`, `BATTLEMAGE_EXL3_PREF_BATCH_ROWS` (auto `2048` if `N<=2048` else `8192`), `BATTLEMAGE_PREFILL_LM_MAX_TOKENS` (auto `4096` if `<=32K` else `2048`), `BATTLEMAGE_EXL3_STRIP_PROF=0`, `BATTLEMAGE_QSA_SPARSE_DECODE=1`, `BATTLEMAGE_QSA_IDX_FP16=1`, `BATTLEMAGE_QSA_TILE8_UNION=0`, `BATTLEMAGE_EXL3_WPACK_32COL=1` (`1`=auto `M>=3`, `0`=16-col, `2`=32-col), `BATTLEMAGE_EXL3_KSPLIT_GU`/`_D` (auto), `BATTLEMAGE_LM_FUSED_TOP64=1`, `BATTLEMAGE_HC_FUSED_M1=0`, `BATTLEMAGE_GDN_VEC_BATCH=1`, `BATTLEMAGE_SPEC_COPY_WIDE=0` (opt-in `1`), `BATTLEMAGE_SPEC_COPY_MAX_K=31`, `BATTLEMAGE_WIDE_VERIFY_FUSED32=1`.

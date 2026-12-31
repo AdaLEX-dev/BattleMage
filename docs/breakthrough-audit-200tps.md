@@ -159,3 +159,26 @@
 - **Remaining gap to `200+` sustained cold prose (Arc B580, `456 GB/s`):**
   - `M=8` verify round (~`34–44 ms`) is still **`~4.1–5.2×` above the `8.39 ms` 70%-BW floor** (`moe_k` `~19–20 ms`, `gdn_r` `~4 ms`, dense projections/dispatch). At `AL = 2.19–2.34`, `200+ tok/s` sustained cold prose requires `round_ms <= 11.0–11.7 ms`, i.e., **another `~3×` kernel-level compression** across `EXL3 W_pack` `M=4..8` and `GDN` fused recurrence — real engineering work (weeks, not a quick tweak), while Qwen4 now **beats `ArcAngel Q4` across prefill, prose, and code in `<1 GiB` RAM**.
 - **Stage 8 Verdict:** **NO further Qwen4 micro-optimization before harness integration** (diminishing returns on remaining B580 `moe_k` / `gdn_r` / `tile8_union` work — save those as optional Phase 3+/v1.1 follow-ups so harness integration and `BattleTendency` start now).
+
+---
+
+## 9. `v1.1` B580 Upgrade Results & Updated Roofline (`b04326c`, Dec 30–31, 2026)
+
+*Executed under strict single-change A/B discipline, zero-spill/zero-FP64 (`17` images, `FP64_MODULES=0`), `<1 GiB` host RAM, `0/0/0` misses on Intel Arc B580 (`bmg-g21`, Windows 11, `EXL3 2.0 W_pack` Heretic-v3). Full tables in [`docs/qwen4-roadmap.md`](qwen4-roadmap.md) §17.*
+
+- **Prefill breakthrough (fused on-the-fly `BM=32 × BN=32` EXL3→XMX, zero `w_f16` buffer, FP16 `idx_pool`, 3.89× faster `topk`):**
+  - `b4k.txt` (`4,879 tok`): `1,158.2 →` **`1,603.4 tok/s`** (**+38.4%**, `moe vram: 1,791→648.8 ms`, **2.76×**).
+  - `src_dump_16k.txt` (`16,522 tok`): `987.4 →` **`1,326.0 tok/s`** (**+34.3%**, `moe vram: 6,104→2,046.0 ms`, **2.98×**).
+  - `b96k_104k.txt` (`103,809 tok`): `830.1 →` **`1,032.5 tok/s` (`prof=1`) / `1,047.3 tok/s` (`prof=0`, `99.1 s`)** (**+24.4–26.2%**, **`>1K tok/s` at 104K context** in `737.4 MiB` RAM, `439.2 MiB` free VRAM, exact `OBSIDIAN-LYNX-9642`!).
+- **Decode & long-context decode breakthrough (QSA sparse FlashDecode + self-token fix, W_pack auto 32-col for `M>=3`, SLM `asum`, W4A8 top-64 Zero-D2H LM head, `half8` GDN batch):**
+  - Post-4K AR: `64.4 →` **`73.93 tok/s` med** (+14.8%); Post-16K AR: `48.2 →` **`68.39 tok/s` med** (+41.9%); Post-104K AR: `25.91 →` **`37.08 tok/s` med / `46.83` peak** (**+43.1% med / +63.5% peak**!).
+  - Cold `prose` `hyb3` (`T=0`): `74.12/79.72 →` **`86.10 mean / 122.62 med / 175.96 peak`** (`al=0.370`, **+16.2% mean / +53.8% med**).
+  - Cold `code` `hyb3` (`T=0`): `116.62/151.11 →` **`135.11 mean / 167.29 med / 258.95 peak`** (`al=0.699`, **+15.9% mean / +25.1% peak**).
+  - Cold `json` `hyb3` (`T=0`): `109.83/151.97 →` **`110.96 mean / 164.62 med / 257.15 peak`** (**+8.3% med / +11.8% peak**).
+  - Cold `file_edit` `hyb3`: `T=0` peak **`250.80`** (`97.16/122.88`, `al=0.496`); `T=0.6` 3-seed median **`92.91/118.28/188.06`** (`s777` `112.55/142.23`, `al=0.780`).
+- **Key `v1.1` B580 architectural lessons:**
+  1. Dequantizing EXL3 weights to an intermediate FP16 `w_f16` buffer stalled on 64.4 GB write+read traffic; fusing on-the-fly `BM=32 × BN=32` EXL3→XMX (`grf_size<256>`) slashed MoE VRAM compute **2.76–2.98×**.
+  2. `16-col` ESIMD beats `32-col` at `M<=2` (+2.0–2.2% AR via WG occupancy), whereas `32-col` beats `16-col` at `M>=3` (+2.4–3.5% verify, −16.2% Test 16 `M=8 all8`); auto-gating at `M_z >= 3` captures both wins.
+  3. Eager wide copy-verify (`M=9..32`, 8-slot GDN checkpoints, zero extra GDN VRAM) lost to graphed `M<=8` (`97.16` vs `88.09` clean VRAM on `file_edit`) due to eager launch overhead and mid-way draft misses — shipped opt-in behind `BATTLEMAGE_SPEC_COPY_WIDE=1` (`default=0`).
+  4. `oneAPI 2026.3` `ocloc` folds masked 32-bit shifts/ORs into `@llvm.fshl` and fails VLD with multiple entry points; keep `esimd_shrd8_u32` byte-strided.
+- **Remaining gap to `200+` sustained cold prose:** `code`/`json`/`file_edit` now **burst `251–259 tok/s`** and `prose` hits **`122.62 med / 175.96 peak`**, while sustained cold prose (`86.10 mean`) still needs either a graph-captured wide/fused `M=8` MoE+GDN pass or a higher-`AL` prose drafter (`AL >= 3.0–3.6`) to stay above `200 tok/s` continuously.
