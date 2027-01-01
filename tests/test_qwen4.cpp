@@ -574,6 +574,18 @@ void test_qwen4_tokenizer_chat() {
     std::string prompt = tok.format_chat_prompt("", "hi");
     BM_CHECK(prompt.find("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n") == 0);
     BM_CHECK(prompt.find("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n") != std::string::npos);
+    BM_CHECK(prompt.find(" thinking") == std::string::npos);
+    // With <think> in vocab, Qwen4 template must emit the real <think> control token.
+    Tokenizer tok_th;
+    TokenizerGGUFConfig cfg_th = cfg;
+    cfg_th.tokens.push_back("<think>");
+    cfg_th.tokens.push_back("</think>");
+    cfg_th.token_types.push_back(3);
+    cfg_th.token_types.push_back(3);
+    BM_CHECK(tok_th.load_gguf_bpe(cfg_th));
+    std::string prompt_th = tok_th.format_chat_prompt("", "hi");
+    BM_CHECK(prompt_th.find(" thinking") == std::string::npos);
+    BM_CHECK(prompt_th.ends_with("<|im_start|>assistant\n<think>"));
     std::cout << "Qwen4 tokenizer + chat template OK\n";
 }
 

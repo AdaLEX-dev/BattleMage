@@ -98,10 +98,19 @@ def register_opencode(
             "tools": True,
             "input": ["text"],
             "output": ["text"],
+            "reasoning": {
+                "supported": True,
+                "effort": ["low", "high"],
+                "toggle": True,
+            },
         },
         "limit": {
             "context": int(ctx),
             "output": int(output_tokens),
+        },
+        "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens",
         },
     }
     entry["models"] = models

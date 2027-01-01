@@ -150,13 +150,15 @@ class TestProtocol(unittest.TestCase):
 
     def test_stream_filter_think_and_tool_holdback(self):
         emitted = []
-        sf = protocol.StreamFilter(emitted.append)
+        reasoned = []
+        sf = protocol.StreamFilter(emitted.append, emit_reasoning=reasoned.append)
         chunks = [TO[:2], "hink> about it ", TC + "plain text\n<tool",
                   "_call>\n{\"name\": \"x\", \"arguments\": {}}", "</tool_call>"]
         for chunk in chunks:
             sf.feed(chunk)
         sf.flush()
         self.assertEqual("".join(emitted), "plain text\n")
+        self.assertEqual("".join(reasoned), " about it ")
         self.assertTrue(sf.tool_mode)
 
     def test_stream_filter_plain_streaming(self):
@@ -167,11 +169,17 @@ class TestProtocol(unittest.TestCase):
         sf.flush()
         self.assertEqual("".join(emitted), "Hello world, this is a test.")
 
-    def test_strip_think(self):
+    def test_strip_and_extract_think(self):
         self.assertEqual(protocol.strip_think("deep " + TO + "reasoning" + TC + "answer"), "deep answer")
         self.assertEqual(protocol.strip_think(TC + "answer"), "answer")
         self.assertEqual(protocol.strip_think("no think"), "no think")
         self.assertEqual(protocol.strip_think("only " + TO + " cut"), "only ")
+        r, a = protocol.extract_think(TO + "step 1\nstep 2" + TC + "final")
+        self.assertEqual(r, "step 1\nstep 2")
+        self.assertEqual(a, "final")
+        r2, a2 = protocol.extract_think(TO + "unclosed")
+        self.assertEqual(r2, "unclosed")
+        self.assertEqual(a2, "")
 
 
 class TestDiscovery(unittest.TestCase):
@@ -226,6 +234,8 @@ class TestDiscovery(unittest.TestCase):
             self.assertEqual(bm["settings"]["apiKey"], "sk-local")
             m = bm["models"]["qwen4-heretic-v3"]
             self.assertEqual(m["capabilities"]["tools"], True)
+            self.assertEqual(m["capabilities"]["reasoning"]["supported"], True)
+            self.assertEqual(m["compatibility"]["reasoningField"], "reasoning_content")
             self.assertEqual(m["limit"]["context"], 24576)
             self.assertIn("existing-plugin", data["plugins"])
             entry = next(p for p in data["plugins"] if isinstance(p, dict))
@@ -358,7 +368,41 @@ class TestBridgeServer(unittest.TestCase):
         self.assertTrue(h["ok"])
         self.assertTrue(h["loaded"])
         self.assertTrue(h["base_prompt"])
-        self.assertEqual(h["status"], "idle")
+        self.assertTrue(h["status"] == "idle")
+
+    def test_reasoning_content_stream_nonstream_and_effort(self):
+        eng = FakeEngine(chunks=[TO + "plan step", TC + "final code"])
+        state, srv = self._start(eng)
+        self.assertTrue(state.thinking)
+        # Non-stream returns reasoning_content + clean content
+        ns_resp = json.loads(self._post(srv, {
+            "model": "test-model", "stream": False,
+            "messages": [{"role": "user", "content": "code it"}],
+        }))
+        msg = ns_resp["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], "plan step")
+        self.assertEqual(msg["content"], "final code")
+        self.assertTrue(eng.calls[-1]["enable_thinking"])
+        # Stream emits reasoning_content deltas separately from content deltas
+        raw = self._post(srv, {
+            "model": "test-model", "stream": True,
+            "reasoning_effort": "off",
+            "messages": [{"role": "user", "content": "quick"}],
+        }).decode("utf-8")
+        self.assertFalse(eng.calls[-1]["enable_thinking"])
+        evs = [json.loads(l[6:]) for l in raw.splitlines() if l.startswith("data: ") and l != "data: [DONE]"]
+        rc = "".join(ch["choices"][0].get("delta", {}).get("reasoning_content", "") for ch in evs)
+        cc = "".join(ch["choices"][0].get("delta", {}).get("content", "") for ch in evs)
+        self.assertEqual(rc, "plan step")
+        self.assertEqual(cc, "final code")
+        # Per-request reasoning_effort="high" overrides thinking=False default
+        state.thinking = False
+        self._post(srv, {
+            "model": "test-model", "stream": False,
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "think"}],
+        })
+        self.assertTrue(eng.calls[-1]["enable_thinking"])
 
     def test_prompt_endpoint(self):
         eng = FakeEngine()

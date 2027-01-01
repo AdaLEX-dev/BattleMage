@@ -814,7 +814,9 @@ std::string Tokenizer::format_chat_prompt(const std::string& system_prompt,
         }
         out += "<|im_start|>user\n" + user_prompt + "<|im_end|>\n";
         out += "<|im_start|>assistant\n";
-        out += " thinking";
+        if (has_token("<think>")) {
+            out += "<think>";
+        }
         return out;
     }
     // Llama-3 Instruct format (and compatible instruct-tuned chat models)

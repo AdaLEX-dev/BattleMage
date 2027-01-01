@@ -343,38 +343,54 @@ THINK_OPEN = "<" "think" ">"
 THINK_CLOSE = "<" "/" "think" ">"
 
 
-def strip_think(text: str) -> str:
-    """Remove complete and unclosed think blocks and stray close tags."""
+def extract_think(text: str) -> tuple[str, str]:
+    """Split text into (reasoning_content, clean_answer)."""
     s = text or ""
-    out: list[str] = []
+    reasoning_parts: list[str] = []
+    answer_parts: list[str] = []
     i = 0
     while True:
         a = s.find(THINK_OPEN, i)
         if a == -1:
-            out.append(s[i:])
+            answer_parts.append(s[i:])
             break
+        answer_parts.append(s[i:a])
         b = s.find(THINK_CLOSE, a + len(THINK_OPEN))
         if b == -1:
-            out.append(s[i:a])  # unclosed think block: keep text before it, drop the rest
+            reasoning_parts.append(s[a + len(THINK_OPEN):])
             break
-        out.append(s[i:a])
+        reasoning_parts.append(s[a + len(THINK_OPEN):b])
         i = b + len(THINK_CLOSE)
-    res = "".join(out).replace(THINK_CLOSE, "")
-    return res.lstrip()
+    reasoning = "".join(reasoning_parts).strip()
+    answer = "".join(answer_parts).replace(THINK_CLOSE, "").lstrip()
+    return reasoning, answer
+
+
+def strip_think(text: str) -> str:
+    """Remove complete and unclosed think blocks and stray close tags."""
+    _, answer = extract_think(text)
+    return answer
 
 
 class StreamFilter:
-    """Incremental think-tag stripper + tool-call holdback for SSE content deltas.
+    """Incremental think-tag router + tool-call holdback for SSE content deltas.
 
     Feed raw decoded text as it arrives; content before a tool block is emitted
-    through `emit(text)`; once a tool marker appears, plain-text emission stops.
+    through `emit(text)`; reasoning inside <think>...</think> is forwarded to
+    `emit_reasoning(text)` when provided; once a tool marker appears, plain-text
+    emission stops.
     """
 
     HOLD = 24
     TOOL_MARKERS = ("<tool_call", "<function=", "```tool_call")
 
-    def __init__(self, emit: Callable[[str], None]):
+    def __init__(
+        self,
+        emit: Callable[[str], None],
+        emit_reasoning: Callable[[str], None] | None = None,
+    ):
         self._emit_cb = emit
+        self._emit_reasoning_cb = emit_reasoning
         self.buf = ""
         self.pending = ""
         self.think_state = "start"  # start | normal | think
@@ -385,6 +401,10 @@ class StreamFilter:
         if text:
             self.emitted_any = True
             self._emit_cb(text)
+
+    def _emit_reasoning(self, text: str) -> None:
+        if text and self._emit_reasoning_cb is not None:
+            self._emit_reasoning_cb(text)
 
     def _think_filter(self, text: str) -> str:
         s = self.pending + text
@@ -437,6 +457,7 @@ class StreamFilter:
             # think state
             b = s.find(THINK_CLOSE, i)
             if b != -1:
+                self._emit_reasoning(s[i:b])
                 self.think_state = "normal"
                 i = b + len(THINK_CLOSE)
                 continue
@@ -446,7 +467,10 @@ class StreamFilter:
                     hold = L
                     break
             if hold:
+                self._emit_reasoning(s[i:n - hold])
                 self.pending = s[n - hold:]
+            else:
+                self._emit_reasoning(s[i:])
             return "".join(out)
         return "".join(out)
 
@@ -486,6 +510,7 @@ class StreamFilter:
         if self.tool_mode:
             return
         if self.think_state == "think":
+            self._emit_reasoning(self.pending)
             self.pending = ""
         else:
             self.buf += self.pending
@@ -523,8 +548,10 @@ def tool_calls_delta(calls: list[ParsedToolCall]) -> dict:
     }
 
 
-def final_choice_message(content: str, calls: list[ParsedToolCall]) -> dict:
+def final_choice_message(content: str, calls: list[ParsedToolCall], reasoning: str = "") -> dict:
     msg: dict = {"role": "assistant", "content": content or ""}
+    if reasoning:
+        msg["reasoning_content"] = reasoning
     if calls:
         msg["tool_calls"] = [
             {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments_json()}}

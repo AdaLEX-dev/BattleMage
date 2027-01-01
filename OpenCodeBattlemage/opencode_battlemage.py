@@ -154,7 +154,10 @@ def main() -> int:
     p_s.add_argument("--ctx", type=int, default=DEFAULT_CTX)
     p_s.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     p_s.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
-    p_s.add_argument("--thinking", action="store_true", help="Enable model thinking (slower)")
+    p_s.add_argument("--thinking", dest="thinking", action="store_true", default=True,
+                     help="Enable model thinking (default: on)")
+    p_s.add_argument("--no-thinking", dest="thinking", action="store_false",
+                     help="Disable model thinking")
     p_s.add_argument("--no-base-prompt", action="store_true")
     p_s.add_argument("--base-prompt", default=None, help="Path to hosted base prompt markdown")
     p_s.set_defaults(func=cmd_serve)

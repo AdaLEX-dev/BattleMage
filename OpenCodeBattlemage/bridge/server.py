@@ -35,7 +35,7 @@ class BridgeState:
         base_prompt: str = "",
         base_prompt_path: Path | None = None,
         inject_base: bool = True,
-        thinking: bool = False,
+        thinking: bool = True,
         temperature: float = DEFAULT_TEMPERATURE,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         ctx: int = DEFAULT_CTX,
@@ -366,6 +366,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             max_tokens = st.max_tokens
 
+        enable_thinking = self._resolve_thinking(req, st.thinking)
+
         if not st.engine.is_loaded():
             return self._send_json(503, self._err(
                 "Battlemage model is not loaded. Click the Load Battlemage button in OpenCode, or run: "
@@ -396,7 +398,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if not stream:
             ok, errmsg, raw_text = st.engine.generate(
                 system_prompt, converted, max_tokens=max_tokens, temperature=temperature,
-                enable_thinking=st.thinking,
+                enable_thinking=enable_thinking,
             )
             if not ok:
                 st.stats["errors"] += 1
@@ -431,7 +433,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         sse(protocol.make_chunk(model_id, cid, created, {"role": "assistant"}))
 
-        sf = protocol.StreamFilter(lambda text: sse(protocol.make_chunk(model_id, cid, created, {"content": text})))
+        sf = protocol.StreamFilter(
+            lambda text: sse(protocol.make_chunk(model_id, cid, created, {"content": text})),
+            emit_reasoning=lambda r: sse(protocol.make_chunk(model_id, cid, created, {"reasoning_content": r})),
+        )
         dec = codecs.getincrementaldecoder("utf-8")("replace")
 
         def on_bytes(data: bytes) -> None:
@@ -441,7 +446,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         ok, errmsg, raw_text = st.engine.generate(
             system_prompt, converted, max_tokens=max_tokens, temperature=temperature,
-            enable_thinking=st.thinking, on_bytes=on_bytes, cancel_event=cancel_evt,
+            enable_thinking=enable_thinking, on_bytes=on_bytes, cancel_event=cancel_evt,
         )
         tail = dec.decode(b"", final=True)
         if tail:
@@ -480,9 +485,33 @@ class BridgeHandler(BaseHTTPRequestHandler):
             ct = max(1, (len(raw_text) + 3) // 4)
         return {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
 
+    @staticmethod
+    def _resolve_thinking(req: dict, default: bool) -> bool:
+        val = bool(default)
+        eff = req.get("reasoning_effort")
+        if isinstance(eff, str):
+            low = eff.strip().lower()
+            if low in ("off", "none"):
+                val = False
+            elif low in ("low", "medium", "high", "xhigh"):
+                val = True
+        th = req.get("thinking")
+        if isinstance(th, bool):
+            val = th
+        elif isinstance(th, dict):
+            typ = str(th.get("type") or "").strip().lower()
+            if typ in ("disabled", "off"):
+                val = False
+            elif typ in ("enabled", "on"):
+                val = True
+        et = req.get("enable_thinking")
+        if isinstance(et, bool):
+            val = et
+        return val
+
     def _finish_nonstream(self, model_id: str, cid: str, created: int, tools: list[dict],
                           raw_text: str, t0: float, st: BridgeState) -> None:
-        clean = protocol.strip_think(raw_text)
+        reasoning, clean = protocol.extract_think(raw_text)
         clean_text, calls = protocol.parse_tool_calls(clean, tools)
         usage = self._usage(st, raw_text)
         resp = {
@@ -492,7 +521,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "model": model_id,
             "choices": [{
                 "index": 0,
-                "message": protocol.final_choice_message(clean_text, calls),
+                "message": protocol.final_choice_message(clean_text, calls, reasoning=reasoning),
                 "finish_reason": "tool_calls" if calls else "stop",
             }],
             "usage": usage,

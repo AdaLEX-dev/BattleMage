@@ -10,7 +10,7 @@ DEFAULT_PROVIDER_ID = "battlemage"
 DEFAULT_PORT = 8091  # 8090 is used by the local-gsq llama.cpp provider
 DEFAULT_CTX = 64000
 DEFAULT_TEMPERATURE = 0.6
-DEFAULT_MAX_TOKENS = 4096
+DEFAULT_MAX_TOKENS = 8192
 
 _HERE = Path(__file__).resolve()
 PROJECT_ROOT = _HERE.parents[1]  # .../OpenCodeBattlemage

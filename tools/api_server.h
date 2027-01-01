@@ -715,33 +715,184 @@ inline bool run_loopback_api(Runtime& rt, const ApiServerOptions& opt) {
         if (route == "/v1/completions") {
             if (const JVal* pv = req.get("prompt"); pv && pv->is_str()) prompt = pv->s;
         } else {
-            std::string system_txt, user_txt;
-            if (const JVal* mv = req.get("messages"); mv && mv->is_arr()) {
-                for (const auto& m : mv->arr) {
-                    if (!m.is_obj()) continue;
-                    const JVal* rv = m.get("role");
-                    const JVal* cv = m.get("content");
-                    std::string role = (rv && rv->is_str()) ? rv->s : "user";
-                    std::string content;
-                    if (cv && cv->is_str()) content = cv->s;
-                    else if (cv && cv->is_arr()) {
-                        for (const auto& part : cv->arr) {
-                            if (part.is_obj()) {
-                                if (const JVal* tv = part.get("text"); tv && tv->is_str()) content += tv->s;
-                            }
-                        }
+            auto lower_str = [](std::string s) {
+                for (char& c : s) {
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                }
+                return s;
+            };
+            auto dump_jval = [](const auto& self, const JVal& v, std::string& out) -> void {
+                switch (v.kind) {
+                    case JVal::Kind::Null: out += "null"; break;
+                    case JVal::Kind::Bool: out += (v.b ? "true" : "false"); break;
+                    case JVal::Kind::Num: {
+                        char buf[64];
+                        std::snprintf(buf, sizeof(buf), "%.17g", v.n);
+                        out += buf;
+                        break;
                     }
-                    if (mv->arr.size() == 2 && role == "system") system_txt += (system_txt.empty() ? "" : "\n") + content;
-                    else if (mv->arr.size() == 2 && role == "user") user_txt += (user_txt.empty() ? "" : "\n") + content;
-                    else {
-                        if (!system_txt.empty() || !user_txt.empty()) user_txt += "\n";
-                        user_txt += role + ": " + content;
+                    case JVal::Kind::Str:
+                        out.push_back('"');
+                        out += json_escape(v.s);
+                        out.push_back('"');
+                        break;
+                    case JVal::Kind::Arr:
+                        out.push_back('[');
+                        for (std::size_t i = 0; i < v.arr.size(); ++i) {
+                            if (i > 0) out.push_back(',');
+                            self(self, v.arr[i], out);
+                        }
+                        out.push_back(']');
+                        break;
+                    case JVal::Kind::Obj:
+                        out.push_back('{');
+                        bool first = true;
+                        for (const auto& kv : v.obj) {
+                            if (!first) out.push_back(',');
+                            first = false;
+                            out.push_back('"');
+                            out += json_escape(kv.first);
+                            out += "\":";
+                            self(self, kv.second, out);
+                        }
+                        out.push_back('}');
+                        break;
+                }
+            };
+            bool enable_thinking = true;
+            if (const JVal* re = req.get("reasoning_effort"); re && re->is_str()) {
+                const std::string e = lower_str(re->s);
+                if (e == "off" || e == "none") enable_thinking = false;
+                else if (e == "low" || e == "medium" || e == "high" || e == "xhigh") enable_thinking = true;
+            }
+            if (const JVal* et = req.get("enable_thinking"); et && et->kind == JVal::Kind::Bool) {
+                enable_thinking = et->b;
+            }
+            if (const JVal* th = req.get("thinking")) {
+                if (th->kind == JVal::Kind::Bool) {
+                    enable_thinking = th->b;
+                } else if (th->is_obj()) {
+                    if (const JVal* tt = th->get("type"); tt && tt->is_str()) {
+                        const std::string tv = lower_str(tt->s);
+                        if (tv == "disabled" || tv == "off") enable_thinking = false;
+                        else if (tv == "enabled" || tv == "on") enable_thinking = true;
                     }
                 }
             }
-            prompt = rt.format_chat_prompt(system_txt, user_txt);
-            if (const JVal* tools = req.get("tools"); tools && tools->is_arr() && !tools->arr.empty()) {
-                prompt = "Respond with a JSON object containing \"name\" and \"arguments\" for the requested tool.\n" + prompt;
+
+            const Tokenizer* tok = rt.tokenizer();
+            const bool has_chatml = tok && tok->has_token("<|im_start|>") && tok->has_token("<|im_end|>");
+            if (has_chatml) {
+                const bool has_think = tok->has_token("<think>") && tok->has_token("</think>");
+                const bool is_qwen4_tpl =
+                    has_think ||
+                    (tok->chat_template().find("Reasoning effort is set to") != std::string::npos);
+
+                std::string merged_sys;
+                std::vector<std::pair<std::string, std::string>> turns;
+                if (const JVal* mv = req.get("messages"); mv && mv->is_arr()) {
+                    for (const auto& m : mv->arr) {
+                        if (!m.is_obj()) continue;
+                        const JVal* rv = m.get("role");
+                        const JVal* cv = m.get("content");
+                        std::string role = lower_str((rv && rv->is_str()) ? rv->s : "user");
+                        std::string content;
+                        if (cv && cv->is_str()) content = cv->s;
+                        else if (cv && cv->is_arr()) {
+                            for (const auto& part : cv->arr) {
+                                if (part.is_obj()) {
+                                    if (const JVal* tv = part.get("text"); tv && tv->is_str()) content += tv->s;
+                                }
+                            }
+                        }
+                        if (role == "system" || role == "developer") {
+                            if (!content.empty()) {
+                                if (!merged_sys.empty()) merged_sys += "\n\n";
+                                merged_sys += content;
+                            }
+                        } else {
+                            turns.emplace_back(std::move(role), std::move(content));
+                        }
+                    }
+                }
+                std::string tools_block;
+                if (const JVal* tools = req.get("tools"); tools && tools->is_arr() && !tools->arr.empty()) {
+                    tools_block =
+                        "# Tools\n\n"
+                        "You may call one or more functions to assist with the user query.\n\n"
+                        "You are provided with function signatures within <tools></tools> XML tags:\n"
+                        "<tools>\n";
+                    for (const auto& t : tools->arr) {
+                        dump_jval(dump_jval, t, tools_block);
+                        tools_block.push_back('\n');
+                    }
+                    tools_block +=
+                        "</tools>\n\n"
+                        "If you choose to call a function, use exactly this format:\n"
+                        "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+                        "{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+                }
+                if (is_qwen4_tpl) {
+                    prompt += "<|im_start|>system\nReasoning effort is set to ";
+                    prompt += (enable_thinking ? "high" : "off");
+                    prompt += ".";
+                    if (!tools_block.empty()) prompt += "\n\n" + tools_block;
+                    prompt += "<|im_end|>\n";
+                } else if (!tools_block.empty()) {
+                    if (!merged_sys.empty()) merged_sys = tools_block + "\n\n" + merged_sys;
+                    else merged_sys = tools_block;
+                }
+                if (!merged_sys.empty()) {
+                    prompt += "<|im_start|>system\n" + merged_sys + "<|im_end|>\n";
+                }
+                for (const auto& turn : turns) {
+                    if (turn.first == "user") {
+                        prompt += "<|im_start|>user\n" + turn.second + "<|im_end|>\n";
+                    } else if (turn.first == "assistant") {
+                        std::string ans = turn.second;
+                        if (has_think) {
+                            const std::size_t ci = ans.find("</think>");
+                            if (ci != std::string::npos) ans = ans.substr(ci + 8);
+                        }
+                        prompt += "<|im_start|>assistant\n";
+                        if (has_think) prompt += "<think></think>";
+                        prompt += ans + "<|im_end|>\n";
+                    } else if (turn.first == "tool" || turn.first == "function") {
+                        prompt += "<|im_start|>tool\n" + turn.second + "\n<|im_end|>\n";
+                    } else {
+                        prompt += "<|im_start|>user\n" + turn.second + "<|im_end|>\n";
+                    }
+                }
+                prompt += "<|im_start|>assistant\n";
+                if (has_think) {
+                    prompt += enable_thinking ? "<think>" : "<think></think>";
+                }
+            } else {
+                std::string system_txt, user_txt;
+                if (const JVal* mv = req.get("messages"); mv && mv->is_arr()) {
+                    for (const auto& m : mv->arr) {
+                        if (!m.is_obj()) continue;
+                        const JVal* rv = m.get("role");
+                        const JVal* cv = m.get("content");
+                        std::string role = (rv && rv->is_str()) ? rv->s : "user";
+                        std::string content;
+                        if (cv && cv->is_str()) content = cv->s;
+                        else if (cv && cv->is_arr()) {
+                            for (const auto& part : cv->arr) {
+                                if (part.is_obj()) {
+                                    if (const JVal* tv = part.get("text"); tv && tv->is_str()) content += tv->s;
+                                }
+                            }
+                        }
+                        if (role == "system" || role == "developer") {
+                            system_txt += (system_txt.empty() ? "" : "\n\n") + content;
+                        } else {
+                            if (!user_txt.empty()) user_txt += "\n";
+                            user_txt += (mv->arr.size() == 2 && role == "user") ? content : (role + ": " + content);
+                        }
+                    }
+                }
+                prompt = rt.format_chat_prompt(system_txt, user_txt);
             }
         }
         if (prompt.empty()) {
